@@ -58,6 +58,7 @@ TESTS = [
     "feature_chainstate_stale.py",
     "rpc_getworkex_coinbase.py",
     "p2p_headers_first.py",
+    "p2p_headers_first_reorg.py",
     "rpc_createauxblock.py",
     "rpc_createauxblock_cache.py",
     "feature_auxpow.py",
