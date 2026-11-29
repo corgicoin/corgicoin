@@ -40,16 +40,18 @@ class AuxPowRefetchTest(CorgiTestFramework):
         p2 = P2PConnection(node.p2p_port)
         wait_until(lambda: p1.got_verack and p2.got_verack, what="both peers to finish the handshake")
 
-        self.log("both peers announce the block; the node asks the first")
+        self.log("both peers announce the block; the node asks one of them (whichever of the two it handled first)")
         p1.send_inv([(2, block_hash)])
         p2.send_inv([(2, block_hash)])
-        wait_until(lambda: p1.counts.get("getdata", 0) >= 1, timeout=30, what="the first getdata (p1 %r, p2 %r)" % (p1.counts, p2.counts))
-        assert p2.counts.get("getdata", 0) == 0, "the second peer was asked at once as well"
+        wait_until(lambda: p1.counts.get("getdata", 0) + p2.counts.get("getdata", 0) >= 1, timeout=30,
+                   what="the first getdata")
+        first, second = (p1, p2) if p1.counts.get("getdata", 0) else (p2, p1)
+        assert second.counts.get("getdata", 0) == 0, "the other peer was asked at once as well"
 
-        self.log("the first peer answers with the bad-proof copy: the node asks the second within seconds")
-        p1.send("block", payload)
-        wait_until(lambda: p2.counts.get("getdata", 0) >= 1, timeout=30,
-                   what="the second getdata (before the fix it came two minutes later; p1 %r, p2 %r)" % (p1.counts, p2.counts))
+        self.log("the peer that was asked answers with the bad-proof copy: the node asks the other within seconds")
+        first.send("block", payload)
+        wait_until(lambda: second.counts.get("getdata", 0) >= 1, timeout=30,
+                   what="the second getdata (before the fix it came two minutes later; first %r, second %r)" % (first.counts, second.counts))
         p1.close()
         p2.close()
 
