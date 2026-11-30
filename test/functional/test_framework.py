@@ -48,6 +48,10 @@ class AssertionFailed(Exception):
 
 
 _port_window = {"next": None}
+_PORT_BASE = 12000
+_PORT_WINDOW = 40
+_PORT_WINDOWS = 500
+_PORT_END = _PORT_BASE + _PORT_WINDOWS * _PORT_WINDOW   # 32000, below the OS's outgoing ports (32768 and up)
 
 
 def free_port():
@@ -60,10 +64,11 @@ def free_port():
     if _port_window["next"] is None:
         # A window of 40 ports, picked from the process id and the time. The id alone gave only 100 different windows on Windows (ids are
         # multiples of 4), so tests running side by side shared one now and then, and one node could not bind a port the other had taken.
-        _port_window["next"] = 12000 + (zlib.crc32(("%d/%d" % (os.getpid(), time.time_ns())).encode()) % 500) * 40
+        _port_window["next"] = _PORT_BASE + (zlib.crc32(("%d/%d" % (os.getpid(), time.time_ns())).encode()) % _PORT_WINDOWS) * _PORT_WINDOW
     while True:
         port = _port_window["next"]
-        _port_window["next"] = port + 1 if port < 31900 else 12000
+        # wrap after the last port of the last window (31999), so every window has all of its 40 ports before the next one begins
+        _port_window["next"] = port + 1 if port + 1 < _PORT_END else _PORT_BASE
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", port))
