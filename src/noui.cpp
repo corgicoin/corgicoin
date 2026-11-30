@@ -12,12 +12,33 @@
 
 #include <string>
 
+// The copy of a message box that goes to debug.log has the value of any "rpcpassword=..." line replaced: the box that says a
+// password must be set suggests a freshly made one, and a log is kept, rotated and pasted into bug reports. A placeholder
+// such as "rpcpassword=<password>" is left as it is. The text on the screen is unchanged.
+static std::string RedactPasswords(const std::string& message)
+{
+    static const std::string strKey = "rpcpassword=";
+    std::string strOut = message;
+    for (std::string::size_type nPos = strOut.find(strKey); nPos != std::string::npos; nPos = strOut.find(strKey, nPos + 1))
+    {
+        const std::string::size_type nValue = nPos + strKey.size();
+        if (nValue >= strOut.size() || strOut[nValue] == '<' || strOut[nValue] == '\n')
+            continue;
+        std::string::size_type nEnd = strOut.find_first_of("\r\n", nValue);
+        if (nEnd == std::string::npos)
+            nEnd = strOut.size();
+        strOut.replace(nValue, nEnd - nValue, "<hidden>");
+    }
+    return strOut;
+}
+
 static int noui_ThreadSafeMessageBox(const std::string& message, const std::string& caption, int style)
 {
     // also in debug.log: what a daemon has to say when it cannot start (a port it could not bind, an option it refuses) went only to
     // stdout and stderr, which a service manager or a test run may not keep, and the log said the node had simply shut down
-    LogPrintf("%s: %s\n", caption.c_str(), message.c_str());
-    if (!fPrintToConsole)       // (with -printtoconsole the log line above is already on stdout)
+    const std::string strLogged = RedactPasswords(message);
+    LogPrintf("%s: %s\n", caption.c_str(), strLogged.c_str());
+    if (!fPrintToConsole || strLogged != message)   // (with -printtoconsole the log line is already on stdout, unless it was redacted)
         printf("%s: %s\n", caption.c_str(), message.c_str());
     fprintf(stderr, "%s: %s\n", caption.c_str(), message.c_str());
     return 4;
