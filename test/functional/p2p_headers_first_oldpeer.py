@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Headers-first is only for peers that speak 70014. An older node is never sent a getheaders.
 
-Every release before this one crashes on a getheaders whose range holds a merged-mined block (the chain has had them since block 50000),
-so a node that asked its peers for headers would crash every old node it met. Peers older than 70014 are synced the way they always were,
-with getblocks; peers at 70014 or more are asked for headers.
+Releases before v4.10.0.0 crash on a getheaders whose range holds a merged-mined block (the chain has had them since block 50000), so a
+node that asked every peer for headers would crash those. v4.10.0.0 and later have the fix but announce a version below 70014, and the
+version is all we can tell them apart by. Peers older than 70014 are synced the way they always were, with getblocks; peers at 70014 or
+more are asked for headers.
 """
 from mininode import P2PConnection
 from test_framework import CorgiTestFramework, wait_until
