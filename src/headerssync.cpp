@@ -23,6 +23,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <queue>
 #include <set>
@@ -409,13 +410,17 @@ bool ProcessHeadersMessage(CNode* pfrom, CDataStream& vRecv)
     pfrom->fSyncing = false;
     if (!HeadersFirstWith(pfrom))
         return true;
-    vector<CBlock> vHeaders;
-    vRecv >> vHeaders;
-    if (vHeaders.size() > MAX_HEADERS_RESULTS)
+    // The count is read and checked before any header is: a message may be up to 32 MB, and reading it all into a vector of blocks first
+    // (some 80 MB of them, with the main lock held) only to refuse it for having more than 2000 cost us that whatever the peer sent.
+    const uint64 nCount = ReadCompactSize(vRecv);
+    if (nCount > MAX_HEADERS_RESULTS)
     {
         pfrom->Misbehaving(20);
-        return LogError("headers message size = %u", (unsigned)vHeaders.size());
+        return LogError("headers message size = %u", (unsigned)std::min<uint64>(nCount, std::numeric_limits<unsigned>::max()));
     }
+    vector<CBlock> vHeaders(nCount);
+    for (CBlock& hdr : vHeaders)
+        vRecv >> hdr;
     if (vHeaders.empty())
     {
         // nothing more, although it said at the start that its chain is longer than what we have: if the tip does not move, it is asked for blocks
