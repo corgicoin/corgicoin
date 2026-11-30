@@ -2558,23 +2558,38 @@ Value getworkex(const Array& params, bool fHelp)
         // Get saved block
         if (!mapNewBlock.count(pdata->hashMerkleRoot))
             return false;
-        CBlock* pblock = mapNewBlock[pdata->hashMerkleRoot].first;
+        CBlock* pstored = mapNewBlock[pdata->hashMerkleRoot].first;
 
-        pblock->nTime = pdata->nTime;
-        pblock->nNonce = pdata->nNonce;
+        // The submission is tried on a copy: a stored template is shared by every caller of getworkex until the tip moves, and what one
+        // caller sends must not change it (a coinbase with no inputs here used to be written into it, and the next getworkex wrote through
+        // its empty input list).
+        CBlock block = *pstored;
+        block.nTime = pdata->nTime;
+        block.nNonce = pdata->nNonce;
 
         if(coinbase.size() == 0)
-            pblock->vtx[0].vin[0].scriptSig = mapNewBlock[pdata->hashMerkleRoot].second;
+            block.vtx[0].vin[0].scriptSig = mapNewBlock[pdata->hashMerkleRoot].second;
         else
         {
-            // Deserialize the coinbase transaction from the submitted data
-            CDataStream ssCoinbase(coinbase, SER_NETWORK, PROTOCOL_VERSION);
-            ssCoinbase >> pblock->vtx[0];
+            // Deserialize the coinbase transaction from the submitted data: it must be one (a single null input) and pay something
+            CTransaction txCoinbase;
+            try
+            {
+                CDataStream ssCoinbase(coinbase, SER_NETWORK, PROTOCOL_VERSION);
+                ssCoinbase >> txCoinbase;
+            }
+            catch (const std::exception&)
+            {
+                throw JSONRPCError(-22, "coinbase decode failed");
+            }
+            if (!txCoinbase.IsCoinBase() || txCoinbase.vout.empty())
+                throw JSONRPCError(-8, "Invalid parameter: coinbase is not a coinbase transaction with an output");
+            block.vtx[0] = txCoinbase;
         }
 
-        pblock->hashMerkleRoot = pblock->BuildMerkleTree();
+        block.hashMerkleRoot = block.BuildMerkleTree();
 
-        return CheckWork(pblock, *pwalletMain, reservekey);
+        return CheckWork(&block, *pwalletMain, reservekey);
     }
 }
 
@@ -4919,16 +4934,28 @@ void ThreadRPCServer3(void* parg)
                 mapHeaders["connection"] = nProto >= 1 ? "keep-alive" : "close";
         }
 
+        // A refusal sent before the body was read, and the socket then closed, leaves unread data behind: closing such a socket resets the
+        // connection, and on Windows the reset discards the reply the client has not read yet (a wrong password showed as "connection reset",
+        // not as 401). So the reply goes first, then a body of a sane size is read and dropped (under the same read timeout as the rest).
+        auto Refuse = [&](int nStatus) {
+            conn->stream() << HTTPReply(nStatus, "", false) << std::flush;
+            if (nLen > 0 && nLen <= 65536)
+            {
+                vector<char> vDrop(static_cast<size_t>(nLen));
+                conn->stream().read(&vDrop[0], nLen);
+            }
+        };
+
         // Check authorization
         if (mapHeaders.count("authorization") == 0)
         {
-            conn->stream() << HTTPReply(401, "", false) << std::flush;
+            Refuse(401);
             break;
         }
         if (RPCAuthLockedOut(conn->peer_address_to_string()))
         {
             LogPrintf("ThreadRPCServer too many failed logins from %s, refused\n", conn->peer_address_to_string().c_str());
-            conn->stream() << HTTPReply(401, "", false) << std::flush;
+            Refuse(401);
             break;
         }
         if (!HTTPAuthorized(mapHeaders))
@@ -4941,7 +4968,7 @@ void ThreadRPCServer3(void* parg)
             if (mapArgs["-rpcpassword"].size() < 20)
                 Sleep(250);
 
-            conn->stream() << HTTPReply(401, "", false) << std::flush;
+            Refuse(401);
             break;
         }
         if (mapHeaders["connection"] == "close")

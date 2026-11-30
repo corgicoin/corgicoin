@@ -9,6 +9,7 @@
 import base64
 import http.client
 import os
+import re
 import subprocess
 import sys
 
@@ -78,6 +79,30 @@ class RPCAuthTest(CorgiTestFramework):
         with open(node.stderr_log, errors="replace") as f:
             text = f.read()
         assert "-rpcauth is <user>:<salt>$<hash>" in text, text[-300:]
+        # the same words are in debug.log: a node that stops at start-up must say why where the log is read (it used to say it on stderr only)
+        with open(node.debug_log, errors="replace") as f:
+            log = f.read()
+        assert "-rpcauth is <user>:<salt>$<hash>" in log[log.rfind("CorgiCoin version"):], "the reason is not in debug.log"
+
+        self.log("no password, no -rpcauth and -norpccookie: the suggested password is on stderr, but not in debug.log")
+        try:
+            node.start(["-norpccookie"])
+        except Exception:
+            pass
+        else:
+            raise AssertionError("a node with no RPC login at all started")
+        node.process.wait(timeout=30)
+        node._note_exit()
+        with open(node.stderr_log, errors="replace") as f:
+            text = f.read()
+        suggested = re.findall(r"^rpcpassword=([1-9A-HJ-NP-Za-km-z]{20,})$", text, re.M)
+        assert suggested, "no suggested password on stderr: " + text[-300:]
+        with open(node.debug_log, errors="replace") as f:
+            log = f.read()
+        last = log[log.rfind("CorgiCoin version"):]
+        assert "you must set a rpcpassword" in last and "rpcpassword=<hidden>" in last, last[-600:]
+        for value in suggested:
+            assert value not in log, "the suggested password is in debug.log"
 
 
 if __name__ == "__main__":
