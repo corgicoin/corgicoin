@@ -56,6 +56,6 @@ eligible. The old `getblocks` fallback for a silent peer is not affected.
 
 ## Tests
 
-`p2p_headers_first.py` (sync from two peers, bad headers refused, replay, a peer that never sends the blocks), `p2p_headers_first_minwork.py` (no blocks for a chain below `-minimumchainwork`), `p2p_headers_first_forkscore.py` (an honest peer on another chain is not scored as a replay), `p2p_headers_first_rerequest.py` (a block one peer sits on is asked of a second), `p2p_headers_first_limits.py`
+`p2p_headers_first.py` (sync from two peers, bad headers refused, replay, a peer that never sends the blocks), `p2p_headers_first_minwork.py` (no blocks for a chain below `-minimumchainwork`), `p2p_headers_first_forkscore.py` (an honest peer on another chain is not scored as a replay), `p2p_headers_first_rerequest.py` (a block one peer sits on is asked of a second), `p2p_headers_first_badcopy.py` (a bad copy of a block from another peer does not cancel the request for it), `p2p_headers_first_limits.py`
 (AuxPoW headers, the side-branch cap, the fork depth, a low-work chain that must not shut out the honest one), `p2p_headers_first_stalls.py`,
 `p2p_headers_first_reorg.py`, `_latepeer.py` and `_oldpeer.py`.

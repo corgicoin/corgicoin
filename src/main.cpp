@@ -4204,8 +4204,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         CInv inv(static_cast<int>(MsgType::Block), block.GetHash());
         pfrom->AddInventoryKnown(inv);
 
-        HeadersFirstBlockArrived(inv.hash);
-        if (ProcessBlock(pfrom, &block))
+        const bool fProcessed = ProcessBlock(pfrom, &block);
+        HeadersFirstBlockArrived(pfrom, inv.hash);      // after validation: a bad copy must not cancel another peer's request for the good one
+        if (fProcessed)
             mapAlreadyAskedFor.erase(inv);
         else if (block.fBadAuxProof)
         {

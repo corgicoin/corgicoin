@@ -124,7 +124,8 @@ bool HaveHeaderFor(const uint256& hash);
 bool ProcessHeadersMessage(CNode* pfrom, CDataStream& vRecv);
 void HeadersFirstSendMessages(CNode* pto);
 void HeadersFirstChainInvalidated();     // blocks were marked failed or invalidated (or reconsidered): mark the header entries built on them, pick the best header again
-void HeadersFirstBlockArrived(const uint256& hash);
+/** A block from pfrom has been through ProcessBlock: if we now hold it, nobody is waited on for it; if not, only pfrom's request is over. */
+void HeadersFirstBlockArrived(CNode* pfrom, const uint256& hash);
 bool IsOrphanBlock(const uint256& hash);
 unsigned int GetNextWorkRequiredForHeader(const CBlockIndex* pindexLast, const CBlock* pblock);
 void AddOrphanBlock(const std::shared_ptr<CBlock>& pblock);

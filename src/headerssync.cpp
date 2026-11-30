@@ -515,10 +515,20 @@ bool ProcessHeadersMessage(CNode* pfrom, CDataStream& vRecv)
     return true;
 }
 
-// A block has been received or has become known: it is no longer being waited for from anyone.
-void HeadersFirstBlockArrived(const uint256& hash)
+// A block has been received from pfrom and gone through ProcessBlock. Only a block we now hold (in the block index, or as an orphan) is
+// no longer waited for from anyone. One that failed is the sender's failure, not the block's: the hash covers the 80-byte header and
+// nothing else, so a peer can send a good block's header with a spoiled merged-mining proof or other transactions. That clears the
+// sender's own request (so the block is asked of someone else) but leaves every other peer's in place, with its timeout running:
+// otherwise any peer could cancel a good peer's request, and have the block asked for once more, by sending a bad copy first.
+void HeadersFirstBlockArrived(CNode* pfrom, const uint256& hash)
 {
+    const bool fHeld = mapBlockIndex.count(hash) || IsOrphanBlock(hash);
     LOCK(cs_vNodes);
+    if (!fHeld)
+    {
+        pfrom->mapBlocksInFlight.erase(hash);
+        return;
+    }
     for (CNode* pnode : vNodes)
         pnode->mapBlocksInFlight.erase(hash);
 }

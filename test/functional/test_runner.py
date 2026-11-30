@@ -66,6 +66,7 @@ TESTS = [
     "p2p_headers_first_forkscore.py",
     "p2p_headers_first_rerequest.py",
     "p2p_headers_first_stalls.py",
+    "p2p_headers_first_badcopy.py",
     "rpc_createauxblock.py",
     "rpc_createauxblock_cache.py",
     "feature_auxpow.py",
