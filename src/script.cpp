@@ -18,6 +18,9 @@ using namespace std;
 #include "util.h"
 #include "logging.h"
 
+// How many signatures were checked for real (not found in the cache). Only the tests read it.
+std::atomic<uint64_t> nSignatureVerifications(0);
+
 bool CheckSig(vector<unsigned char> vchSig, vector<unsigned char> vchPubKey, CScript scriptCode, const CTransaction& txTo, unsigned int nIn, int nHashType);
 
 
@@ -1281,6 +1284,7 @@ bool CheckSig(vector<unsigned char> vchSig, vector<unsigned char> vchPubKey, CSc
     if (!key.SetPubKey(vchPubKey))
         return false;
 
+    ++nSignatureVerifications;
     if (!key.Verify(sighash, vchSig))
         return false;
 
