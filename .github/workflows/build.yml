@@ -58,7 +58,18 @@ jobs:
           mkdir prev && tar xzf prev.tar.gz -C prev
 
       - name: Run functional tests (regtest)
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: CORGICOIND_ALT="$PWD/prev/corgicoin-v4.9.0.0-linux-x64/corgicoind" python3 test/functional/test_runner.py --corgicoind build/corgicoind
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-0
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload Linux daemon
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -142,12 +153,23 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./test_corgicoin --run_test='!DoS_tests/DoS_checkSig'
 
       - name: Run the functional tests under the sanitizers
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: |
           # The node's stderr is kept by the test framework, and a test fails on "runtime error:" (UBSan) or
           # "AddressSanitizer" in it, and on a node that does not stop cleanly. Leak detection is off for the daemon: it
           # ends with _Exit after a clean shutdown (no static destructors run), so what is still allocated then is not a leak.
           export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 UBSAN_OPTIONS=print_stacktrace=1
           python3 test/functional/test_runner.py --corgicoind build-san/corgicoind -j 2
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-1
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
   build-macos:
     runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
@@ -190,7 +212,18 @@ jobs:
           mkdir prev && tar xzf prev.tar.gz -C prev
 
       - name: Run functional tests (regtest)
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: CORGICOIND_ALT="$PWD/prev/corgicoin-v4.9.0.0-macos-arm64/corgicoind" python3 test/functional/test_runner.py --corgicoind build/corgicoind
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-2
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Bundle its libraries (runs on a Mac without Homebrew)
         run: |
@@ -415,11 +448,22 @@ jobs:
           make -j$(nproc) corgicoind
 
       - name: Run functional tests (regtest) on Windows
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: |
           # MSYS2 has no pyzmq package for the MINGW64 environment (only for UCRT64 and the clang ones), and feature_zmq.py must not be skipped:
           # it is built from source against MSYS2's libzmq. (The Windows Python runs these tests about ten times slower.)
           python3 -m pip install --break-system-packages pyzmq==26.4.0
           CORGICOIND_ALT="$PWD/../prev/build/corgicoind.exe" python3 test/functional/test_runner.py --corgicoind build/corgicoind.exe -j 2
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-3
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload Windows Qt wallet
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

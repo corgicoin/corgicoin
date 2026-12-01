@@ -376,7 +376,11 @@ class CorgiTestFramework:
         if not os.path.isfile(self.options.corgicoind):
             print("corgicoind not found at %r (use --corgicoind)" % self.options.corgicoind)
             sys.exit(2)
-        self.tmpdir = self.options.tmpdir or tempfile.mkdtemp(prefix="corgi_func_")
+        # CI sets CORGI_TEST_TMPROOT so that the datadirs of failed tests (passing ones are removed) are in one place to upload
+        root = os.environ.get("CORGI_TEST_TMPROOT")
+        if root:
+            os.makedirs(root, exist_ok=True)
+        self.tmpdir = self.options.tmpdir or tempfile.mkdtemp(prefix="corgi_func_", dir=root or None)
         ok = False
         try:
             self.setup_nodes()
@@ -407,6 +411,10 @@ class CorgiTestFramework:
             if os.path.exists(n.debug_log):
                 print("---- node%d debug.log (tail) ----" % n.index)
                 with open(n.debug_log, errors="replace") as f:
+                    print("".join(f.readlines()[-40:]))
+            if os.path.exists(n.stderr_log) and os.path.getsize(n.stderr_log):
+                print("---- node%d stderr (tail) ----" % n.index)
+                with open(n.stderr_log, errors="replace") as f:
                     print("".join(f.readlines()[-40:]))
         sys.exit(1)
 
