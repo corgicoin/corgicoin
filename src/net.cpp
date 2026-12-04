@@ -38,12 +38,8 @@ static constexpr int MAX_OUTBOUND_CONNECTIONS = 8;
 // log files, blk files) and cap the number of peers accordingly.
 int GetMaxConnections()
 {
-#ifdef WIN32
-    return static_cast<int>(GetArg("-maxconnections", 125));
-#else
     static const int nCeiling = FD_SETSIZE - 1 - 150;
     return static_cast<int>(std::min<int64>(GetArg("-maxconnections", 125), nCeiling));
-#endif
 }
 
 void ThreadMessageHandler2(void* parg);
