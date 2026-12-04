@@ -25,9 +25,8 @@ def ser_varstr(s):
     b = s if isinstance(s, bytes) else s.encode()
     if len(b) < 0xfd:
         return bytes([len(b)]) + b
-    if len(b) <= 0xffff:
-        return bytes([0xfd]) + struct.pack("<H", len(b)) + b
-    return bytes([0xfe]) + struct.pack("<I", len(b)) + b
+    assert len(b) <= 0xffff
+    return bytes([0xfd]) + struct.pack("<H", len(b)) + b
 
 
 def ser_addr(host="127.0.0.1", port=0):

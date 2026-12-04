@@ -379,18 +379,10 @@ void Serialize(Stream& os, const std::basic_string<C>& str, int, int)
 template<typename Stream, typename C>
 void Unserialize(Stream& is, std::basic_string<C>& str, int, int)
 {
-    // Limit size per read so a bogus size value cannot make us allocate up to MAX_SIZE before a single byte has arrived (as the
-    // vector reader below does)
-    str.clear();
     unsigned int nSize = ReadCompactSize(is);
-    unsigned int i = 0;
-    while (i < nSize)
-    {
-        unsigned int blk = std::min(nSize - i, (unsigned int)(1 + 4999999 / sizeof(C)));
-        str.resize(i + blk);
-        is.read(reinterpret_cast<char*>(&str[i]), blk * sizeof(C));
-        i += blk;
-    }
+    str.resize(nSize);
+    if (nSize != 0)
+        is.read(reinterpret_cast<char*>(&str[0]), nSize * sizeof(str[0]));
 }
 
 
