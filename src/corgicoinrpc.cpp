@@ -2351,13 +2351,18 @@ Value encryptwallet(const Array& params, bool fHelp)
             "encryptwallet <passphrase>\n"
             "Encrypts the wallet with <passphrase>.");
 
-    if (!pwalletMain->EncryptWallet(strWalletPass))
+    bool fRewritten = true;
+    if (!pwalletMain->EncryptWallet(strWalletPass, &fRewritten))
         throw JSONRPCError(-16, "Error: Failed to encrypt the wallet.");
 
     // BDB seems to have a bad habit of writing old data into
     // slack space in .dat files; that is bad if the old data is
     // unencrypted private keys.  So:
     StartShutdown();
+    if (!fRewritten)
+        return "wallet encrypted; CorgiCoin server stopping, restart to run with encrypted wallet. WARNING: the wallet file could not be "
+               "rewritten after encryption (see debug.log), so it may still hold your old unencrypted keys in free space, and so may "
+               "any copy of wallet.dat made before. After restarting, send your coins to a new address, and destroy the old copies.";
     return "wallet encrypted; CorgiCoin server stopping, restart to run with encrypted wallet";
 }
 
