@@ -218,6 +218,21 @@ bool static Socks4(const CService &addrDest, SOCKET& hSocket)
     return true;
 }
 
+// Read exactly nLen bytes (a proxy may answer in pieces), or fail. A short read, a closed connection and an error
+// are all failures; nothing is written past the nLen asked for.
+static bool RecvExactly(SOCKET hSocket, char* pch, size_t nLen)
+{
+    size_t nGot = 0;
+    while (nGot < nLen)
+    {
+        const int n = recv(hSocket, pch + nGot, static_cast<int>(nLen - nGot), 0);
+        if (n <= 0)
+            return false;
+        nGot += static_cast<size_t>(n);
+    }
+    return true;
+}
+
 bool static Socks5(string strDest, int port, SOCKET& hSocket)
 {
     LogPrintf("SOCKS5 connecting %s\n", strDest.c_str());
@@ -294,15 +309,18 @@ bool static Socks5(string strDest, int port, SOCKET& hSocket)
     char pchRet3[256];
     switch (pchRet2[3])
     {
-        case 0x01: ret = recv(hSocket, pchRet3, 4, 0) != 4; break;
-        case 0x04: ret = recv(hSocket, pchRet3, 16, 0) != 16; break;
+        case 0x01: ret = !RecvExactly(hSocket, pchRet3, 4); break;
+        case 0x04: ret = !RecvExactly(hSocket, pchRet3, 16); break;
         case 0x03:
         {
-            ret = recv(hSocket, pchRet3, 1, 0) != 1;
-            if (ret)
-                return LogError("Error reading from proxy");
-            int nRecv = pchRet3[0];
-            ret = recv(hSocket, pchRet3, nRecv, 0) != nRecv;
+            // The length is one unsigned byte (0 to 255), and the buffer holds 256. It used to go through a signed char, so
+            // a proxy that sent 0x80 or more made it a negative count, which recv() takes as a huge one.
+            ret = !RecvExactly(hSocket, pchRet3, 1);
+            if (!ret)
+            {
+                const size_t nRecv = static_cast<unsigned char>(pchRet3[0]);
+                ret = !RecvExactly(hSocket, pchRet3, nRecv);
+            }
             break;
         }
         default: closesocket(hSocket); return LogError("Error: malformed proxy response");
@@ -312,7 +330,7 @@ bool static Socks5(string strDest, int port, SOCKET& hSocket)
         closesocket(hSocket);
         return LogError("Error reading from proxy");
     }
-    if (recv(hSocket, pchRet3, 2, 0) != 2)
+    if (!RecvExactly(hSocket, pchRet3, 2))
     {
         closesocket(hSocket);
         return LogError("Error reading from proxy");
