@@ -166,6 +166,43 @@ jobs:
           export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 UBSAN_OPTIONS=print_stacktrace=1
           python3 test/functional/test_runner.py --corgicoind build-san/corgicoind -j 2
 
+  build-linux-ubuntu2604:
+    # the same daemon, built on Ubuntu 26.04 (Boost 1.90, OpenSSL 3.5): the 24.04 build links Boost 1.83 and Berkeley DB 5.3,
+    # which 26.04 doesn't install by default. In a container, so it doesn't wait on a GitHub 26.04 runner.
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 90
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
+          DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y \
+            build-essential \
+            cmake \
+            curl \
+            ca-certificates \
+            git \
+            libboost-all-dev \
+            libssl-dev \
+            libdb++-dev \
+            libminiupnpc-dev
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Build LevelDB (the pinned release, static, the same on every platform)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+
+      - name: Build daemon
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=ON -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc)
+
+      - name: Run tests
+        run: |
+          cd build
+          ./test_corgicoin
+
   build-macos:
     runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 90
