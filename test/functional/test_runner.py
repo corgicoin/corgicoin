@@ -78,6 +78,7 @@ TESTS = [
     "rpc_mining_info.py",
     "rpc_submitblock.py",
     "rpc_getblocktemplate.py",
+    "rpc_gbt_mintime.py",
     "mining_feerate_blocks.py",
     "rpc_gettxoutsetinfo.py",
     "mining_getwork.py",

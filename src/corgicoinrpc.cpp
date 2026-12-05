@@ -2784,6 +2784,10 @@ Value getblocktemplate(const Array& params, bool fHelp)
         Array transactions;
         map<uint256, int64_t> setTxIndex;
         int i = 0;
+        // The earliest time a miner may stamp the block with. A transaction with a time-based nLockTime and a non-final input is
+        // in the template because it is final at the template's time; a miner that moves the time back (it is mutable) to below
+        // its locktime would make the block invalid, so mintime may not be lower than the locktime plus one.
+        int64_t nMinTime = (int64_t)pindexPrev->GetMedianTimePast() + 1;
         CTxDB txdb("r");
         for (CTransaction& tx : pblock->vtx)
         {
@@ -2792,6 +2796,16 @@ Value getblocktemplate(const Array& params, bool fHelp)
 
             if (tx.IsCoinBase())
                 continue;
+
+            if (tx.nLockTime >= (unsigned int)LOCKTIME_THRESHOLD)
+            {
+                bool fAllFinal = true;
+                for (const CTxIn& txin : tx.vin)
+                    if (!txin.IsFinal())
+                        fAllFinal = false;
+                if (!fAllFinal)
+                    nMinTime = std::max<int64_t>(nMinTime, (int64_t)tx.nLockTime + 1);
+            }
 
             Object entry;
 
@@ -2844,7 +2858,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
         result.emplace_back("coinbaseaux", aux);
         result.emplace_back("coinbasevalue", (int64_t)pblock->vtx[0].vout[0].nValue);
         result.emplace_back("target", hashTarget.GetHex());
-        result.emplace_back("mintime", (int64_t)pindexPrev->GetMedianTimePast()+1);
+        result.emplace_back("mintime", nMinTime);
         result.emplace_back("mutable", aMutable);
         result.emplace_back("noncerange", "00000000ffffffff");
         result.emplace_back("sigoplimit", (int64_t)MAX_BLOCK_SIGOPS);
