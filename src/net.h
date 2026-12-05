@@ -28,7 +28,7 @@
 class CRequestTracker;
 class CNode;
 class CBlockIndex;
-extern int nBestHeight;
+extern std::atomic<int> nBestHeight;
 
 
 
@@ -471,6 +471,13 @@ public:
     }
 
 
+
+    // the size of the send buffer, read under its lock (the socket thread erases from it as it sends)
+    size_t SendBufferBytes()
+    {
+        LOCK(cs_vSend);
+        return vSend.size();
+    }
 
     void BeginMessage(const char* pszCommand)
     {

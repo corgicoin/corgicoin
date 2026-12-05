@@ -902,7 +902,7 @@ bool AppInit2()
 
     //// debug print
     LogPrintf("mapBlockIndex.size() = %d\n",   (int)mapBlockIndex.size());
-    LogPrintf("nBestHeight = %d\n",            nBestHeight);
+    LogPrintf("nBestHeight = %d\n",            nBestHeight.load());
     LogPrintf("setKeyPool.size() = %d\n",      (int)pwalletMain->setKeyPool.size());
     LogPrintf("mapWallet.size() = %d\n",       (int)pwalletMain->mapWallet.size());
     LogPrintf("mapAddressBook.size() = %d\n",  (int)pwalletMain->mapAddressBook.size());

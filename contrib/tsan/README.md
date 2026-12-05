@@ -18,12 +18,10 @@ Fixed here: `nWalletDBUpdated` (plain integer bumped by every wallet write, watc
 (read by `StopNode` while the threads count themselves in and out), `fRequestShutdown`, and `gmtime()` (a buffer shared by all
 threads, used for log time stamps and the HTTP `Date` header). Also made atomic: the per-peer `fNetworkNode`, `nMinPingUsecTime`, `nPingNonceSent`, `nPingUsecStart` (written by the message thread, read by `getpeerinfo` and the socket thread) and `nWalletUnlockTime`; `nTimeConnected` is now set before a new peer is visible to other threads; the socket thread checks `vSend.empty()` under `cs_vSend`.
 
-Still reported (87 of 132 tests passed under TSan after these fixes; the rest hit one of these):
+Still reported (118 of 132 tests passed under TSan with these fixes, 4 skipped; some of the 10 that did not were slowed past their time limits by the instrumentation or were run from a copy of the tree without `contrib` in it, so they are not all real reports):
 
-- `pindexBest`, `nBestHeight`, `hashBestChain` and the chain work globals are written in `SetBestChain` under `cs_main` and read
-  without it (`GetWarnings`, `getwalletinfo`, `ProcessMessage`). The fix is to read them under `cs_main` or make the pointer
-  atomic; it touches many call sites, so it is not part of this change. It is the biggest group (about a quarter of the reports).
-- `CDataStream` of a peer: the socket thread erases from `vSend` (`net.cpp` send path) while another thread reads its size or
-  read position; the receive buffer `vRecv` has the same shape (plan 1.4; #249 changes who closes the socket and clears the
-  buffer, and has not been run under this job).
-- Two lock-order reports that are not inside Berkeley DB.
+- `CNode::fDisconnect` is a plain bool set by the message thread (`ProcessGetData`) and read by the socket thread (plan 1.4;
+  #249 makes it atomic and has not been run under this job).
+- Lock-order reports (5 in the whole suite, among the nodes of 4 tests) between locks that are not inside Berkeley DB. The
+  report does not name the locks in the test framework's excerpt; run one test by hand with `TSAN_OPTIONS=second_deadlock_stack=1`
+  and read the stderr file.

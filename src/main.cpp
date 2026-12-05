@@ -40,12 +40,12 @@ map<uint256, CBlockIndex*> mapBlockIndex;
 uint256 hashGenesisBlock = hashGenesisBlockOfficial;
 static CBigNum bnProofOfWorkLimit(~uint256(0) >> 20); // CorgiCoin: starting difficulty is 1 / 2^12
 CBlockIndex* pindexGenesisBlock = nullptr;
-int nBestHeight = -1;
+std::atomic<int> nBestHeight(-1);
 CBigNum bnBestChainWork = 0;
 CBigNum bnBestInvalidWork = 0;
 set<uint256> setInvalidatedBlocks;
 uint256 hashBestChain = 0;
-CBlockIndex* pindexBest = nullptr;
+AtomicPtr<CBlockIndex> pindexBest;
 int64 nTimeBestReceived = 0;
 
 CMedianFilter<int> cPeerBlockCounts(5, 0); // Amount of blocks that other nodes claim to have
@@ -1801,7 +1801,7 @@ void static InvalidChainFound(CBlockIndex* pindexNew)
       pindexNew->bnChainWork.ToString().c_str(), DateTimeStrFormat("%x %H:%M:%S",
       pindexNew->GetBlockTime()).c_str());
     LogPrintf("InvalidChainFound:  current best=%s  height=%d  work=%s  date=%s\n",
-      hashBestChain.ToString().substr(0,20).c_str(), nBestHeight, bnBestChainWork.ToString().c_str(),
+      hashBestChain.ToString().substr(0,20).c_str(), nBestHeight.load(), bnBestChainWork.ToString().c_str(),
       DateTimeStrFormat("%x %H:%M:%S", pindexBest->GetBlockTime()).c_str());
     if (pindexBest && bnBestInvalidWork > bnBestChainWork + pindexBest->GetBlockWork() * 6)
         LogPrintf("InvalidChainFound: WARNING: Displayed transactions may not be correct!  You may need to upgrade, or other nodes may need to upgrade.\n");
@@ -2633,7 +2633,7 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
     nTimeBestReceived = GetTime();
     nTransactionsUpdated++;
     LogPrintf("SetBestChain: new best=%s  height=%d  work=%s  date=%s\n",
-      hashBestChain.ToString().substr(0,20).c_str(), nBestHeight, bnBestChainWork.ToString().c_str(),
+      hashBestChain.ToString().substr(0,20).c_str(), nBestHeight.load(), bnBestChainWork.ToString().c_str(),
       DateTimeStrFormat("%x %H:%M:%S", pindexBest->GetBlockTime()).c_str());
 
     // Check the version of the last 100 blocks to see if we need to upgrade:
@@ -2791,7 +2791,7 @@ bool InvalidateBlock(CBlockIndex* pindex, string& strError)
         }
         LogPrintf("InvalidateBlock: invalidated %s, new best=%s  height=%d\n",
           pindex->GetBlockHash().ToString().substr(0,20).c_str(),
-          hashBestChain.ToString().substr(0,20).c_str(), nBestHeight);
+          hashBestChain.ToString().substr(0,20).c_str(), nBestHeight.load());
         uiInterface.NotifyBlocksChanged();
     }
 
@@ -3613,7 +3613,7 @@ static void ProcessGetData(CNode* pfrom)
     while (!pfrom->vRecvGetData.empty())
     {
         // Don't bother if send buffer is too full to respond anyway
-        if (pfrom->vSend.size() >= SendBufferSize())
+        if (pfrom->SendBufferBytes() >= SendBufferSize())
             break;
         if (fShutdown)
             return;
@@ -4389,7 +4389,7 @@ bool ProcessMessages(CNode* pfrom)
     while(true)
     {
         // Don't bother if send buffer is too full to respond anyway
-        if (pfrom->vSend.size() >= SendBufferSize())
+        if (pfrom->SendBufferBytes() >= SendBufferSize())
             break;
         // this maintains the order of responses
         if (!pfrom->vRecvGetData.empty())
@@ -4524,7 +4524,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                 pto->PushMessage("ping", nonce);
             }
         }
-        else if (pto->nLastSend && GetTime() - pto->nLastSend > 30 * 60 && pto->vSend.empty())
+        else if (pto->nLastSend && GetTime() - pto->nLastSend > 30 * 60 && pto->SendBufferBytes() == 0)
         {
             pto->PushMessage("ping");
         }

@@ -540,7 +540,7 @@ Value getblockcount(const Array& params, bool fHelp)
             "getblockcount\n"
             "Returns the number of blocks in the longest block chain.");
 
-    return nBestHeight;
+    return nBestHeight.load();
 }
 
 
@@ -5058,9 +5058,9 @@ Value exportblocks(const Array& params, bool fHelp)
 
     std::string strFile = params[0].get_str();
     const int nStart = params.size() > 1 ? params[1].get_int() : 0;
-    const int nEnd = params.size() > 2 ? params[2].get_int() : nBestHeight;
+    const int nEnd = params.size() > 2 ? params[2].get_int() : nBestHeight.load();
     if (nStart < 0 || nEnd > nBestHeight || nStart > nEnd)
-        throw JSONRPCError(-8, strprintf("Block range out of bounds: the chain is %d blocks long", nBestHeight));
+        throw JSONRPCError(-8, strprintf("Block range out of bounds: the chain is %d blocks long", nBestHeight.load()));
     if (strFile.empty())
         throw JSONRPCError(-8, "No file name");
     // a relative name is in the data directory (the daemon's working directory is wherever it was started), as for dumpwallet
@@ -5255,7 +5255,7 @@ Value getmetrics(const Array& params, bool fHelp)
     auto metric = [&](const char* pszName, const char* pszType, const char* pszHelp, const std::string& strValue, const char* pszLabels = "") {
         s += strprintf("# HELP %s %s\n# TYPE %s %s\n%s%s %s\n", pszName, pszHelp, pszName, pszType, pszName, pszLabels, strValue.c_str());
     };
-    metric("corgicoin_blocks", "gauge", "Height of the best chain", strprintf("%d", nBestHeight));
+    metric("corgicoin_blocks", "gauge", "Height of the best chain", strprintf("%d", nBestHeight.load()));
     metric("corgicoin_difficulty", "gauge", "Difficulty of the best block", strprintf("%.8g", GetDifficulty()));
     metric("corgicoin_initial_block_download", "gauge", "1 while the node is still catching up", IsInitialBlockDownload() ? "1" : "0");
     // one metric, two samples: a second HELP or TYPE line for the same name is an error to a scraper

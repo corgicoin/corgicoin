@@ -104,7 +104,7 @@ bool DumpWalletToFile(CWallet* pwallet, const std::filesystem::path& path, bool 
 
     file << strprintf("# Wallet dump created by CorgiCoin %s\n", FormatFullVersion().c_str());
     file << strprintf("# * Created on %s\n", DateTimeStrFormat("%Y-%m-%dT%H:%M:%SZ", GetTime()).c_str());
-    file << strprintf("# * Best block at time of backup was %d (%s),\n", nBestHeight, hashBestChain.GetHex().c_str());
+    file << strprintf("# * Best block at time of backup was %d (%s),\n", nBestHeight.load(), hashBestChain.GetHex().c_str());
     if (pwallet->IsHDEnabled())
         file << strprintf("# * HD seed id %s. The recovery phrase is not in this file;\n"
                           "#   keys derived after this dump are only recoverable from the phrase.\n",
