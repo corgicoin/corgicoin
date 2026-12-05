@@ -18,7 +18,11 @@ class WalletNotifyBoundedTest(CorgiTestFramework):
         "import os, sys, time\n"
         "out, tag = sys.argv[1], sys.argv[2]\n"
         "open(os.path.join(out, 'start.' + tag), 'w').close()\n"
-        "time.sleep(2)\n"
+        "try:\n"
+        "    delay = float(open(os.path.join(out, 'delay')).read())\n"
+        "except (OSError, ValueError):\n"
+        "    delay = 0.2\n"
+        "time.sleep(delay)\n"
         "open(os.path.join(out, 'end.' + tag), 'w').close()\n"
     )
 
@@ -39,6 +43,8 @@ class WalletNotifyBoundedTest(CorgiTestFramework):
         for n in os.listdir(out):
             os.remove(os.path.join(out, n))
 
+        with open(os.path.join(out, "delay"), "w") as f:
+            f.write("8")      # long enough that the sends, however slow the machine, overlap the commands
         self.log("30 sends in a burst: no more than 8 commands run at the same time")
         addr = node.getnewaddress()
         for _ in range(30):
