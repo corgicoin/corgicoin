@@ -109,6 +109,25 @@ jobs:
       - name: Run the signature functional tests (regtest)
         run: python3 test/functional/test_runner.py --corgicoind build/corgicoind rpc_standard_signatures.py rpc_sighash_single.py rpc_multisig_limits.py wallet_send.py feature_regtest_basics.py
 
+  contrib-tests:
+    # The bridge, the explorer and the web wallet have tests of their own; nothing ran them before. They need no daemon.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Bridge and explorer (pytest)
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -r contrib/bridge/requirements-dev.txt -r contrib/explorer/requirements.txt
+          /tmp/venv/bin/python -m pytest contrib/bridge/tests contrib/explorer/tests -q
+
+      - name: Web wallet (node --test)
+        working-directory: contrib/webwallet
+        run: |
+          node --version
+          npm test
+
   sanitizers:
     # Unit tests under AddressSanitizer (memory errors, leaks), UBSan (undefined behaviour) and the
     # standard library's assertions (-D_GLIBCXX_ASSERTIONS), which stop on out-of-range vector access
@@ -137,9 +156,7 @@ jobs:
       - name: Run unit tests under the sanitizers
         run: |
           cd build-san
-          # DoS_checkSig asserts on wall-clock timing (cached vs. uncached signature checks), which an
-          # instrumented build makes unreliable: it fails about half the time even on unmodified master.
-          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./test_corgicoin --run_test='!DoS_tests/DoS_checkSig'
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./test_corgicoin
 
       - name: Run the functional tests under the sanitizers
         run: |
@@ -167,7 +184,7 @@ jobs:
             git \
             libboost-all-dev \
             libssl-dev \
-            libdb++-dev \
+            libdb5.3++-dev \
             libminiupnpc-dev
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -409,20 +426,20 @@ jobs:
         id: msys
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-boost
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-db
-            mingw-w64-x86_64-qt6-base
-            mingw-w64-x86_64-miniupnpc
-            mingw-w64-x86_64-python
-            mingw-w64-x86_64-python-pip
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-zeromq
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-db
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-zeromq
             make
 
       - name: Build LevelDB (the pinned release, static)
@@ -453,7 +470,7 @@ jobs:
 
       - name: Run functional tests (regtest) on Windows
         run: |
-          # MSYS2 has no pyzmq package for the MINGW64 environment (only for UCRT64 and the clang ones), and feature_zmq.py must not be skipped:
+          # feature_zmq.py must not be skipped, so pyzmq is installed here:
           # it is built from source against MSYS2's libzmq. (The Windows Python runs these tests about ten times slower.)
           python3 -m pip install --break-system-packages pyzmq==26.4.0
           CORGICOIND_ALT="$PWD/../prev/build/corgicoind.exe" python3 test/functional/test_runner.py --corgicoind build/corgicoind.exe -j 2
