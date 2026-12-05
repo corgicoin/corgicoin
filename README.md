@@ -6,7 +6,7 @@
 
 CorgiCoin is a Scrypt-based Proof of Work cryptocurrency. Originally launched in 2014 as a fork of Dogecoin (itself from Litecoin/Bitcoin), CorgiCoin is back in 2026 with a fully modernized codebase and a vision to bridge PoW mining with the Solana memecoin ecosystem through a proof-of-burn token bridge and partner program.
 
-**Version 4.10.0.0** — fully modernized, network live, with a multipartner cross-chain burn bridge, LWMA difficulty, AuxPoW merged mining with pool RPCs and ZeroMQ notifications, an HD (seed-phrase) wallet with Coin Control, and a non-custodial web wallet:
+**Version 4.15.0.0** — fully modernized, network live, with a multipartner cross-chain burn bridge, LWMA difficulty, AuxPoW merged mining with pool RPCs and ZeroMQ notifications, an HD (seed-phrase) wallet with Coin Control, and a non-custodial web wallet:
 - C++17 codebase (modernized from C++03)
 - OpenSSL 3.x, Qt 5/6, nlohmann/json, std::filesystem
 - Proper logging framework with categories
@@ -119,7 +119,8 @@ rpcport=62555
 
 ## Version History
 
-### Unreleased
+### v4.15.0.0 — Headers-first sync, replace-by-fee, watch-only wallets and a hardened network
+- **Linux builds for Ubuntu 24.04 and 26.04.** The release now has a daemon built on each; the 24.04 one needs Boost 1.83 and Berkeley DB 5.3, which 26.04 no longer installs by default, so pick the archive for your release.
 - **Replace-by-fee (BIP 125), off by default** (#181): `-mempoolreplacement` lets this node relay and mine a replacement that pays more for a transaction that signalled it can be replaced; `-walletrbf` makes the wallet's sends signal, and `bumpfee <txid> [fee]` raises their fee. `gettransaction` and `listtransactions` report `bip125-replaceable`. **Never accept a 0-confirmation payment that is `bip125-replaceable: yes`** (see `doc/replace-by-fee.md`). A wallet transaction replaced by someone else is abandoned
 - **Watch-only and encrypted backups** (#183): `importaddress`, `importpubkey`, `getwatchonlybalance`, `listwatchonlyunspent`; `fundrawtransaction` for offline signing; keys carry their creation time and HD path (`validateaddress`), and `importprivkey` takes a timestamp; `verifywallet`; `exportwalletencrypted` / `importwalletencrypted` (scrypt and AES-256-GCM). A backup's recovery phrase is taken only with `adoptphrase=true`, into a wallet that has none
 - **Unspent-output set in LevelDB, in shadow mode** (#192): built beside the block index at the first start (this takes a while on a long chain) and checked against it on every block; nothing depends on it yet. `gettxoutsetinfo coins` reads it. Release builds now link the pinned LevelDB 1.23
