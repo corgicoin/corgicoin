@@ -523,6 +523,14 @@ bool AppInit2()
         bnMinimumChainWork.SetHex(MAINNET_MINIMUM_CHAIN_WORK);
     }
 
+    if (mapArgs.count("-rpcport"))
+    {
+        // the port is an unsigned 16-bit number further down: 65537 would quietly become 1
+        const int64 nPort = GetArg("-rpcport", 0);
+        if (nPort < 1 || nPort > 65535)
+            return InitError(strprintf(_("-rpcport must be a port number between 1 and 65535, not '%s'"), mapArgs["-rpcport"].c_str()));
+    }
+
     if (mapArgs.count("-maxuploadtarget"))
     {
         const int64 nMiB = GetArg("-maxuploadtarget", 0);
