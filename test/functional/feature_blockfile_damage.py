@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""What a node does today when its block file is damaged: a cut-off tail or a flipped byte stops it at start-up; a zeroed tail does not.
+"""What a node does today when its block file is damaged: a cut-off tail or a flipped byte stops it at start-up; a zeroed tail now does too (it used to run on with the damaged tip).
 
-This records the current behaviour (plan 2.1) so that a change to it, such as a verified -reindex or rolling the best-chain
-pointer back past an unreadable tail block (plan 2.2/2.3), shows up as a deliberate change to this test. The damage is
+This records the behaviour (plan 2.1) so that a change to it, such as a verified -reindex that repairs the node instead of refusing,
+(plan 2.3), shows up as a deliberate change to this test. The damage is
 what a crash leaves behind: the last block only partly on disk, or the index ahead of the data.
 """
 import os
@@ -59,20 +59,21 @@ class BlockFileDamageTest(CorgiTestFramework):
         damage("the last 100 bytes cut off", truncate)
         damage("one byte flipped a third of the way in", flip_byte)
 
-        self.log("the last 100 bytes zeroed: the node starts, finds the bad block, and cannot roll back from it")
-        # KNOWN FAULT, recorded as it is today (plan 2.2): the check at start-up finds block 30 unreadable and tries to move the
-        # best-chain pointer back to 29, but undoing block 30 needs its transactions, which are the damaged part, so the move fails
-        # and the node runs on with block 30 as its tip. A fix makes this test fail on purpose: update it with the fix.
+        self.log("the last 100 bytes zeroed: the node finds the bad block, cannot undo it, and refuses to start with a message that says what to do")
         shutil.copyfile(good, blk)
         zero_tail()
-        node.start()
+        try:
+            node.start()
+        except AssertionFailed as e:
+            assert "exited during startup" in str(e), str(e)
+        else:
+            raise AssertionFailed("the node started with a damaged tip block")
         log = open(node.debug_log, errors="replace").read()
         tail = log[log.rfind("Verifying last"):]
         assert "found bad block at 30" in tail, tail[:600]
-        assert "moving best chain pointer back to block 29" in tail
         assert "Reorganize() : DisconnectBlock" in tail and "failed" in tail
-        assert_equal(node.getblockcount(), 30)          # still on the damaged tip
-        node.stop()
+        assert "cannot move the best chain back to block 29" in tail and "Restore the block files" in tail, tail[-600:]
+        assert "Done loading" not in tail
 
         self.log("with the file back the node starts on the same chain")
         shutil.copyfile(good, blk)
