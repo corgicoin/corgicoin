@@ -856,6 +856,7 @@ bool AppInit2()
         uiInterface.InitMessage(_("Rescanning..."));
         LogPrintf("Rescanning last %i blocks (from block %i)...\n", pindexBest->nHeight - pindexRescan->nHeight, pindexRescan->nHeight);
         nStart = GetTimeMillis();
+        LOCK(cs_main);      // the network threads are not running yet, but the lock order and the chain walk are the same as everywhere else
         pwalletMain->ScanForWalletTransactions(pindexRescan, true);
         LogPrintf(" rescan      %15" PRI64d "ms\n", GetTimeMillis() - nStart);
     }
@@ -925,7 +926,10 @@ bool AppInit2()
     LogPrintf("Done loading\n");
 
     // Add wallet transactions that aren't already in a block to mapTransactions
-    pwalletMain->ReacceptWalletTransactions();
+    {
+        LOCK(cs_main);      // the node threads are running by now: this reads the chain and the pool
+        pwalletMain->ReacceptWalletTransactions();
+    }
 
 #if !defined(QT_GUI)
     // Loop until process is exit()ed from shutdown() function,
