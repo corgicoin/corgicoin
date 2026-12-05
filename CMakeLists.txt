@@ -53,6 +53,9 @@ option(ENABLE_WERROR_FORMAT "Make a printf format that does not match its argume
 if(WIN32)
     set(WINDOWS TRUE)
     add_definitions(-DWIN32)
+    # select() takes at most FD_SETSIZE sockets, and winsock's default is 64: with more peers than that the ones past
+    # the 64th were silently never polled. 1024 matches Linux and macOS (see GetMaxConnections).
+    add_definitions(-DFD_SETSIZE=1024)
 elseif(APPLE)
     set(MACOSX TRUE)
     add_definitions(-DMAC_OSX -DMSG_NOSIGNAL=0)
