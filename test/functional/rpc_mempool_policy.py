@@ -24,7 +24,8 @@ class MempoolPolicyTest(CorgiTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
-        node.generate(1000)
+        for _ in range(10):         # in batches: one call for 1000 blocks takes a minute on its own and passes the RPC timeout on a loaded machine
+            node.generate(100)
         utxos = node.listunspent()
         assert len(utxos) >= 950, len(utxos)
         dest = node.getnewaddress()
