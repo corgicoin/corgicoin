@@ -4015,6 +4015,25 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             return LogError("getblocks locator size = %u", (unsigned)locator.Size());
         }
 
+        {
+            // Each answer walks up to 500 blocks and queues their announcements. A peer gets a burst of 10 and one more a second
+            // (an honest node asks once per batch of 500, after the last one has been requested); the rest are not answered and not
+            // scored, like getheaders. Before, 6,000 of them in one write kept the message thread busy for seconds.
+            const int64 nNowBlocks = GetTime();
+            if (pfrom->nGetBlocksTokensTime == 0)
+                pfrom->nGetBlocksTokensTime = nNowBlocks;
+            pfrom->dGetBlocksTokens = std::min<double>(MAX_GETBLOCKS_BURST, pfrom->dGetBlocksTokens + (double)(nNowBlocks - pfrom->nGetBlocksTokensTime));
+            pfrom->nGetBlocksTokensTime = nNowBlocks;
+            if (pfrom->dGetBlocksTokens < 1)
+            {
+                if (!pfrom->fGetBlocksThrottleLogged)
+                    LogPrintf("getblocks from %s not answered: too many too fast (further ones are not logged)\n", pfrom->addr.ToString().c_str());
+                pfrom->fGetBlocksThrottleLogged = true;
+                return true;
+            }
+            pfrom->dGetBlocksTokens -= 1;
+        }
+
         // Find the last block the caller has in the main chain
         CBlockIndex* pindex = locator.GetBlockIndex();
 
@@ -4022,12 +4041,12 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (pindex)
             pindex = pindex->pnext;
         int nLimit = 500;
-        LogPrintf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
+        if (fDebug) LogPrintf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
         for (; pindex; pindex = pindex->pnext)
         {
             if (pindex->GetBlockHash() == hashStop)
             {
-                LogPrintf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+                if (fDebug) LogPrintf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
                 break;
             }
             pfrom->PushInventory(CInv(static_cast<int>(MsgType::Block), pindex->GetBlockHash()));
@@ -4035,7 +4054,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             {
                 // When this block is requested, we'll send an inv that'll make them
                 // getblocks the next batch of inventory.
-                LogPrintf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+                if (fDebug) LogPrintf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
                 pfrom->hashContinue = pindex->GetBlockHash();
                 break;
             }
