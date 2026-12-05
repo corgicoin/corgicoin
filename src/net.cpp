@@ -73,7 +73,7 @@ static bool vfReachable[NET_MAX] = {};
 static bool vfLimited[NET_MAX] = {};
 static std::unique_ptr<CNode> pnodeLocalHost;
 uint64 nLocalHostNonce = 0;
-std::array<int, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
+std::array<std::atomic<int>, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
 static std::vector<SOCKET> vhListenSocket;
 CAddrMan addrman;
 

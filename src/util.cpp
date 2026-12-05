@@ -65,7 +65,7 @@ bool fDebug = false;
 bool fDebugNet = false;
 bool fPrintToConsole = false;
 bool fPrintToDebugger = false;
-bool fRequestShutdown = false;
+std::atomic<bool> fRequestShutdown(false);
 std::atomic<bool> fShutdown(false);
 bool fDaemon = false;
 bool fServer = false;

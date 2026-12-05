@@ -136,7 +136,7 @@ extern bool fDiscover;
 extern bool fUseUPnP;
 extern uint64 nLocalServices;
 extern uint64 nLocalHostNonce;
-extern std::array<int, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
+extern std::array<std::atomic<int>, static_cast<int>(ThreadId::Max)> vnThreadsRunning;   // read by StopNode while the threads count themselves in and out
 extern CAddrMan addrman;
 
 extern std::vector<CNode*> vNodes;

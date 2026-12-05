@@ -115,7 +115,7 @@ extern bool fDebug;
 extern bool fDebugNet;
 extern bool fPrintToConsole;
 extern bool fPrintToDebugger;
-extern bool fRequestShutdown;
+extern std::atomic<bool> fRequestShutdown;
 extern std::atomic<bool> fShutdown;   // set by the shutdown thread, read by every worker thread
 extern bool fDaemon;
 extern bool fServer;
@@ -345,7 +345,13 @@ inline int64 GetTimeMicros()
 inline std::string DateTimeStrFormat(const char* pszFormat, int64 nTime)
 {
     time_t n = nTime;
-    struct tm* ptmTime = gmtime(&n);
+    struct tm tmTime;      // gmtime() hands out a buffer shared by every thread
+#ifdef WIN32
+    gmtime_s(&tmTime, &n);
+#else
+    gmtime_r(&n, &tmTime);
+#endif
+    struct tm* ptmTime = &tmTime;
     char pszTime[200];
     strftime(pszTime, sizeof(pszTime), pszFormat, ptmTime);
     return pszTime;

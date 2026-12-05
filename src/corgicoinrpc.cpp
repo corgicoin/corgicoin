@@ -3958,7 +3958,13 @@ string rfc1123Time()
     char buffer[64];
     time_t now;
     time(&now);
-    struct tm* now_gmt = gmtime(&now);
+    struct tm tmNow;
+#ifdef WIN32
+    gmtime_s(&tmNow, &now);
+#else
+    gmtime_r(&now, &tmNow);
+#endif
+    struct tm* now_gmt = &tmNow;
     string locale(setlocale(LC_TIME, nullptr));
     setlocale(LC_TIME, "C"); // we want posix (aka "C") weekday/month strings
     strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S +0000", now_gmt);

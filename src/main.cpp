@@ -5267,7 +5267,7 @@ void static BitcoinMiner(CWallet *pwallet)
                         {
                             nLogTime = GetTime();
                             LogPrintf("%s ", DateTimeStrFormat("%x %H:%M", GetTime()).c_str());
-                            LogPrintf("hashmeter %3d CPUs %6.0f khash/s\n", vnThreadsRunning[static_cast<int>(ThreadId::Miner)], dHashesPerSec/1000.0);
+                            LogPrintf("hashmeter %3d CPUs %6.0f khash/s\n", vnThreadsRunning[static_cast<int>(ThreadId::Miner)].load(), dHashesPerSec/1000.0);
                         }
                     }
                 }
@@ -5324,7 +5324,7 @@ void static ThreadBitcoinMiner(void* parg)
     nHPSTimerStart = 0;
     if (vnThreadsRunning[static_cast<int>(ThreadId::Miner)] == 0)
         dHashesPerSec = 0;
-    LogPrintf("ThreadBitcoinMiner exiting, %d threads remaining\n", vnThreadsRunning[static_cast<int>(ThreadId::Miner)]);
+    LogPrintf("ThreadBitcoinMiner exiting, %d threads remaining\n", vnThreadsRunning[static_cast<int>(ThreadId::Miner)].load());
 }
 
 

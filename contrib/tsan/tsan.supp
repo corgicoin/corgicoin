@@ -1,0 +1,6 @@
+# ThreadSanitizer suppressions for the functional tests (see the sanitizers-tsan job in .github/workflows/build.yml).
+#
+# Berkeley DB is not built with TSan, and its own mutexes (its environment and database handles, taken in the same order by
+# every thread that opens a database) show up as lock-order inversions when TSan sees only the system library's side of them.
+# These are suppressed by library, so a report that has a CorgiCoin frame in it as well is still shown.
+deadlock:libdb_cxx
