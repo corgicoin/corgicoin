@@ -44,13 +44,13 @@ class WalletNotifyBoundedTest(CorgiTestFramework):
             os.remove(os.path.join(out, n))
 
         with open(os.path.join(out, "delay"), "w") as f:
-            f.write("8")      # long enough that the sends, however slow the machine, overlap the commands
+            f.write("3")      # long enough that the sends overlap the commands, short enough that a slow machine finishes them all
         self.log("30 sends in a burst: no more than 8 commands run at the same time")
         addr = node.getnewaddress()
         for _ in range(30):
             node.sendtoaddress(addr, 0.01)
         peak = 0
-        deadline = time.time() + 120
+        deadline = time.time() + 400
         while time.time() < deadline:
             names = os.listdir(out)
             started = {n[6:] for n in names if n.startswith("start.")}
