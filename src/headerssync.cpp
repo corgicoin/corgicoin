@@ -547,6 +547,11 @@ void HeadersFirstSendMessages(CNode* pto)
                   pto->addr.ToString().c_str(), (int)HeaderSyncTimeout(), (int)(HEADERS_FALLBACK_SECONDS / 60));
         pto->fSyncing = false;
         pto->fDisconnect = true;
+        // The peers are chosen under cs_vNodes and asked after it is let go. This thread holds pto->cs_vSend and takes cs_vNodes
+        // (as the rest of SendMessages does), so a peer's cs_vSend must not be taken inside cs_vNodes: that is the opposite order
+        // (ThreadSanitizer reports it, and any other thread that nested them the usual way would deadlock with this one)
+        std::vector<CNode*> vAsk;
+        {
         LOCK(cs_vNodes);
         int nAsked = 0;
         for (int nPass = 0; nPass < 2 && nAsked < 2; nPass++)
@@ -562,9 +567,18 @@ void HeadersFirstSendMessages(CNode* pto)
                 pnode->fSyncing = false;        // not waited on for headers while it is asked for blocks
                 pnode->fSyncStarted = false;    // asked for headers again once its fallback is over
                 pnode->nHeadersFallbackUntil = nNow + HEADERS_FALLBACK_SECONDS;
-                pnode->PushGetBlocks(pindexBest, uint256(0));
+                pnode->AddRef();
+                vAsk.push_back(pnode);
                 nAsked++;
             }
+        }
+        for (CNode* pnode : vAsk)
+            pnode->PushGetBlocks(pindexBest, uint256(0));
+        {
+            LOCK(cs_vNodes);
+            for (CNode* pnode : vAsk)
+                pnode->Release();
+        }
         return;
     }
 
