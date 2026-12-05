@@ -72,6 +72,11 @@ class ConfigHardeningTest(CorgiTestFramework):
         assert_equal(node.getblockcount(), 0)
         node.stop()
 
+        self.log("a -rpcport that is not a port number is refused (65537 used to become port 1)")
+        self.write_conf(node, "rpcuser=%s" % RPC_USER, "rpcpassword=%s" % RPC_PASS)
+        for bad in ("0", "65537", "-5", "abc"):
+            assert self.refuses_to_start(node, ["-rpcport=" + bad]), "the node started with -rpcport=" + bad
+
         self.log("an invalid -rpcbind is an error")
         self.write_conf(node, "rpcuser=%s" % RPC_USER, "rpcpassword=%s" % RPC_PASS)
         assert self.refuses_to_start(node, ["-rpcbind=not-an-ip"]), "the node started with -rpcbind=not-an-ip"
