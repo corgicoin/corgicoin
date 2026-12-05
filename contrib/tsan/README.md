@@ -21,7 +21,7 @@ threads, used for log time stamps and the HTTP `Date` header).
 Still reported (84 of 132 tests passed under TSan after those fixes; the rest hit one of these):
 
 - `CDataStream` receive buffer of a peer (`vRecv`) touched by the socket thread and the message thread without a common lock
-  (plan 1.4, fixed by #249).
+  (plan 1.4; #249 changes who closes the socket and clears the buffer, and has not been run under this job).
 - `pindexBest`, `nBestHeight` and the chain work globals written in `SetBestChain` under `cs_main` and read without it
   (for example in `ProcessMessage`, `getwalletinfo`).
 - `CNode::nMinPingUsecTime` and neighbouring per-peer counters written by the message thread and read by `getpeerinfo`.
