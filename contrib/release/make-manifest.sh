@@ -11,10 +11,20 @@ DIR=${1:?usage: make-manifest.sh <release-dir> [<gpg-key-id>]}
 KEY=${2:-}
 cd "$DIR"
 rm -f SHA256SUMS SHA256SUMS.asc
-FILES=$(ls -1 | LC_ALL=C sort)
-[ -n "$FILES" ] || { echo "no files in $DIR" >&2; exit 1; }
-# shellcheck disable=SC2086
-LC_ALL=C sha256sum $FILES > SHA256SUMS
+# the files, in byte order, one argument each: a name with a space in it stays one name. A name with a newline or a
+# backslash in it cannot be written in a manifest that tools read back line by line, so it is refused.
+export LC_ALL=C
+set --
+for f in *; do
+    [ -f "$f" ] || continue
+    case $f in
+        *\\*|*'
+'*) echo "refusing a file name with a backslash or a newline in it: $f" >&2; exit 1 ;;
+    esac
+    set -- "$@" "$f"
+done
+[ $# -gt 0 ] || { echo "no files in $DIR" >&2; exit 1; }
+sha256sum -- "$@" > SHA256SUMS
 echo "wrote $(wc -l < SHA256SUMS) entries to $DIR/SHA256SUMS"
 if [ -n "$KEY" ]; then
     gpg --batch --yes --local-user "$KEY" --armor --detach-sign --output SHA256SUMS.asc SHA256SUMS
