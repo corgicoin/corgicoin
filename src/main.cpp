@@ -2870,6 +2870,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos)
 
     // Construct new block index object
     CBlockIndex* pindexNew = HeadersTakeIndexFor(hash);     // headers-first held its header: the same entry, now with its data
+    const bool fFromHeaders = pindexNew != nullptr;
     if (pindexNew)
     {
         pindexNew->nFile = nFile;
@@ -2890,12 +2891,28 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos)
     pindexNew->bnChainWork = (pindexNew->pprev ? pindexNew->pprev->bnChainWork : 0) + pindexNew->GetBlockWork();
     pindexNew->fFailedChain = setInvalidatedBlocks.count(hash) || (pindexNew->pprev && pindexNew->pprev->fFailedChain);
 
+    // When the index entry cannot be stored the block is not accepted, and the entry made above is taken out again so that
+    // the block can be offered once more: its data is in the block file, but nothing points to it. (An entry that headers-first
+    // held goes back to it; one made here is freed.)
+    auto FailBlockIndex = [&](const char* pszWhy) {
+        mapBlockIndex.erase(hash);
+        if (fFromHeaders)
+            HeadersGiveBackIndex(pindexNew, hash);
+        else
+            delete pindexNew;
+        return LogError("AddToBlockIndex() : %s", pszWhy);
+    };
     CTxDB txdb;
     if (!txdb.TxnBegin())
-        return false;
-    txdb.WriteBlockIndex(CDiskBlockIndex(pindexNew));
+        return FailBlockIndex("TxnBegin failed");
+    if (!txdb.WriteBlockIndex(CDiskBlockIndex(pindexNew)) ||
+        (fRegTest && mapArgs.count("-testfailindexwrite") && pindexNew->nHeight == atoi(mapArgs["-testfailindexwrite"].c_str())))
+    {
+        txdb.TxnAbort();
+        return FailBlockIndex("WriteBlockIndex failed");
+    }
     if (!txdb.TxnCommit())
-        return false;
+        return FailBlockIndex("TxnCommit failed");
 
     // New best (never on a chain the operator invalidated)
     if (pindexNew->bnChainWork > bnBestChainWork && !pindexNew->fFailedChain && !ReorganisationTooDeep(pindexNew))
