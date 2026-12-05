@@ -22,6 +22,4 @@ Still reported (118 of 132 tests passed under TSan with these fixes, 4 skipped; 
 
 - `CNode::fDisconnect` is a plain bool set by the message thread (`ProcessGetData`) and read by the socket thread (plan 1.4;
   #249 makes it atomic and has not been run under this job).
-- Lock-order reports (5 in the whole suite, among the nodes of 4 tests) between locks that are not inside Berkeley DB. The
-  report does not name the locks in the test framework's excerpt; run one test by hand with `TSAN_OPTIONS=second_deadlock_stack=1`
-  and read the stderr file.
+- Lock-order reports (5 in the whole suite, in 4 different tests, and not repeatable: one of those tests passed clean when run by hand) between locks that are not inside Berkeley DB. The framework's excerpt of a report does not name the locks. The CI job keeps the stderr and debug logs of failed tests as the `tsan-datadirs` artifact; read the full report there.
