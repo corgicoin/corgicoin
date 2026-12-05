@@ -3129,7 +3129,10 @@ Value getauxblock(const Array& params, bool fHelp)
     if (params.size() == 0)
     {
         CScript scriptPubKey;
-        scriptPubKey.SetDestination(reservekey.GetReservedKey().GetID());
+        const CPubKey pubkeyAux = reservekey.GetReservedKey();
+        if (!pubkeyAux.IsValid())
+            throw JSONRPCError(-12, "Error: Keypool ran out, please call keypoolrefill first");
+        scriptPubKey.SetDestination(pubkeyAux.GetID());
         return AuxMiningCreateBlock(scriptPubKey);
     }
     return AuxMiningSubmitBlock(params[0].get_str(), params[1].get_str(), reservekey);
