@@ -77,3 +77,14 @@ def test_rpc_error_carries_the_daemons_code(mock_post):
     with pytest.raises(bridge.RPCError) as info:
         bridge.CorgiRPC("http://test", "u", "p").call("getblockcount")
     assert info.value.code == -28
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:62555", "http://localhost:62555", "http://[::1]:62555", "https://node.example:62555"])
+def test_rpc_url_that_keeps_the_password_local_or_encrypted_is_accepted(url):
+    assert bridge.check_rpc_url(url) == url
+
+
+@pytest.mark.parametrize("url", ["http://203.0.113.5:62555", "http://node.example:62555", "ftp://127.0.0.1", "127.0.0.1:62555"])
+def test_rpc_url_that_would_send_the_password_in_the_clear_is_refused(url):
+    with pytest.raises(SystemExit):
+        bridge.check_rpc_url(url)
