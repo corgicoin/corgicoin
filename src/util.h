@@ -223,6 +223,8 @@ std::string FormatFullVersion();
 std::string FormatSubVersion(const std::string& name, int nClientVersion, const std::vector<std::string>& comments);
 void AddTimeData(const CNetAddr& ip, int64 nTime);
 void runCommand(std::string strCommand);
+// Run a -blocknotify or -walletnotify command on one of a few worker threads (bounded; false if it could not be queued)
+bool QueueNotifyCommand(const std::string& strCommand);
 
 
 

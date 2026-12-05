@@ -1005,16 +1005,10 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
             if (!strCmd.empty())
             {
                 boost::replace_all(strCmd, "%s", hash.GetHex());
-                // a rescan can start thousands of these at once: running out of threads must not throw into AddToWallet's callers
-                try
-                {
-                    std::thread t(runCommand, strCmd);
-                    t.detach();
-                }
-                catch (const std::system_error& e)
-                {
-                    LogPrintf("-walletnotify: could not start the command for %s: %s\n", hash.ToString().c_str(), e.what());
-                }
+                // a rescan can produce thousands of these at once: they are queued and run a few at a time, and a failure
+                // here must not throw into AddToWallet's callers
+                if (!QueueNotifyCommand(strCmd))
+                    LogPrintf("-walletnotify: could not queue the command for %s\n", hash.ToString().c_str());
             }
         }
 #ifndef QT_GUI

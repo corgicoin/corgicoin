@@ -2663,8 +2663,7 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
     if (!fIsInitialDownload && !strCmd.empty())
     {
         boost::replace_all(strCmd, "%s", hashBestChain.GetHex());
-        std::thread t(runCommand, strCmd); // thread runs free
-        t.detach(); // thread runs free
+        QueueNotifyCommand(strCmd);
     }
 
     return true;
