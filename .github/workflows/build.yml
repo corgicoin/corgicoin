@@ -210,7 +210,7 @@ jobs:
             git \
             libboost-all-dev \
             libssl-dev \
-            libdb++-dev \
+            libdb5.3++-dev \
             libminiupnpc-dev
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -452,20 +452,20 @@ jobs:
         id: msys
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-boost
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-db
-            mingw-w64-x86_64-qt6-base
-            mingw-w64-x86_64-miniupnpc
-            mingw-w64-x86_64-python
-            mingw-w64-x86_64-python-pip
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-zeromq
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-db
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-zeromq
             make
 
       - name: Build LevelDB (the pinned release, static)
@@ -496,7 +496,7 @@ jobs:
 
       - name: Run functional tests (regtest) on Windows
         run: |
-          # MSYS2 has no pyzmq package for the MINGW64 environment (only for UCRT64 and the clang ones), and feature_zmq.py must not be skipped:
+          # feature_zmq.py must not be skipped, so pyzmq is installed here:
           # it is built from source against MSYS2's libzmq. (The Windows Python runs these tests about ten times slower.)
           python3 -m pip install --break-system-packages pyzmq==26.4.0
           CORGICOIND_ALT="$PWD/../prev/build/corgicoind.exe" python3 test/functional/test_runner.py --corgicoind build/corgicoind.exe -j 2
