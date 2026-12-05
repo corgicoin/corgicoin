@@ -2443,6 +2443,9 @@ Value validateaddress(const Array& params, bool fHelp)
     return ret;
 }
 
+// Entries kept for the work handed out by getwork and getworkex: one for every call until the tip moves, so they are bounded
+static const size_t MAX_WORK_ENTRIES = 100000;
+
 Value getworkex(const Array& params, bool fHelp)
 {
 	LogPrintf(">>> In getworkex ....\n");
@@ -2475,22 +2478,23 @@ Value getworkex(const Array& params, bool fHelp)
         if (pindexPrev != pindexBest ||
             (nTransactionsUpdated != nTransactionsUpdatedLast && GetTime() - nStart > 60))
         {
+            // Create the new block first: when that fails the statics below still describe the old block, which is still there.
+            // (They used to be moved on and the old blocks deleted before this, so a failure left a dangling pointer for the next call.)
+            CBlock* pnew = CreateNewBlock(reservekey);
+            if (!pnew)
+                throw JSONRPCError(-7, "Out of memory");
             if (pindexPrev != pindexBest)
             {
                 // Deallocate old blocks since they're obsolete now
                 mapNewBlock.clear();
-                for (CBlock* pblock : vNewBlock)
-                    delete pblock;
+                for (CBlock* pold : vNewBlock)
+                    delete pold;
                 vNewBlock.clear();
             }
             nTransactionsUpdatedLast = nTransactionsUpdated;
             pindexPrev = pindexBest;
             nStart = GetTime();
-
-            // Create new block
-            pblock = CreateNewBlock(reservekey);
-            if (!pblock)
-                throw JSONRPCError(-7, "Out of memory");
+            pblock = pnew;
             vNewBlock.push_back(pblock);
         }
 
@@ -2503,6 +2507,8 @@ Value getworkex(const Array& params, bool fHelp)
         IncrementExtraNonce(pblock, pindexPrev, nExtraNonce);
 
         // Save
+        if (mapNewBlock.size() >= MAX_WORK_ENTRIES)
+            mapNewBlock.clear();            // work given out so long ago is stale anyway; the blocks themselves are kept in vNewBlock
         mapNewBlock[pblock->hashMerkleRoot] = {pblock, pblock->vtx[0].vin[0].scriptSig};
 
         // Prebuild hash buffers
@@ -2630,22 +2636,23 @@ Value getwork(const Array& params, bool fHelp)
         if (pindexPrev != pindexBest ||
             (nTransactionsUpdated != nTransactionsUpdatedLast && GetTime() - nStart > 60))
         {
+            // Create the new block first: when that fails the statics below still describe the old block, which is still there.
+            // (They used to be moved on and the old blocks deleted before this, so a failure left a dangling pointer for the next call.)
+            CBlock* pnew = CreateNewBlock(reservekey);
+            if (!pnew)
+                throw JSONRPCError(-7, "Out of memory");
             if (pindexPrev != pindexBest)
             {
                 // Deallocate old blocks since they're obsolete now
                 mapNewBlock.clear();
-                for (CBlock* pblock : vNewBlock)
-                    delete pblock;
+                for (CBlock* pold : vNewBlock)
+                    delete pold;
                 vNewBlock.clear();
             }
             nTransactionsUpdatedLast = nTransactionsUpdated;
             pindexPrev = pindexBest;
             nStart = GetTime();
-
-            // Create new block
-            pblock = CreateNewBlock(reservekey);
-            if (!pblock)
-                throw JSONRPCError(-7, "Out of memory");
+            pblock = pnew;
             vNewBlock.push_back(pblock);
         }
 
@@ -2658,6 +2665,8 @@ Value getwork(const Array& params, bool fHelp)
         IncrementExtraNonce(pblock, pindexPrev, nExtraNonce);
 
         // Save
+        if (mapNewBlock.size() >= MAX_WORK_ENTRIES)
+            mapNewBlock.clear();            // work given out so long ago is stale anyway; the blocks themselves are kept in vNewBlock
         mapNewBlock[pblock->hashMerkleRoot] = {pblock, pblock->vtx[0].vin[0].scriptSig};
 
         // Prebuild hash buffers
@@ -2765,16 +2774,16 @@ Value getblocktemplate(const Array& params, bool fHelp)
         if (pindexPrev != pindexBest ||
             (nTransactionsUpdated != nTransactionsUpdatedLast && GetTime() - nStart > 5))
         {
+            // Create the new block first: a failure used to leave the old one deleted and the pointer null, so the next call
+            // (which finds the tip unchanged and keeps the block) dereferenced it
+            CBlock* pnew = CreateNewBlock(reservekey);
+            if (!pnew)
+                throw JSONRPCError(-7, "Out of memory");
+            delete pblock;
+            pblock = pnew;
             nTransactionsUpdatedLast = nTransactionsUpdated;
             pindexPrev = pindexBest;
             nStart = GetTime();
-
-            // Create new block
-            if(pblock)
-                delete pblock;
-            pblock = CreateNewBlock(reservekey);
-            if (!pblock)
-                throw JSONRPCError(-7, "Out of memory");
         }
 
         // Update nTime
