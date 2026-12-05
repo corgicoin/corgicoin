@@ -206,7 +206,7 @@ static void RPCAuthFailed(const std::string& strAddr)
     e.first++;
 }
 
-static int64 nWalletUnlockTime;
+static std::atomic<int64> nWalletUnlockTime;
 static CCriticalSection cs_nWalletUnlockTime;
 
 // Default JSON-RPC port. Regtest gets its own so a regtest node can run next
@@ -540,7 +540,7 @@ Value getblockcount(const Array& params, bool fHelp)
             "getblockcount\n"
             "Returns the number of blocks in the longest block chain.");
 
-    return nBestHeight;
+    return nBestHeight.load();
 }
 
 
@@ -3958,7 +3958,13 @@ string rfc1123Time()
     char buffer[64];
     time_t now;
     time(&now);
-    struct tm* now_gmt = gmtime(&now);
+    struct tm tmNow;
+#ifdef WIN32
+    gmtime_s(&tmNow, &now);
+#else
+    gmtime_r(&now, &tmNow);
+#endif
+    struct tm* now_gmt = &tmNow;
     string locale(setlocale(LC_TIME, nullptr));
     setlocale(LC_TIME, "C"); // we want posix (aka "C") weekday/month strings
     strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S +0000", now_gmt);
@@ -4276,7 +4282,7 @@ bool ClientAllowed(const boost::asio::ip::address& address)
         return true;
 
     const string strAddress = address.to_string();
-    const vector<string>& vAllow = mapMultiArgs["-rpcallowip"];
+    const vector<string>& vAllow = GetMultiArgs("-rpcallowip");
     for (string strAllow : vAllow)
         if (strAllow.find('/') != string::npos ? AddressInSubnet(address, strAllow) : WildcardMatch(strAddress, strAllow))
             return true;
@@ -4574,7 +4580,7 @@ void ThreadRPCServer2(void* parg)
     strRPCUserColonPass = mapArgs["-rpcuser"] + ":" + mapArgs["-rpcpassword"];
     vRPCAuth.clear();
     if (mapMultiArgs.count("-rpcauth"))
-        for (const std::string& strAuth : mapMultiArgs["-rpcauth"])
+        for (const std::string& strAuth : GetMultiArgs("-rpcauth"))
         {
             if (!AddRPCAuth(strAuth))
             {
@@ -4684,7 +4690,7 @@ void ThreadRPCServer2(void* parg)
     // Where to listen. With -rpcbind (repeatable) exactly those addresses; without it, the addresses of a
     // dual IPv6/IPv4 socket: loopback only, unless -rpcallowip is given, which has always meant every interface
     vector<asio::ip::address> vBind;
-    for (const string& strBind : mapMultiArgs["-rpcbind"])
+    for (const string& strBind : GetMultiArgs("-rpcbind"))
     {
         boost::system::error_code ecBind;
         asio::ip::address addr = asio::ip::make_address(strBind, ecBind);
@@ -5052,9 +5058,9 @@ Value exportblocks(const Array& params, bool fHelp)
 
     std::string strFile = params[0].get_str();
     const int nStart = params.size() > 1 ? params[1].get_int() : 0;
-    const int nEnd = params.size() > 2 ? params[2].get_int() : nBestHeight;
+    const int nEnd = params.size() > 2 ? params[2].get_int() : nBestHeight.load();
     if (nStart < 0 || nEnd > nBestHeight || nStart > nEnd)
-        throw JSONRPCError(-8, strprintf("Block range out of bounds: the chain is %d blocks long", nBestHeight));
+        throw JSONRPCError(-8, strprintf("Block range out of bounds: the chain is %d blocks long", nBestHeight.load()));
     if (strFile.empty())
         throw JSONRPCError(-8, "No file name");
     // a relative name is in the data directory (the daemon's working directory is wherever it was started), as for dumpwallet
@@ -5249,7 +5255,7 @@ Value getmetrics(const Array& params, bool fHelp)
     auto metric = [&](const char* pszName, const char* pszType, const char* pszHelp, const std::string& strValue, const char* pszLabels = "") {
         s += strprintf("# HELP %s %s\n# TYPE %s %s\n%s%s %s\n", pszName, pszHelp, pszName, pszType, pszName, pszLabels, strValue.c_str());
     };
-    metric("corgicoin_blocks", "gauge", "Height of the best chain", strprintf("%d", nBestHeight));
+    metric("corgicoin_blocks", "gauge", "Height of the best chain", strprintf("%d", nBestHeight.load()));
     metric("corgicoin_difficulty", "gauge", "Difficulty of the best block", strprintf("%.8g", GetDifficulty()));
     metric("corgicoin_initial_block_download", "gauge", "1 while the node is still catching up", IsInitialBlockDownload() ? "1" : "0");
     // one metric, two samples: a second HELP or TYPE line for the same name is an error to a scraper

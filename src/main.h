@@ -65,7 +65,7 @@ extern CCriticalSection cs_main;
 extern std::map<uint256, CBlockIndex*> mapBlockIndex;
 extern uint256 hashGenesisBlock;
 extern CBlockIndex* pindexGenesisBlock;
-extern int nBestHeight;
+extern std::atomic<int> nBestHeight;   // written under cs_main, read by other threads too
 extern CBigNum bnBestChainWork;
 /** -minimumchainwork: a chain with less total work than this is never taken for the real, finished one (0: no floor). */
 extern CBigNum bnMinimumChainWork;
@@ -73,7 +73,19 @@ static const char* const MAINNET_MINIMUM_CHAIN_WORK = "29990c451eb92";   // tota
 extern CBigNum bnBestInvalidWork;
 extern std::set<uint256> setInvalidatedBlocks;
 extern uint256 hashBestChain;
-extern CBlockIndex* pindexBest;
+/** A pointer that is changed under cs_main and may be read by other threads without it. It converts to and from a plain pointer. */
+template<typename T>
+class AtomicPtr
+{
+    std::atomic<T*> p;
+public:
+    AtomicPtr(T* v = nullptr) : p(v) {}
+    AtomicPtr(const AtomicPtr& o) : p(o.p.load()) {}
+    AtomicPtr& operator=(T* v) { p.store(v); return *this; }
+    operator T*() const { return p.load(); }
+    T* operator->() const { return p.load(); }
+};
+extern AtomicPtr<CBlockIndex> pindexBest;
 extern unsigned int nTransactionsUpdated;
 extern uint64 nLastBlockTx;
 extern uint64 nLastBlockSize;

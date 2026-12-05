@@ -587,7 +587,7 @@ void HeadersFirstSendMessages(CNode* pto)
             pto->nShortAnswerTime = 0;
         else if (nNow - std::max(pto->nShortAnswerTime, nLastBestChange) > HeaderSyncTimeout())
         {
-            LogPrintf("headers-first: %s has no headers for us beyond %d and the tip has not moved: asking it for blocks\n", pto->addr.ToString().c_str(), nBestHeight);
+            LogPrintf("headers-first: %s has no headers for us beyond %d and the tip has not moved: asking it for blocks\n", pto->addr.ToString().c_str(), nBestHeight.load());
             pto->PushGetBlocks(pindexBest, uint256(0));
             pto->nShortAnswerTime = nNow;
         }

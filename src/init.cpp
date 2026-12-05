@@ -607,7 +607,7 @@ bool AppInit2()
 
     if (mapArgs.count("-onlynet")) {
         std::set<enum Network> nets;
-        for (std::string snet : mapMultiArgs["-onlynet"]) {
+        for (std::string snet : GetMultiArgs("-onlynet")) {
             enum Network net = ParseNetwork(snet);
             if (net == NET_UNROUTABLE)
                 return InitError(strprintf(_("Unknown network specified in -onlynet: '%s'"), snet.c_str()));
@@ -665,7 +665,7 @@ bool AppInit2()
     {
         std::string strError;
         if (mapArgs.count("-bind")) {
-            for (std::string strBind : mapMultiArgs["-bind"]) {
+            for (std::string strBind : GetMultiArgs("-bind")) {
                 CService addrBind;
                 if (!Lookup(strBind.c_str(), addrBind, GetListenPort(), false))
                     return InitError(strprintf(_("Cannot resolve -bind address: '%s'"), strBind.c_str()));
@@ -687,7 +687,7 @@ bool AppInit2()
 
     if (mapArgs.count("-externalip"))
     {
-        for (string strAddr : mapMultiArgs["-externalip"]) {
+        for (string strAddr : GetMultiArgs("-externalip")) {
             CService addrLocal(strAddr, GetListenPort(), fNameLookup);
             if (!addrLocal.IsValid())
                 return InitError(strprintf(_("Cannot resolve -externalip address: '%s'"), strAddr.c_str()));
@@ -695,7 +695,7 @@ bool AppInit2()
         }
     }
 
-    for (string strDest : mapMultiArgs["-seednode"])
+    for (string strDest : GetMultiArgs("-seednode"))
         AddOneShot(strDest);
 
     // ********************************************************* Step 6: load blockchain
@@ -864,7 +864,7 @@ bool AppInit2()
 
     if (mapArgs.count("-loadblock"))
     {
-        for (string strFile : mapMultiArgs["-loadblock"])
+        for (string strFile : GetMultiArgs("-loadblock"))
         {
             FILE *file = fopen(strFile.c_str(), "rb");
             if (file)
@@ -902,7 +902,7 @@ bool AppInit2()
 
     //// debug print
     LogPrintf("mapBlockIndex.size() = %d\n",   (int)mapBlockIndex.size());
-    LogPrintf("nBestHeight = %d\n",            nBestHeight);
+    LogPrintf("nBestHeight = %d\n",            nBestHeight.load());
     LogPrintf("setKeyPool.size() = %d\n",      (int)pwalletMain->setKeyPool.size());
     LogPrintf("mapWallet.size() = %d\n",       (int)pwalletMain->mapWallet.size());
     LogPrintf("mapAddressBook.size() = %d\n",  (int)pwalletMain->mapAddressBook.size());

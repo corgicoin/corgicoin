@@ -149,6 +149,49 @@ jobs:
           export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 UBSAN_OPTIONS=print_stacktrace=1
           python3 test/functional/test_runner.py --corgicoind build-san/corgicoind -j 2
 
+  tsan:
+    # The functional tests against a ThreadSanitizer build of the daemon (gcc, -O1). REPORT ONLY for now: the job is allowed to
+    # fail (continue-on-error) because the daemon still has data races that this job found (see contrib/tsan/README.md for the
+    # list); make it required once that list is empty. The test framework fails a test whose node prints a ThreadSanitizer report.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+
+      - name: Build LevelDB (the pinned release, static, the same on every platform)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+
+      - name: Build the daemon with ThreadSanitizer
+        run: |
+          mkdir build-tsan && cd build-tsan
+          SAN="-fsanitize=thread -O1 -g -fno-omit-frame-pointer"
+          cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="$SAN" -DCMAKE_C_FLAGS="$SAN" -DCMAKE_EXE_LINKER_FLAGS="$SAN" -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc) corgicoind
+
+      - name: Run the functional tests under ThreadSanitizer
+        run: |
+          # ThreadSanitizer cannot start with the kernel's default address randomisation on the runner image
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          export TSAN_OPTIONS="halt_on_error=0:second_deadlock_stack=1:history_size=4:suppressions=$GITHUB_WORKSPACE/contrib/tsan/tsan.supp"
+          python3 test/functional/test_runner.py --corgicoind build-tsan/corgicoind -j 3
+
+      - name: Keep the node logs of the failed tests (the full ThreadSanitizer reports are in the stderr files)
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tsan-datadirs
+          path: |
+            /tmp/corgi_func_*/node*/stderr.log
+            /tmp/corgi_func_*/node*/regtest/debug.log
+          if-no-files-found: ignore
+          retention-days: 14
+
   build-linux-ubuntu2604:
     # the same daemon, built on Ubuntu 26.04 (Boost 1.90, OpenSSL 3.5): the 24.04 build links Boost 1.83 and Berkeley DB 5.3,
     # which 26.04 doesn't install by default. In a container, so it doesn't wait on a GitHub 26.04 runner.
@@ -167,7 +210,7 @@ jobs:
             git \
             libboost-all-dev \
             libssl-dev \
-            libdb++-dev \
+            libdb5.3++-dev \
             libminiupnpc-dev
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -409,20 +452,20 @@ jobs:
         id: msys
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-boost
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-db
-            mingw-w64-x86_64-qt6-base
-            mingw-w64-x86_64-miniupnpc
-            mingw-w64-x86_64-python
-            mingw-w64-x86_64-python-pip
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-zeromq
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-db
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-zeromq
             make
 
       - name: Build LevelDB (the pinned release, static)
@@ -453,7 +496,7 @@ jobs:
 
       - name: Run functional tests (regtest) on Windows
         run: |
-          # MSYS2 has no pyzmq package for the MINGW64 environment (only for UCRT64 and the clang ones), and feature_zmq.py must not be skipped:
+          # feature_zmq.py must not be skipped, so pyzmq is installed here:
           # it is built from source against MSYS2's libzmq. (The Windows Python runs these tests about ten times slower.)
           python3 -m pip install --break-system-packages pyzmq==26.4.0
           CORGICOIND_ALT="$PWD/../prev/build/corgicoind.exe" python3 test/functional/test_runner.py --corgicoind build/corgicoind.exe -j 2

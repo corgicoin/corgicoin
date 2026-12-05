@@ -25,10 +25,14 @@
 #include "addrman.h"
 #include "logging.h"
 
+#if defined(__SANITIZE_THREAD__)
+#include <sanitizer/tsan_interface.h>
+#endif
+
 class CRequestTracker;
 class CNode;
 class CBlockIndex;
-extern int nBestHeight;
+extern std::atomic<int> nBestHeight;
 
 
 
@@ -136,7 +140,7 @@ extern bool fDiscover;
 extern bool fUseUPnP;
 extern uint64 nLocalServices;
 extern uint64 nLocalHostNonce;
-extern std::array<int, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
+extern std::array<std::atomic<int>, static_cast<int>(ThreadId::Max)> vnThreadsRunning;   // read by StopNode while the threads count themselves in and out
 extern CAddrMan addrman;
 
 extern std::vector<CNode*> vNodes;
@@ -259,7 +263,7 @@ public:
     bool fOneShot;
     bool fClient;
     bool fInbound;
-    bool fNetworkNode;
+    std::atomic<bool> fNetworkNode;     // set by the connecting thread after the node is already visible to the others
     bool fSuccessfullyConnected;
     bool fDisconnect;
     CSemaphoreGrant grantOutbound;
@@ -305,10 +309,10 @@ public:
     uint64 nRecvBytes;
 
     // BIP31 ping/pong latency measurement
-    uint64 nPingNonceSent;     // nonce of the outstanding ping, 0 if none
-    int64 nPingUsecStart;      // when the outstanding ping was sent (micros)
+    std::atomic<uint64> nPingNonceSent;     // nonce of the outstanding ping, 0 if none
+    std::atomic<int64> nPingUsecStart;      // when the outstanding ping was sent (micros)
     int64 nPingUsecTime;       // last measured round trip (micros)
-    int64 nMinPingUsecTime;    // best round trip seen (micros); INT64_MAX if none
+    std::atomic<int64> nMinPingUsecTime;    // best round trip seen (micros); INT64_MAX if none
     int64 nMinFeeFilter;       // feefilter: this peer wants no transaction announced that pays less than this (satoshi per kB); 0: none
     // headers-first (-headersfirst): what this peer has told us of its chain, and which blocks we are waiting for from it
     CBlockIndex* pindexBestKnown;                   // the most-work header it has sent us (a header index entry or a block index one)
@@ -387,6 +391,13 @@ public:
             closesocket(hSocket);
             hSocket = INVALID_SOCKET;
         }
+
+#if defined(__SANITIZE_THREAD__)
+        // The per-peer mutexes are plain std::recursive_mutex, which never tells ThreadSanitizer that it is gone; a later peer
+        // allocated at the same address would inherit the lock order of this one and report an inversion that cannot happen
+        __tsan_mutex_destroy(&cs_vSend, 0);
+        __tsan_mutex_destroy(&cs_vRecv, 0);
+#endif
     }
 
 private:
@@ -471,6 +482,13 @@ public:
     }
 
 
+
+    // the size of the send buffer, read under its lock (the socket thread erases from it as it sends)
+    size_t SendBufferBytes()
+    {
+        LOCK(cs_vSend);
+        return vSend.size();
+    }
 
     void BeginMessage(const char* pszCommand)
     {
