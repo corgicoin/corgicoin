@@ -241,6 +241,7 @@ std::string HelpMessage()
         "  -gen                   " + _("Generate coins") + "\n" +
         "  -gen=0                 " + _("Don't generate coins") + "\n" +
         "  -datadir=<dir>         " + _("Specify data directory") + "\n" +
+        "  -reindex               " + _("Rebuild the block index and chain state from the block files (the old files are kept in a reindex-<time> folder)") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 25)") + "\n" +
         "  -dbmaxlocks=<n>        " + _("Set the Berkeley DB lock table size, which bounds how big a block or reorganisation can be (default: 537000)") + "\n" +
         "  -dblogsize=<n>         " + _("Set database disk log size in megabytes (default: 100)") + "\n" +
@@ -708,6 +709,45 @@ bool AppInit2()
         return false;
     }
 
+    std::vector<std::filesystem::path> vReindexFiles;
+    if (GetBoolArg("-reindex"))
+    {
+        // Rebuild from the block files. They are moved into a folder of their own and read from there, so nothing is ever
+        // appended to a file that is being read, and the old files stay as they were if the rebuild is stopped
+        std::filesystem::path pathOld = GetDataDir() / strprintf("reindex-%" PRI64d, GetTime());
+        std::error_code ec;
+        std::filesystem::create_directory(pathOld, ec);
+        if (ec)
+            return InitError(strprintf(_("Cannot create %s for -reindex: %s"), pathOld.string().c_str(), ec.message().c_str()));
+        for (unsigned int n = 1; n < 100000; n++)
+        {
+            std::filesystem::path from = GetDataDir() / strprintf("blk%04d.dat", n);
+            if (!std::filesystem::exists(from))
+                break;
+            std::filesystem::path to = pathOld / from.filename();
+            std::filesystem::rename(from, to, ec);
+            if (ec)
+                return InitError(strprintf(_("Cannot move %s for -reindex: %s"), from.string().c_str(), ec.message().c_str()));
+            vReindexFiles.push_back(to);
+        }
+        if (vReindexFiles.empty())
+            return InitError(_("-reindex: there are no block files (blk0001.dat) in the data directory"));
+        if (!bitdb.Open(GetDataDir()))
+            return InitError(_("-reindex: cannot open the database environment"));
+        // keep a copy of the old index beside the old block files, then drop it so that it is built again
+        {
+            LOCK(bitdb.cs_db);
+            bitdb.CloseDb("blkindex.dat");
+            bitdb.mapFileUseCount.erase("blkindex.dat");
+        }
+        bitdb.Flush(false);
+        std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
+        int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
+        if (ret != 0 && ret != ENOENT)
+            return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
+        LogPrintf("-reindex: %u block file(s) moved to %s, block index removed\n", (unsigned)vReindexFiles.size(), pathOld.string().c_str());
+    }
+
     uiInterface.InitMessage(_("Loading block index..."));
     LogPrintf("Loading block index...\n");
     nStart = GetTimeMillis();
@@ -842,7 +882,9 @@ bool AppInit2()
     RegisterWallet(pwalletMain.get());
 
     CBlockIndex *pindexRescan = pindexBest;
-    if (GetBoolArg("-rescan"))
+    if (!vReindexFiles.empty())
+        ;   // the chain is being rebuilt: the wallet is scanned once it has been
+    else if (GetBoolArg("-rescan"))
         pindexRescan = pindexGenesisBlock;
     else
     {
@@ -861,6 +903,25 @@ bool AppInit2()
     }
 
     // ********************************************************* Step 8: import blocks
+
+    if (!vReindexFiles.empty())
+    {
+        for (const std::filesystem::path& p : vReindexFiles)
+        {
+            FILE *file = fopen(p.string().c_str(), "rb");
+            if (!file)
+                return InitError(strprintf(_("-reindex: cannot open %s"), p.string().c_str()));
+            LoadExternalBlockFile(file);
+            if (fRequestShutdown)
+                break;
+        }
+        if (!fRequestShutdown && pindexGenesisBlock)
+        {
+            uiInterface.InitMessage(_("Rescanning..."));
+            LogPrintf("-reindex: rebuilt to block %d, rescanning the wallet\n", pindexBest->nHeight);
+            pwalletMain->ScanForWalletTransactions(pindexGenesisBlock, true);
+        }
+    }
 
     if (mapArgs.count("-loadblock"))
     {
