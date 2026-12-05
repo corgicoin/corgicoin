@@ -4388,6 +4388,9 @@ bool ProcessMessages(CNode* pfrom)
 
     while(true)
     {
+        // A peer that is being disconnected (it was banned, say) is not read any further
+        if (pfrom->fDisconnect)
+            break;
         // Don't bother if send buffer is too full to respond anyway
         if (pfrom->vSend.size() >= SendBufferSize())
             break;
