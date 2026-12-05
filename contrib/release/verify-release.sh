@@ -44,7 +44,7 @@ if ! sha256sum --check --strict --quiet SHA256SUMS; then
     exit 1
 fi
 # no file that the manifest does not mention
-awk '{print $2}' SHA256SUMS | sed 's/^\*//' | LC_ALL=C sort > "$GNUPGHOME/listed"
+sed -E 's/^[0-9a-fA-F]+ [ *]//' SHA256SUMS | LC_ALL=C sort > "$GNUPGHOME/listed"
 ls -1 | grep -vxF -e SHA256SUMS -e SHA256SUMS.asc | LC_ALL=C sort > "$GNUPGHOME/present"
 EXTRA=$(comm -13 "$GNUPGHOME/listed" "$GNUPGHOME/present" | tr '\n' ' ')
 if [ -n "$EXTRA" ]; then
