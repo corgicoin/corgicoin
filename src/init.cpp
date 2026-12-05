@@ -38,16 +38,28 @@ CClientUIInterface uiInterface;
 // Shutdown
 //
 
+// The status the process exits with. 0 unless a start-up error or a fatal error in a worker thread asked for another
+// (StartShutdown(1), or the failed start in AppInit): the first non-zero request wins, and a later clean "stop" cannot clear it.
+static std::atomic<int> nExitStatus(0);
+
+static void RequestExitStatus(int nStatus)
+{
+    int nExpected = 0;
+    if (nStatus != 0)
+        nExitStatus.compare_exchange_strong(nExpected, nStatus);
+}
+
 void ExitTimeout(void* parg)
 {
 #ifdef WIN32
     Sleep(5000); // Wait 5s for graceful shutdown before forcing process exit
-    ExitProcess(0);
+    ExitProcess(nExitStatus);
 #endif
 }
 
-void StartShutdown()
+void StartShutdown(int nExitCode)
 {
+    RequestExitStatus(nExitCode);
 #ifdef QT_GUI
     // ensure we leave the Qt main loop for a clean GUI exit (Shutdown() is called in bitcoin.cpp afterwards)
     uiInterface.QueueShutdown();
@@ -102,7 +114,7 @@ void Shutdown(void* parg)
         // destructors while threads that StopNode does not count (the external IP lookup, a late log line) may still lock the
         // mutexes being destroyed: an intermittent abort at exit ("mutex lock failed", status -6)
         fflush(nullptr);
-        std::_Exit(0);
+        std::_Exit(nExitStatus);
 #endif
     }
     else
@@ -186,7 +198,10 @@ bool AppInit(int argc, char* argv[])
         fRet = false;
     }
     if (!fRet)
+    {
+        RequestExitStatus(1);   // a start that was refused or failed is an error to whatever started the daemon
         Shutdown(nullptr);
+    }
     return fRet;
 }
 
