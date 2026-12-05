@@ -72,7 +72,7 @@ class BlockFileDamageTest(CorgiTestFramework):
         tail = log[log.rfind("Verifying last"):]
         assert "found bad block at 30" in tail, tail[:600]
         assert "Reorganize() : DisconnectBlock" in tail and "failed" in tail
-        assert "cannot move the best chain back to block 29" in tail and "Restore the block files" in tail, tail[-600:]
+        assert "cannot move the best chain back to block 29" in tail and "-reindex" in tail, tail[-600:]
         assert "Done loading" not in tail
 
         self.log("with the file back the node starts on the same chain")
