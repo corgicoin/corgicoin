@@ -4848,13 +4848,39 @@ static Object JSONRPCExecOne(const Value& req)
     return rpc_result;
 }
 
+// A batch is bounded: at most -rpcmaxbatch requests (default 1000), and once the replies written so far pass
+// -rpcmaxreply bytes (default 64 MB) the requests still waiting are answered with an error instead of being run. A
+// node shutting down stops running them too. Before, 100,000 getblock calls in a 5 MB body built every reply in memory.
 static string JSONRPCExecBatch(const Array& vReq)
 {
-    Array ret;
-    for (const auto& req : vReq)
-        ret.push_back(JSONRPCExecOne(req));
+    const int64_t nMaxBatch = std::max<int64_t>(1, GetArg("-rpcmaxbatch", 1000));
+    const int64_t nMaxReply = std::max<int64_t>(1, GetArg("-rpcmaxreply", 64 * 1024 * 1024));
+    if ((int64_t)vReq.size() > nMaxBatch)
+        return write_string(Value(JSONRPCReplyObj(Value::null,
+                   JSONRPCError(-32600, strprintf("Batch too large: %u requests, the limit is %d (-rpcmaxbatch)", (unsigned)vReq.size(), (int)nMaxBatch)),
+                   Value::null)), false) + "\n";
 
-    return write_string(Value(ret), false) + "\n";
+    string strReply = "[";
+    int64_t nWritten = 0;
+    bool fStopped = false;
+    for (size_t i = 0; i < vReq.size(); i++)
+    {
+        if (!fStopped && (fShutdown || nWritten > nMaxReply))
+            fStopped = true;
+        Object one;
+        if (fStopped)
+            one = JSONRPCReplyObj(Value::null,
+                      JSONRPCError(-32603, fShutdown ? "Not run: the node is shutting down" : "Not run: the replies already passed -rpcmaxreply"),
+                      Value::null);
+        else
+            one = JSONRPCExecOne(vReq[i]);
+        const string strOne = write_string(Value(one), false);
+        nWritten += strOne.size();
+        if (i != 0)
+            strReply += ",";
+        strReply += strOne;
+    }
+    return strReply + "]\n";
 }
 
 static CCriticalSection cs_THREAD_RPCHANDLER;
