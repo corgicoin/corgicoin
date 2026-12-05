@@ -277,6 +277,9 @@ public:
     int64 nReleaseTime;
     double dGetHeadersTokens;     // getheaders answered for this peer: a bucket of MAX_GETHEADERS_BURST, refilled one a second (see ProcessMessage)
     int64 nGetHeadersTokensTime;
+    double dGetBlocksTokens;      // the same bucket for getblocks (MAX_GETBLOCKS_BURST)
+    int64 nGetBlocksTokensTime;
+    bool fGetBlocksThrottleLogged;  // the first refusal is logged, not every one
     std::map<uint256, CRequestTracker> mapRequests;
     CCriticalSection cs_mapRequests;
     uint256 hashContinue;
@@ -354,6 +357,9 @@ public:
         nMisbehavior = 0;
         dGetHeadersTokens = 100;
         nGetHeadersTokensTime = 0;
+        dGetBlocksTokens = 10;
+        nGetBlocksTokensTime = 0;
+        fGetBlocksThrottleLogged = false;
         nSendBytes = 0;
         nRecvBytes = 0;
         nPingNonceSent = 0;
@@ -443,7 +449,8 @@ public:
     {
         {
             LOCK(cs_inventory);
-            if (!setInventoryKnown.count(inv))
+            // (a peer that does not read what it is sent must not make this list grow without bound)
+            if (!setInventoryKnown.count(inv) && vInventoryToSend.size() < 50000)
                 vInventoryToSend.push_back(inv);
         }
     }
