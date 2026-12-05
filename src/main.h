@@ -18,6 +18,7 @@
 #include "logging.h"
 #include "auxpow.h"
 
+#include <atomic>
 #include <list>
 #include <memory>
 
@@ -66,6 +67,8 @@ extern std::map<uint256, CBlockIndex*> mapBlockIndex;
 extern uint256 hashGenesisBlock;
 extern CBlockIndex* pindexGenesisBlock;
 extern int nBestHeight;
+extern std::atomic<int> nBlockFileUnsynced;   // the block file with data not yet fsynced during initial download, or -1
+void SyncBlockFile();                         // fsync that file: called before the block index is checkpointed, so the index never gets ahead of the data
 extern CBigNum bnBestChainWork;
 /** -minimumchainwork: a chain with less total work than this is never taken for the real, finished one (0: no floor). */
 extern CBigNum bnMinimumChainWork;
@@ -1090,6 +1093,12 @@ public:
         fflush(fileout);
         if (!IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0)
             FileCommit(fileout);
+        else
+        {
+            if (nBlockFileUnsynced >= 0 && nBlockFileUnsynced != (int)nFileRet)
+                SyncBlockFile();            // the previous file is full: it is finished before the next one is started
+            nBlockFileUnsynced = nFileRet;
+        }
 
         return true;
     }
