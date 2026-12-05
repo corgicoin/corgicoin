@@ -1600,7 +1600,7 @@ void ThreadOpenConnections2(void* parg)
         for (int64 nLoop = 0;; nLoop++)
         {
             ProcessOneShot();
-            for (string strAddr : mapMultiArgs["-connect"])
+            for (string strAddr : GetMultiArgs("-connect"))
             {
                 CAddress addr;
                 OpenNetworkConnection(addr, nullptr, strAddr.c_str());
@@ -2140,7 +2140,7 @@ void StartNode(void* parg)
     // Initiate outbound connections from -addnode (and later `addnode` RPC calls)
     {
         LOCK(cs_vAddedNodes);
-        vAddedNodes = mapMultiArgs["-addnode"];
+        vAddedNodes = GetMultiArgs("-addnode");
     }
     if (!CreateThread(ThreadOpenAddedConnections, nullptr))
         LogPrintf("Error: CreateThread(ThreadOpenAddedConnections) failed\n");

@@ -111,6 +111,8 @@ inline void Sleep(int64 n)
 
 extern std::map<std::string, std::string> mapArgs;
 extern std::map<std::string, std::vector<std::string> > mapMultiArgs;
+// The values of a repeatable option. Unlike mapMultiArgs[...] this never inserts, so threads can read it while others do.
+const std::vector<std::string>& GetMultiArgs(const std::string& strArg);
 extern bool fDebug;
 extern bool fDebugNet;
 extern bool fPrintToConsole;
@@ -429,7 +431,7 @@ bool SoftSetBoolArg(const std::string& strArg, bool fValue);
 // Randomize the stack to help protect against buffer overrun exploits
 #define IMPLEMENT_RANDOMIZE_STACK(ThreadFn)     \
     {                                           \
-        static char nLoops;                     \
+        static std::atomic<int> nLoops;               \
         if (nLoops <= 0)                        \
             nLoops = GetRand(20) + 1;           \
         if (nLoops-- > 1)                       \

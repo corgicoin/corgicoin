@@ -4282,7 +4282,7 @@ bool ClientAllowed(const boost::asio::ip::address& address)
         return true;
 
     const string strAddress = address.to_string();
-    const vector<string>& vAllow = mapMultiArgs["-rpcallowip"];
+    const vector<string>& vAllow = GetMultiArgs("-rpcallowip");
     for (string strAllow : vAllow)
         if (strAllow.find('/') != string::npos ? AddressInSubnet(address, strAllow) : WildcardMatch(strAddress, strAllow))
             return true;
@@ -4580,7 +4580,7 @@ void ThreadRPCServer2(void* parg)
     strRPCUserColonPass = mapArgs["-rpcuser"] + ":" + mapArgs["-rpcpassword"];
     vRPCAuth.clear();
     if (mapMultiArgs.count("-rpcauth"))
-        for (const std::string& strAuth : mapMultiArgs["-rpcauth"])
+        for (const std::string& strAuth : GetMultiArgs("-rpcauth"))
         {
             if (!AddRPCAuth(strAuth))
             {
@@ -4690,7 +4690,7 @@ void ThreadRPCServer2(void* parg)
     // Where to listen. With -rpcbind (repeatable) exactly those addresses; without it, the addresses of a
     // dual IPv6/IPv4 socket: loopback only, unless -rpcallowip is given, which has always meant every interface
     vector<asio::ip::address> vBind;
-    for (const string& strBind : mapMultiArgs["-rpcbind"])
+    for (const string& strBind : GetMultiArgs("-rpcbind"))
     {
         boost::system::error_code ecBind;
         asio::ip::address addr = asio::ip::make_address(strBind, ecBind);

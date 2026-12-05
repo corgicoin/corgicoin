@@ -25,6 +25,10 @@
 #include "addrman.h"
 #include "logging.h"
 
+#if defined(__SANITIZE_THREAD__)
+#include <sanitizer/tsan_interface.h>
+#endif
+
 class CRequestTracker;
 class CNode;
 class CBlockIndex;
@@ -387,6 +391,13 @@ public:
             closesocket(hSocket);
             hSocket = INVALID_SOCKET;
         }
+
+#if defined(__SANITIZE_THREAD__)
+        // The per-peer mutexes are plain std::recursive_mutex, which never tells ThreadSanitizer that it is gone; a later peer
+        // allocated at the same address would inherit the lock order of this one and report an inversion that cannot happen
+        __tsan_mutex_destroy(&cs_vSend, 0);
+        __tsan_mutex_destroy(&cs_vRecv, 0);
+#endif
     }
 
 private:
