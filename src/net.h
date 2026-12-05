@@ -259,7 +259,7 @@ public:
     bool fOneShot;
     bool fClient;
     bool fInbound;
-    bool fNetworkNode;
+    std::atomic<bool> fNetworkNode;     // set by the connecting thread after the node is already visible to the others
     bool fSuccessfullyConnected;
     bool fDisconnect;
     CSemaphoreGrant grantOutbound;
@@ -305,10 +305,10 @@ public:
     uint64 nRecvBytes;
 
     // BIP31 ping/pong latency measurement
-    uint64 nPingNonceSent;     // nonce of the outstanding ping, 0 if none
-    int64 nPingUsecStart;      // when the outstanding ping was sent (micros)
+    std::atomic<uint64> nPingNonceSent;     // nonce of the outstanding ping, 0 if none
+    std::atomic<int64> nPingUsecStart;      // when the outstanding ping was sent (micros)
     int64 nPingUsecTime;       // last measured round trip (micros)
-    int64 nMinPingUsecTime;    // best round trip seen (micros); INT64_MAX if none
+    std::atomic<int64> nMinPingUsecTime;    // best round trip seen (micros); INT64_MAX if none
     int64 nMinFeeFilter;       // feefilter: this peer wants no transaction announced that pays less than this (satoshi per kB); 0: none
     // headers-first (-headersfirst): what this peer has told us of its chain, and which blocks we are waiting for from it
     CBlockIndex* pindexBestKnown;                   // the most-work header it has sent us (a header index entry or a block index one)

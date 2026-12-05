@@ -599,12 +599,12 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest, int64 nTimeout)
         else
             pnode->AddRef();
 
+        pnode->nTimeConnected = GetTime();      // before the node is visible to the other threads
         {
             LOCK(cs_vNodes);
             vNodes.push_back(pnode);
         }
 
-        pnode->nTimeConnected = GetTime();
         return pnode;
     }
     else
@@ -1128,8 +1128,12 @@ void ThreadSocketHandler2(void* parg)
             //
             // Inactivity checking
             //
-            if (pnode->vSend.empty())
-                pnode->nLastSendEmpty = GetTime();
+            {
+                // vSend is filled by the message thread under cs_vSend; if it is busy the buffer is not idle anyway
+                TRY_LOCK(pnode->cs_vSend, lockSendIdle);
+                if (lockSendIdle && pnode->vSend.empty())
+                    pnode->nLastSendEmpty = GetTime();
+            }
             if (GetTime() - pnode->nTimeConnected > 60)
             {
                 if (pnode->nLastRecv == 0 || pnode->nLastSend == 0)

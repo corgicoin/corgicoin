@@ -206,7 +206,7 @@ static void RPCAuthFailed(const std::string& strAddr)
     e.first++;
 }
 
-static int64 nWalletUnlockTime;
+static std::atomic<int64> nWalletUnlockTime;
 static CCriticalSection cs_nWalletUnlockTime;
 
 // Default JSON-RPC port. Regtest gets its own so a regtest node can run next

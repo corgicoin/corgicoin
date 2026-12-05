@@ -16,14 +16,14 @@ for example through `setarch x86_64 -R <daemon>`, or set `vm.mmap_rnd_bits=28`):
 
 Fixed here: `nWalletDBUpdated` (plain integer bumped by every wallet write, watched by the flush thread), `vnThreadsRunning`
 (read by `StopNode` while the threads count themselves in and out), `fRequestShutdown`, and `gmtime()` (a buffer shared by all
-threads, used for log time stamps and the HTTP `Date` header).
+threads, used for log time stamps and the HTTP `Date` header). Also made atomic: the per-peer `fNetworkNode`, `nMinPingUsecTime`, `nPingNonceSent`, `nPingUsecStart` (written by the message thread, read by `getpeerinfo` and the socket thread) and `nWalletUnlockTime`; `nTimeConnected` is now set before a new peer is visible to other threads; the socket thread checks `vSend.empty()` under `cs_vSend`.
 
-Still reported (84 of 132 tests passed under TSan after those fixes; the rest hit one of these):
+Still reported (87 of 132 tests passed under TSan after these fixes; the rest hit one of these):
 
-- `CDataStream` receive buffer of a peer (`vRecv`) touched by the socket thread and the message thread without a common lock
-  (plan 1.4; #249 changes who closes the socket and clears the buffer, and has not been run under this job).
-- `pindexBest`, `nBestHeight` and the chain work globals written in `SetBestChain` under `cs_main` and read without it
-  (for example in `ProcessMessage`, `getwalletinfo`).
-- `CNode::nMinPingUsecTime` and neighbouring per-peer counters written by the message thread and read by `getpeerinfo`.
-- `ThreadSocketHandler2` reading per-peer fields (`net.cpp:1133`) that the message thread writes.
-- One lock-order report that is not inside Berkeley DB.
+- `pindexBest`, `nBestHeight`, `hashBestChain` and the chain work globals are written in `SetBestChain` under `cs_main` and read
+  without it (`GetWarnings`, `getwalletinfo`, `ProcessMessage`). The fix is to read them under `cs_main` or make the pointer
+  atomic; it touches many call sites, so it is not part of this change. It is the biggest group (about a quarter of the reports).
+- `CDataStream` of a peer: the socket thread erases from `vSend` (`net.cpp` send path) while another thread reads its size or
+  read position; the receive buffer `vRecv` has the same shape (plan 1.4; #249 changes who closes the socket and clears the
+  buffer, and has not been run under this job).
+- Two lock-order reports that are not inside Berkeley DB.

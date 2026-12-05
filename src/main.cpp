@@ -4331,7 +4331,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 if (nRtt >= 0)
                 {
                     pfrom->nPingUsecTime = nRtt;
-                    pfrom->nMinPingUsecTime = std::min(pfrom->nMinPingUsecTime, nRtt);
+                    pfrom->nMinPingUsecTime = std::min<int64>(pfrom->nMinPingUsecTime.load(), nRtt);
                 }
                 pfrom->nPingNonceSent = 0;
             }
