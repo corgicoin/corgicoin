@@ -5234,6 +5234,10 @@ void static BitcoinMiner(CWallet *pwallet)
                     SetThreadPriority(THREAD_PRIORITY_NORMAL);
                     CheckWork(pblock.get(), *pwalletMain, reservekey);
                     SetThreadPriority(THREAD_PRIORITY_LOWEST);
+                    // Go on from the next nonce. Without this the next pass hashed the same one, found the same solution and
+                    // submitted the same block again: for a block the node refused, over and over, with a log line each time.
+                    pblock->nNonce += 1;
+                    nHashesDone += 1;
                     break;
                 }
                 pblock->nNonce += 1;
