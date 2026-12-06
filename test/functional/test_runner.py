@@ -17,6 +17,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 TESTS = [
     "feature_regtest_basics.py",
+    "p2p_feefilter.py",
+    "wallet_backup_untrusted.py",
+    "wallet_importwallet_invalid.py",
     "rpc_logging.py",
     "feature_zmq.py",
     "wallet_send.py",
@@ -152,6 +155,17 @@ TESTS = [
 ]
 
 
+def unlisted_tests():
+    """Scripts that can be run (they have a __main__ guard) but are not in TESTS, so would never run in CI."""
+    found = []
+    for f in sorted(os.listdir(HERE)):
+        if f.endswith(".py") and f != os.path.basename(__file__) and f not in TESTS:
+            with open(os.path.join(HERE, f), encoding="utf-8") as fh:
+                if "__main__" in fh.read():
+                    found.append(f)
+    return found
+
+
 def run(name, binary):
     start = time.time()
     proc = subprocess.run([sys.executable, os.path.join(HERE, name), "--corgicoind", binary],
@@ -168,6 +182,10 @@ def main():
     p.add_argument("-j", "--jobs", type=int, default=4)
     args = p.parse_args()
     binary = os.path.abspath(args.corgicoind)
+    unlisted = unlisted_tests()
+    if unlisted:
+        sys.exit("test scripts missing from TESTS (add them, or drop the __main__ guard if they are helpers): %s"
+                 % ", ".join(unlisted))
     tests = args.tests or TESTS
     for t in tests:
         if not os.path.isfile(os.path.join(HERE, t)):
