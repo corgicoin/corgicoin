@@ -46,9 +46,11 @@ class HeadersFirstRerequestTest(CorgiTestFramework):
         self.log("a first peer is asked for 64 blocks and sends none")
         first = P2PConnection(node.p2p_port, start_height=HEIGHT)
         wait_until(lambda: first.counts.get("getheaders", 0) >= 1, what="getheaders to the first peer")
+        # the clock starts before the headers are sent, so before any block can be asked for: the requests come over a few ticks (more on a loaded
+        # machine), and the first of them is more than 10 seconds old by the time the node asks another peer for it
+        t0 = time.time()
         first.send("headers", varint(HEIGHT) + b"".join(headers))
         wait_until(lambda: len(asked(first)) >= 64, what="the 64 blocks to be asked of the first peer (they come over a few ticks)")
-        t0 = time.time()
         assert_equal(set(asked(first)), set(held_by_first))
 
         self.log("a second peer joins and is asked for the blocks nobody holds, not for the first peer's")
@@ -62,7 +64,7 @@ class HeadersFirstRerequestTest(CorgiTestFramework):
         self.log("10 seconds on, the second peer is asked for the first peer's blocks too")
         wait_until(lambda: first_block in asked(second), timeout=40, what="the block the first peer sits on to be asked of the second")
         waited = time.time() - t0
-        assert waited >= 9, "asked again after only %.1f seconds" % waited
+        assert waited >= 9.5, "asked again after only %.1f seconds" % waited
         assert node.process.poll() is None
 
         self.log("a third peer is asked for blocks that one peer holds, not for the ones two hold")
