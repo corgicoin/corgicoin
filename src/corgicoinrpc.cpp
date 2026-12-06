@@ -4712,7 +4712,16 @@ void ThreadRPCServer2(void* parg)
             endpoint.address(addr);
             std::shared_ptr<ip::tcp::acceptor> acceptor = std::make_shared<ip::tcp::acceptor>(io_service);
             acceptor->open(endpoint.protocol());
+#ifdef WIN32
+            // SO_REUSEADDR on Windows lets another process bind a port that is in use, so a second daemon (or anything else)
+            // could take it over and quietly share or steal the RPC traffic. Take the port exclusively instead.
+            {
+                const int nExclusive = 1;
+                setsockopt(acceptor->native_handle(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&nExclusive), sizeof(nExclusive));
+            }
+#else
             acceptor->set_option(boost::asio::ip::tcp::acceptor::reuse_address(true));
+#endif
             // Try making the socket dual IPv6/IPv4 (if listening on the "any" address)
             if (addr.is_v6())
                 acceptor->set_option(boost::asio::ip::v6_only(fV6Only), v6OnlyError);
