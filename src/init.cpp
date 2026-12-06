@@ -303,6 +303,8 @@ std::string HelpMessage()
         "  -rpcservertimeout=<n>  " + _("Close a JSON-RPC connection that makes no progress for <n> seconds (default: 30)") + "\n" +
         "  -rpcmaxbody=<n>        " + _("Largest JSON-RPC request body accepted, in bytes (default: 8388608)") + "\n" +
         "  -rpcmaxconnections=<n> " + _("Most JSON-RPC connections served at once; more get HTTP 503 (default: 64)") + "\n" +
+        "  -rpcmaxbatch=<n>       " + _("Most requests in one JSON-RPC batch (default: 1000)") + "\n" +
+        "  -rpcmaxreply=<n>       " + _("Stop running the requests of a batch once its replies pass <n> bytes (default: 67108864)") + "\n" +
         "  -rpcbind=<ip>          " + _("Listen for JSON-RPC connections on this address only (repeatable; default: loopback, or every interface if -rpcallowip is set)") + "\n" +
         "  -rpcconnect=<ip>       " + _("Send commands to node running on <ip> (default: 127.0.0.1)") + "\n" +
         "  -walletnotify=<cmd>    " + _("Execute command when a wallet transaction is new or changes (%s in cmd is replaced by the transaction id)") + "\n" +

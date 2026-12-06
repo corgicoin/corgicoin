@@ -106,6 +106,7 @@ TESTS = [
     "rpc_http_auth.py",
     "rpc_http_refused_body.py",
     "rpc_http_limits.py",
+    "rpc_batch_limit.py",
     "rpc_shutdown_keepalive.py",
     "feature_shutdown_exit.py",
     "rpc_cookie_auth.py",
