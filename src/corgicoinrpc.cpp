@@ -4304,6 +4304,9 @@ public:
     // Give up on a read that gets nothing for this long (0: wait for ever). SO_RCVTIMEO does not do it: asio turns a
     // synchronous read that would block into poll() with no time limit, so the wait is made here, before the read.
     void set_timeout(int nSecondsIn) { nTimeoutSeconds = nSecondsIn; }
+    // A request has this long, from its first byte to its last, in all: three times the no-progress timeout. Without it a
+    // client sending one byte every few seconds was never idle for long enough to be cut off, and kept a connection slot.
+    void begin_request() { nRequestDeadline = 0; }
 
     std::streamsize read(char* s, std::streamsize n)
     {
@@ -4314,7 +4317,9 @@ public:
             // The wait is cut into short slices that look at fShutdown: on Windows, shutdown() from another thread
             // (RPCAbortConnections) does not wake a select() on the socket, so an idle keep-alive client held the node
             // for the whole timeout at exit.
-            const int64 nDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 1000;
+            int64 nDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 1000;
+            if (nRequestDeadline != 0)
+                nDeadline = std::min(nDeadline, nRequestDeadline);
             int nReady = 0;
             while (nReady == 0)
             {
@@ -4338,8 +4343,10 @@ public:
 #endif
             }
         }
-        if (fUseSSL) return stream.read_some(asio::buffer(s, n));
-        return stream.next_layer().read_some(asio::buffer(s, n));
+        const std::streamsize nRead = fUseSSL ? stream.read_some(asio::buffer(s, n)) : stream.next_layer().read_some(asio::buffer(s, n));
+        if (nRead > 0 && nRequestDeadline == 0 && nTimeoutSeconds > 0)
+            nRequestDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 3000;
+        return nRead;
     }
     std::streamsize write(const char* s, std::streamsize n)
     {
@@ -4370,6 +4377,7 @@ private:
     bool fNeedHandshake;
     bool fUseSSL;
     int nTimeoutSeconds = 0;
+    int64 nRequestDeadline = 0;   // 0: no request has started
     asio::ssl::stream<typename Protocol::socket>& stream;
 };
 
@@ -4383,6 +4391,8 @@ public:
     virtual void close() = 0;
     /** Give up on a read or write that makes no progress for this many seconds (0: wait forever). */
     virtual void set_timeout(int nSeconds) = 0;
+    /** The next bytes start a new request: its overall time limit starts with the first of them. */
+    virtual void begin_request() = 0;
     /** Make a read blocked on this connection in another thread return. Safe to call from any thread. */
     virtual void abort() = 0;
 };
@@ -4420,6 +4430,11 @@ public:
     {
         // the stream holds its own copy of the device: set it there
         _stream->set_timeout(nSeconds);
+    }
+
+    virtual void begin_request() override
+    {
+        _stream->begin_request();
     }
 
     virtual void abort() override
@@ -4918,6 +4933,7 @@ void ThreadRPCServer3(void* parg)
         }
         map<string, string> mapHeaders;
         string strRequest;
+        conn->begin_request();
 
         // The head first, bounded; the body only after the caller has logged in
         int nProto = 0;
