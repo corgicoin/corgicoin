@@ -326,6 +326,7 @@ std::string HelpMessage()
         "  -zmqpubrawblock=<address>  " + _("Publish each new best block, serialized") + "\n" +
         "  -zmqpubhashtx=<address>    " + _("Publish the txid of each transaction entering the memory pool or a block") + "\n" +
         "  -zmqpubrawtx=<address>     " + _("Publish each such transaction, serialized") + "\n" +
+        "  -wallet=<file>         " + _("Wallet file in the data directory (default: wallet.dat; a name that ends in .sqlite is a SQLite wallet, in a build with SQLite; corgicoin-wallet-migrate writes one from a wallet.dat)") + "\n" +
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
         "  -hdrestoregap=<n>      " + _("How many keys past the last used one sethdseed derives and looks for when restoring a phrase (default: 1000)") + "\n" +
@@ -769,31 +770,47 @@ bool AppInit2()
     LogPrintf("Loading wallet...\n");
     nStart = GetTimeMillis();
     bool fFirstRun;
+    const std::string strWalletFile = GetArg("-wallet", "wallet.dat");
+    if (!IsPlainFileName(strWalletFile))
+        return InitError(strprintf(_("Invalid -wallet=<file>: '%s' is not a file name in the data directory"), strWalletFile.c_str()));
+    if (IsReservedWalletFileName(strWalletFile))
+        return InitError(strprintf(_("Invalid -wallet=<file>: '%s' is a file of the data directory that is not a wallet"), strWalletFile.c_str()));
+    if (!WalletStorageAvailable(strWalletFile))
+        return InitError(strprintf(_("-wallet=%s is a SQLite wallet, and this build has no usable SQLite (build with -DUSE_SQLITE=ON; the library must be %s or newer)"),
+                                   strWalletFile.c_str(), SqliteMinimumVersionString()));
+    {
+        // A wallet.sqlite beside a wallet.dat that is opened by default: the wallet was migrated, and wallet.dat is now stale (a release that does not
+        // know SQLite wallets would open it without a word, and the new keys and payments are not in it). Say so, and do not start.
+        std::error_code ecSqlite;
+        if (!mapArgs.count("-wallet") && std::filesystem::exists(GetDataDir() / "wallet.sqlite", ecSqlite))
+            return InitError(_("wallet.sqlite exists in the data directory, and no -wallet is given, so wallet.dat would be opened: that is the old wallet. "
+                               "Start with -wallet=wallet.sqlite, or move wallet.sqlite away if wallet.dat is the wallet to use."));
+    }
     {
         // A wallet rewrite keeps the original as wallet.dat.rewrite-orig until the new file is in place (and builds the new one
-        // as wallet.dat.rewrite). If wallet.dat is missing but one of those is there, the process stopped in the
+        // as wallet.dat.rewrite). If the wallet file is missing but one of those is there, the process stopped in the
         // middle of a rewrite: starting now would create a new, empty wallet.dat next to the real one, and the
         // user would see an empty wallet. Stop and say where the wallet is.
-        const std::filesystem::path pathWallet = GetDataDir() / "wallet.dat";
+        const std::filesystem::path pathWallet = GetDataDir() / strWalletFile;
         std::error_code ec;
         if (!std::filesystem::exists(pathWallet, ec))
             for (const char* pszSuffix : {".rewrite-orig", ".rewrite"})
             {
                 const std::filesystem::path pathOther = pathWallet.string() + pszSuffix;
                 if (std::filesystem::exists(pathOther, ec))
-                    return InitError(strprintf(_("wallet.dat is missing, but %s exists: CorgiCoin stopped in the middle of rewriting the wallet. "
-                                                 "Your keys are in that file. Stop CorgiCoin, copy it to wallet.dat, and start again. "
-                                                 "(Not starting, so that a new empty wallet does not hide it.)"), pathOther.string().c_str()));
+                    return InitError(strprintf(_("%s is missing, but %s exists: CorgiCoin stopped in the middle of rewriting the wallet. "
+                                                 "Your keys are in that file. Stop CorgiCoin, copy it to %s, and start again. "
+                                                 "(Not starting, so that a new empty wallet does not hide it.)"), strWalletFile.c_str(), pathOther.string().c_str(), strWalletFile.c_str()));
             }
     }
-    pwalletMain = std::make_unique<CWallet>("wallet.dat");
+    pwalletMain = std::make_unique<CWallet>(strWalletFile);
     int nLoadWalletRet = pwalletMain->LoadWallet(fFirstRun);
     if (nLoadWalletRet != DB_LOAD_OK)
     {
         if (nLoadWalletRet == DB_CORRUPT)
-            strErrors << _("Error loading wallet.dat: Wallet corrupted") << "\n";
+            strErrors << strprintf(_("Error loading %s: Wallet corrupted"), strWalletFile.c_str()) << "\n";
         else if (nLoadWalletRet == DB_TOO_NEW)
-            strErrors << _("Error loading wallet.dat: Wallet requires newer version of CorgiCoin") << "\n";
+            strErrors << strprintf(_("Error loading %s: Wallet requires newer version of CorgiCoin"), strWalletFile.c_str()) << "\n";
         else if (nLoadWalletRet == DB_NEED_REWRITE)
         {
             strErrors << _("Wallet needed to be rewritten: restart CorgiCoin to complete") << "\n";
@@ -801,7 +818,7 @@ bool AppInit2()
             return InitError(strErrors.str());
         }
         else
-            strErrors << _("Error loading wallet.dat") << "\n";
+            strErrors << strprintf(_("Error loading %s"), strWalletFile.c_str()) << "\n";
     }
 
     if (GetBoolArg("-upgradewallet", fFirstRun))
@@ -846,7 +863,7 @@ bool AppInit2()
         pindexRescan = pindexGenesisBlock;
     else
     {
-        CWalletDB walletdb("wallet.dat");
+        CWalletDB walletdb(pwalletMain->strWalletFile);
         CBlockLocator locator;
         if (walletdb.ReadBestBlock(locator))
             pindexRescan = locator.GetBlockIndex();

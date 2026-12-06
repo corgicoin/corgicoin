@@ -33,6 +33,7 @@ TESTS = [
     "wallet_import_range.py",
     "wallet_encryption.py",
     "wallet_accounting.py",
+    "wallet_sqlite.py",
     "wallet_rewrite_safety.py",
     "wallet_relock_during_topup.py",
     "wallet_unlock_timeout.py",
