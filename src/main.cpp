@@ -3809,7 +3809,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             if (((CNetAddr)pfrom->addr) == (CNetAddr)addrFrom)
             {
                 addrman.Add(addrFrom, addrFrom);
-                addrman.Good(addrFrom);
+                // Only into the "new" table: an inbound peer has told us who it says it is and nothing more. It moves to
+                // "tried" when we connect to it ourselves and the handshake completes (the outbound branch above).
+                // Marking it tried here let one host with many addresses fill the tried table with unchecked peers.
             }
         }
 
