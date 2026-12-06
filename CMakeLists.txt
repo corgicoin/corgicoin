@@ -44,7 +44,7 @@ option(BUILD_QT_GUI "Build Qt GUI wallet" ON)
 option(USE_UPNP "Enable UPnP support" ON)
 option(USE_QRCODE "Enable QR code support" OFF)
 option(USE_ZMQ "Enable ZeroMQ notifications (-zmqpub*); needs libzmq. Off by default so release binaries never pick up an accidental libzmq dependency" OFF)
-option(USE_SQLITE "Enable SQLite wallets (-wallet=<name>.sqlite, -migratewallet); needs libsqlite3. Off by default so release binaries never pick up an accidental libsqlite3 dependency" OFF)
+option(USE_SQLITE "Enable SQLite wallets (-wallet=<name>.sqlite, and the corgicoin-wallet-migrate tool); needs libsqlite3 3.31 or newer. Off by default so release binaries never pick up an accidental libsqlite3 dependency" OFF)
 option(USE_DBUS "Enable D-Bus support for desktop notifications" OFF)
 option(BUILD_TESTS "Build test suite" OFF)
 option(ENABLE_HARDENING "Enable security hardening flags" ON)
@@ -358,6 +358,27 @@ endif()
 
 if(USE_UPNP)
     target_link_libraries(corgicoind ${MINIUPNPC_LIBRARY})
+endif()
+
+# corgicoin-wallet-migrate: writes a SQLite wallet from a wallet.dat. A tool of its own, so that corgicoind is never the binary that needs a newer
+# Berkeley DB to read an old wallet (build it in a build directory of its own, against that Berkeley DB). Built whenever SQLite wallets are.
+if(SQLITE_LIBRARIES)
+    set(MIGRATE_SOURCES ${DAEMON_SOURCES})
+    list(REMOVE_ITEM MIGRATE_SOURCES src/init.cpp)
+    add_executable(corgicoin-wallet-migrate src/walletmigrate.cpp ${MIGRATE_SOURCES} ${JSON_SOURCES})
+    add_dependencies(corgicoin-wallet-migrate generate_build_info)
+    target_include_directories(corgicoin-wallet-migrate PRIVATE ${BERKELEYDB_INCLUDE_DIR})
+    target_link_libraries(corgicoin-wallet-migrate ${OPENSSL_LIBRARIES} ${BERKELEYDB_LIBRARY} ${Boost_LIBRARIES} ${ZMQ_LIBRARIES} ${SQLITE_LIBRARIES} ${LEVELDB_LIBRARIES}
+        Threads::Threads ${CMAKE_DL_LIBS})
+    if(LINUX)
+        target_link_libraries(corgicoin-wallet-migrate rt)
+    endif()
+    if(WINDOWS)
+        target_link_libraries(corgicoin-wallet-migrate ws2_32 shlwapi mswsock iphlpapi crypt32 gdi32)
+    endif()
+    if(USE_UPNP)
+        target_link_libraries(corgicoin-wallet-migrate ${MINIUPNPC_LIBRARY})
+    endif()
 endif()
 
 # Qt GUI

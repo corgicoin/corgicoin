@@ -60,6 +60,15 @@ bool RewriteWalletStorage(const std::string& strFile, const char* pszSkip = null
 /** Which kind of storage a wallet file name selects: a name that ends in ".sqlite" is a SQLite wallet, anything else (wallet.dat) a Berkeley DB file. */
 bool IsSqliteWalletFile(const std::string& strFile);
 
+/** A wallet file is a plain file name in the data directory (no path, no drive). */
+bool IsPlainFileName(const std::string& str);
+
+/** The other files of the data directory that must never be opened as a wallet (blkindex.dat, the log, the lock, the configuration file ...). */
+bool IsReservedWalletFileName(const std::string& str);
+
+/** The oldest SQLite library a SQLite wallet is used with, as text for messages ("3.31.0"). */
+const char* SqliteMinimumVersionString();
+
 /** False for a SQLite wallet in a build that has no SQLite (-DUSE_SQLITE=ON): there is nothing to open it with. */
 bool WalletStorageAvailable(const std::string& strFile);
 
@@ -75,6 +84,8 @@ bool MigrateWalletStorage(const std::string& strFrom, const std::string& strTo, 
 bool SqliteWalletAvailable();
 std::unique_ptr<CWalletStorage> OpenSqliteWalletStorage(const std::string& strFile, const char* pszMode);
 bool RewriteSqliteWallet(const std::string& strFile, const char* pszSkip);
+/** Move the log of the SQLite wallet into its file and empty it, and say whether that happened (retried while another connection holds a read). */
+bool CheckpointSqliteWallet(const std::string& strFile);
 bool BackupSqliteWallet(const std::string& strFile, const std::string& strDest);
 
 /** The wallet's storage in the file strFile of the data directory. pszMode is as CDB takes it: "r" read only, "r+" read and write, "c" may create,

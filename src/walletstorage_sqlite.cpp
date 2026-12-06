@@ -11,6 +11,8 @@
 
 #include <sqlite3.h>
 
+#include <openssl/crypto.h>
+
 #include <cstring>
 #include <filesystem>
 
@@ -29,7 +31,7 @@ const char* const SQL_CREATE = "CREATE TABLE IF NOT EXISTS wallet (key BLOB PRIM
 void Wipe(CDataStream& ss)
 {
     if (ss.size())
-        memset(&ss[0], 0, ss.size());
+        OPENSSL_cleanse(&ss[0], ss.size());
 }
 
 class Statement
@@ -76,6 +78,13 @@ sqlite3* OpenConnection(const std::filesystem::path& path, int flags)
         return nullptr;
     }
     sqlite3_busy_timeout(db, 30000);
+    // VACUUM and big sorts make temporary files; with the keys of a wallet in them they are kept in memory, not in the temporary directory
+    if (!Exec(db, "PRAGMA temp_store=MEMORY"))
+    {
+        LogPrintf("SQLite wallet: cannot set up %s: %s\n", path.string().c_str(), sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return nullptr;
+    }
     if (!(flags & SQLITE_OPEN_READONLY))
     {
         // (WAL: one fsync per commit, readers do not block the writer)
@@ -207,7 +216,7 @@ public:
             // (the key is copied: it is the caller's, and it is wiped below)
             sqlite3_bind_blob(st, 1, ssKey.size() ? &ssKey[0] : "", (int)ssKey.size(), SQLITE_TRANSIENT);
             if (ssKey.size())
-                memset(&ssKey[0], 0, ssKey.size());
+                OPENSSL_cleanse(&ssKey[0], ssKey.size());
             return Step(ssKey, ssValue);
         }
 
@@ -273,9 +282,50 @@ private:
 
 } // namespace
 
+// The oldest library used: WITHOUT ROWID (3.8.2), WAL, secure_delete and the backup interface are all older; 3.31.0 is what the oldest
+// distribution release still supported ships, and is far past the fixes of the early WAL versions.
+static const int SQLITE_MIN_VERSION_NUMBER = 3031000;
+
+const char* SqliteMinimumVersionString()
+{
+    return "3.31.0";
+}
+
 bool SqliteWalletAvailable()
 {
+    if (sqlite3_libversion_number() < SQLITE_MIN_VERSION_NUMBER)
+    {
+        LogPrintf("SQLite wallet: the SQLite library is %s, older than %s\n", sqlite3_libversion(), SqliteMinimumVersionString());
+        return false;
+    }
     return true;
+}
+
+/** The log into the file and emptied, checked: the result code and the frames moved are what say it happened. A reader holding the log makes it busy;
+ *  that is retried for as long as the busy timeout of the connection, a number of times. */
+static bool CheckpointTruncate(sqlite3* db, const char* pszWhat)
+{
+    for (int i = 0; i < 20; i++)
+    {
+        int nLog = -1, nCkpt = -1;
+        int rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, &nLog, &nCkpt);
+        if (rc == SQLITE_OK && nLog <= nCkpt)
+            return true;
+        LogPrintf("SQLite wallet: the checkpoint of %s did not finish (result %d, %d of %d frames); trying again\n", pszWhat, rc, nCkpt, nLog);
+        Sleep(500);
+    }
+    LogPrintf("SQLite wallet: the checkpoint of %s failed: its log still holds data\n", pszWhat);
+    return false;
+}
+
+bool CheckpointSqliteWallet(const std::string& strFile)
+{
+    sqlite3* db = OpenConnection(WalletPath(strFile), SQLITE_OPEN_READWRITE);
+    if (!db)
+        return false;
+    bool fOk = CheckpointTruncate(db, strFile.c_str());
+    sqlite3_close(db);
+    return fOk;
 }
 
 std::unique_ptr<CWalletStorage> OpenSqliteWalletStorage(const std::string& strFile, const char* pszMode)
@@ -298,7 +348,7 @@ bool RewriteSqliteWallet(const std::string& strFile, const char* pszSkip)
                  && sqlite3_step(st.get()) == SQLITE_DONE;
     }
     // VACUUM writes the whole file again (with secure_delete, the freed pages are zeros); the checkpoint moves the log into the file and empties it
-    fOk = fOk && Exec(db, "VACUUM") && Exec(db, "PRAGMA wal_checkpoint(TRUNCATE)");
+    fOk = fOk && Exec(db, "VACUUM") && CheckpointTruncate(db, strFile.c_str());
     sqlite3_close(db);
     return fOk;
 }
@@ -341,7 +391,9 @@ bool BackupSqliteWallet(const std::string& strFile, const std::string& strDest)
 
 #else // no SQLite in this build
 
+const char* SqliteMinimumVersionString() { return "3.31.0"; }
 bool SqliteWalletAvailable() { return false; }
+bool CheckpointSqliteWallet(const std::string&) { return false; }
 std::unique_ptr<CWalletStorage> OpenSqliteWalletStorage(const std::string&, const char*) { return nullptr; }
 bool RewriteSqliteWallet(const std::string&, const char*) { return false; }
 bool BackupSqliteWallet(const std::string&, const std::string&) { return false; }

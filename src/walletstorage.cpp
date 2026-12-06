@@ -8,6 +8,11 @@
 #include "logging.h"
 #include "util.h"
 
+#include <openssl/crypto.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <filesystem>
 #include <vector>
 
@@ -150,8 +155,44 @@ bool RewriteWalletStorage(const std::string& strFile, const char* pszSkip)
     return CDB::Rewrite(strFile, pszSkip);
 }
 
+bool IsPlainFileName(const std::string& str)
+{
+    return !str.empty() && str != "." && str != ".." && str.find_first_of("/\\:") == std::string::npos;
+}
+
+bool IsReservedWalletFileName(const std::string& str)
+{
+    std::string s(str);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    // (what else lives in the data directory, and what SQLite and Berkeley DB make beside a wallet)
+    static const char* const vReserved[] = {"blkindex.dat", "peers.dat", "debug.log", ".lock", "corgicoin.conf", "corgicoind.pid", "addr.dat"};
+    for (const char* p : vReserved)
+        if (s == p)
+            return true;
+    for (const char* suffix : {"-wal", "-shm", "-journal", ".tmp", ".rewrite", ".rewrite-orig"})
+    {
+        const size_t n = strlen(suffix);
+        if (s.size() > n && s.compare(s.size() - n, n, suffix) == 0)
+            return true;
+    }
+    return s.compare(0, 3, "blk") == 0 && s.size() > 4 && s.compare(s.size() - 4, 4, ".dat") == 0;
+}
+
 bool BackupWalletStorage(const std::string& strFile, const std::string& strDest)
 {
+    // A backup onto the wallet itself (the data directory as the destination, or its file) would copy the file onto its own pages
+    {
+        std::filesystem::path pathDest(strDest);
+        std::error_code ec;
+        if (std::filesystem::is_directory(pathDest, ec))
+            pathDest /= strFile;
+        const std::filesystem::path pathWallet = GetDataDir() / strFile;
+        if (std::filesystem::exists(pathDest, ec) && std::filesystem::equivalent(pathDest, pathWallet, ec))
+        {
+            LogPrintf("backupwallet: %s is the wallet itself, not a backup of it\n", pathDest.string().c_str());
+            return false;
+        }
+    }
     if (IsSqliteWalletFile(strFile))
         return BackupSqliteWallet(strFile, strDest);
     return BackupBerkeleyWallet(strFile, strDest);
@@ -201,8 +242,8 @@ void Wipe(std::vector<std::pair<std::vector<char>, std::vector<char>>>& vRecords
 {
     for (auto& r : vRecords)
     {
-        memset(r.first.data(), 0, r.first.size());
-        memset(r.second.data(), 0, r.second.size());
+        OPENSSL_cleanse(r.first.data(), r.first.size());
+        OPENSSL_cleanse(r.second.data(), r.second.size());
     }
 }
 
@@ -267,6 +308,12 @@ bool MigrateWalletStorage(const std::string& strFrom, const std::string& strTo, 
             to->Close();
         }
     }
+    if (fOk && !CheckpointSqliteWallet(strTo))
+    {
+        // (the log holds pages of the wallet that are not in its file yet, and that the copy of the file alone would not have)
+        strError = "could not move the log of " + strTo + " into the file";
+        fOk = false;
+    }
     if (fOk)
     {
         // Read the new file back, as a node would, and compare it with what was read from the old one
@@ -274,6 +321,17 @@ bool MigrateWalletStorage(const std::string& strFrom, const std::string& strTo, 
         fOk = ReadAllRecords(*back, vBack) && vBack == vFrom;
         if (!fOk)
             strError = "the new wallet read back is not the old one";
+    }
+    if (fOk)
+    {
+        // One file: nothing of the wallet is left in a log beside it
+        std::error_code ecLog;
+        const std::filesystem::path pathWal = pathTo.string() + "-wal";
+        if (std::filesystem::exists(pathWal, ecLog) && std::filesystem::file_size(pathWal, ecLog) != 0)
+        {
+            strError = pathWal.string() + " still holds data";
+            fOk = false;
+        }
     }
     Wipe(vFrom);
     Wipe(vBack);

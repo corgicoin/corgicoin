@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""SQLite wallets (-wallet=wallet.sqlite) and the migration from a wallet.dat (-migratewallet).
+"""SQLite wallets (-wallet=wallet.sqlite) and the migration from a wallet.dat (corgicoin-wallet-migrate).
 
 A node runs on a SQLite wallet like on a wallet.dat: sends, accounts, restarts, backupwallet, encryption (after which no unencrypted key may be left in
 the file or in its log). Then a wallet.dat that a node has used and encrypted is migrated: the new file holds the same wallet (balance, accounts, every
-transaction, the keys), and wallet.dat is not touched. Skipped by a corgicoind built without SQLite (-DUSE_SQLITE=ON).
+transaction, the keys), and wallet.dat is not touched. The tool refuses a running node and an unclean wallet.dat, and leaves a private file and
+nothing else behind. Skipped by a build without SQLite (-DUSE_SQLITE=ON, which also builds the tool).
 """
 import hashlib
 import os
-import shutil
 import sqlite3
+import stat
 import subprocess
-import tempfile
+import threading
+import time
 
 from test_framework import CorgiTestFramework, assert_equal, assert_raises_rpc_error
 
@@ -35,16 +37,24 @@ class WalletSqliteTest(CorgiTestFramework):
     num_nodes = 2
 
     def setup_nodes(self):
-        probe = tempfile.mkdtemp()
-        try:
-            r = subprocess.run([self.options.corgicoind, "-datadir=" + probe, "-regtest", "-migratewallet"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-        finally:
-            shutil.rmtree(probe, ignore_errors=True)
-        if "no SQLite support" in r.stderr:
-            self.skip_test("this corgicoind was built without SQLite (-DUSE_SQLITE=ON)")
+        # (the tool is built where the daemon is, and only with SQLite)
+        self.tool = os.path.join(os.path.dirname(os.path.abspath(self.options.corgicoind)),
+                                 "corgicoin-wallet-migrate" + (".exe" if os.name == "nt" else ""))
+        if not os.path.exists(self.tool):
+            self.skip_test("this build has no corgicoin-wallet-migrate, so no SQLite (-DUSE_SQLITE=ON)")
         self.extra_args = [["-wallet=wallet.sqlite"], []]
         super().setup_nodes()
+
+    def run_tool(self, node, *extra):
+        return subprocess.run([self.tool, "-datadir=" + node.datadir, "-regtest"] + list(extra),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+
+    def start_refused(self, node, *extra):
+        """corgicoind with these options on node's data directory: its output, which must be a refusal to start."""
+        r = subprocess.run([self.options.corgicoind, "-datadir=" + node.datadir, "-regtest", "-server",
+                            "-port=%d" % node.p2p_port, "-rpcport=%d" % node.rpc_port, "-printtoconsole=0"] + list(extra),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        return r.stdout + r.stderr
 
     @staticmethod
     def regtest_dir(node):
@@ -95,12 +105,30 @@ class WalletSqliteTest(CorgiTestFramework):
         sq.backupwallet(backup_file)
         assert os.path.getsize(backup_file) > 0
 
-        self.log("encryptwallet leaves no unencrypted key in the file or in its log")
+        self.log("backupwallet onto the wallet itself is refused")
+        assert_raises_rpc_error(-4, None, sq.backupwallet, d)
+        assert_raises_rpc_error(-4, None, sq.backupwallet, os.path.join(d, "wallet.sqlite"))
+        assert_equal(self.snapshot(sq), before)
+
+        self.log("encryptwallet leaves no unencrypted key in the file or in its log, even with a reader holding the log")
         key = sq.dumpprivkey(addr)
         secret = secret_of_wif(key)
         assert_equal(len(secret), 32)
+        # a reader with a transaction open keeps the checkpoint from finishing, until it lets go
+        reader = sqlite3.connect(os.path.join(d, "wallet.sqlite"), check_same_thread=False)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM wallet").fetchone()
+
+        def let_go():
+            time.sleep(4)
+            reader.rollback()
+            reader.close()
+        holder = threading.Thread(target=let_go)
+        holder.start()
         sq.encryptwallet("a passphrase")
-        sq.process.wait(timeout=60)
+        sq.process.wait(timeout=90)
+        holder.join()
+        assert not os.path.exists(os.path.join(d, "wallet.sqlite-wal")) or os.path.getsize(os.path.join(d, "wallet.sqlite-wal")) == 0
         for name in os.listdir(d):
             if name.startswith("wallet.sqlite"):
                 with open(os.path.join(d, name), "rb") as f:
@@ -124,23 +152,58 @@ class WalletSqliteTest(CorgiTestFramework):
         bdb.start()
         bdb.walletpassphrase("another passphrase", 60)
         before = self.snapshot(bdb)
+
+        self.log("a running node: the tool refuses, and changes nothing")
+        r = self.run_tool(bdb)
+        assert r.returncode != 0 and "is in use" in r.stderr, r.stdout + r.stderr
+        assert not os.path.exists(os.path.join(d, "wallet.sqlite"))
+
         bdb.stop()
         sha = sha256_file(os.path.join(d, "wallet.dat"))
         listing = sorted(os.listdir(d))
 
-        cmd = [self.options.corgicoind, "-datadir=" + bdb.datadir, "-regtest", "-migratewallet"]
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        self.log("a wallet.dat with a log sequence number (a node that did not stop cleanly): refused")
+        with open(os.path.join(d, "wallet.dat"), "rb") as f:
+            original = f.read()
+        assert_equal(original[:4], b"\0" * 4, "a stopped node resets the LSN of wallet.dat to log file 0")
+        with open(os.path.join(d, "wallet.dat"), "r+b") as f:
+            f.write(b"\x01\0\0\0\x10\0\0\0")
+        r = self.run_tool(bdb)
+        assert r.returncode != 0 and "did not stop cleanly" in r.stderr, r.stdout + r.stderr
+        assert not os.path.exists(os.path.join(d, "wallet.sqlite"))
+        with open(os.path.join(d, "wallet.dat"), "r+b") as f:
+            f.write(original[:8])
+        assert_equal(sha256_file(os.path.join(d, "wallet.dat")), sha)
+
+        self.log("-wallet and -migrateto are names of wallet files, not of the other files of the directory")
+        r = self.run_tool(bdb, "-wallet=blkindex.dat")
+        assert r.returncode != 0 and "names of files" in r.stderr, r.stdout + r.stderr
+        r = self.run_tool(bdb, "-migrateto=debug.log")
+        assert r.returncode != 0 and "names of files" in r.stderr, r.stdout + r.stderr
+
+        r = self.run_tool(bdb)
         assert_equal(r.returncode, 0, r.stdout + r.stderr)
         assert "wallet.sqlite" in r.stdout, r.stdout
 
-        self.log("wallet.dat is as it was, and the new file is the only change in the directory")
+        self.log("wallet.dat is as it was, and the new file is the only change in the directory: no scratch directory, no .tmp")
         assert_equal(sha256_file(os.path.join(d, "wallet.dat")), sha)
         assert_equal(sorted(os.listdir(d)), sorted(listing + ["wallet.sqlite"]))
 
+        self.log("the new file is private, and one file (no log beside it)")
+        if os.name != "nt":
+            mode = stat.S_IMODE(os.stat(os.path.join(d, "wallet.sqlite")).st_mode)
+            assert_equal(mode & 0o077, 0, "wallet.sqlite has mode %o" % mode)
+
         self.log("an existing wallet.sqlite is never overwritten")
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        r = self.run_tool(bdb)
         assert r.returncode != 0
         assert "exists already" in r.stderr, r.stderr
+
+        self.log("with wallet.sqlite beside wallet.dat, a node without -wallet does not open the stale wallet.dat")
+        assert "wallet.sqlite exists" in self.start_refused(bdb)
+
+        self.log("-wallet=blkindex.dat is refused")
+        assert "not a wallet" in self.start_refused(bdb, "-wallet=blkindex.dat")
 
         self.log("a node on the new file: the same wallet, still encrypted")
         bdb.extra_args = ["-wallet=wallet.sqlite"]
