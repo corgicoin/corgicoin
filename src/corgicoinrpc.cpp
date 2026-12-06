@@ -4580,7 +4580,7 @@ void ThreadRPCServer2(void* parg)
             {
                 uiInterface.ThreadSafeMessageBox(_("-rpcauth is <user>:<salt>$<hash>, the hash being 64 hex digits (contrib/rpcauth.py makes one)"),
                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
                 return;
             }
         }
@@ -4591,7 +4591,7 @@ void ThreadRPCServer2(void* parg)
         {
             uiInterface.ThreadSafeMessageBox(strprintf(_("Could not write the RPC cookie file %s"), GetCookiePath().string().c_str()),
                 _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-            StartShutdown();
+            StartShutdown(1);
             return;
         }
         LogPrintf("ThreadRPCServer: no rpcuser or rpcpassword set, authenticating with the cookie in %s\n", GetCookiePath().string().c_str());
@@ -4617,7 +4617,7 @@ void ThreadRPCServer2(void* parg)
                 GetConfigFile().string().c_str(),
                 EncodeBase58(&rand_pwd[0],&rand_pwd[0]+32).c_str()),
             _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-        StartShutdown();
+        StartShutdown(1);
         return;
     }
 
@@ -4628,7 +4628,7 @@ void ThreadRPCServer2(void* parg)
             _("The rpcpassword in %s is the example value from corgicoin.conf.example. Anyone who has read the documentation "
               "can log in with it. Set your own (a long random one), and restart."), GetConfigFile().string().c_str()),
             _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-        StartShutdown();
+        StartShutdown(1);
         return;
     }
     if (mapArgs["-rpcpassword"].size() < 16)
@@ -4652,7 +4652,7 @@ void ThreadRPCServer2(void* parg)
                       "the node would use a shorter one than you wrote. Use a password without '#'."),
                     GetConfigFile().string().c_str()),
                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
                 return;
             }
         }
@@ -4692,7 +4692,7 @@ void ThreadRPCServer2(void* parg)
         {
             uiInterface.ThreadSafeMessageBox(strprintf(_("Invalid -rpcbind address: %s (it must be an IP address, not a name)"), strBind.c_str()),
                                  _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-            StartShutdown();
+            StartShutdown(1);
             return;
         }
         vBind.push_back(addr);
@@ -4748,7 +4748,7 @@ void ThreadRPCServer2(void* parg)
     {
         uiInterface.ThreadSafeMessageBox(strprintf(_("An error occured while setting up the RPC port %i for listening: %s"), endpoint.port(), e.what()),
                              _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-        StartShutdown();
+        StartShutdown(1);
         return;
     }
 

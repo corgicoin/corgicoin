@@ -33,7 +33,7 @@ std::unique_ptr<CWallet> pwalletMain;   // likewise
 
 // what the node's own code expects of the program it is linked into (init.cpp is left out, as it is for the unit tests)
 void Shutdown(void* parg) { exit(0); }
-void StartShutdown() { exit(0); }
+void StartShutdown(int) { exit(0); }
 
 static void FuzzBlock(const std::vector<unsigned char>& v)
 {
