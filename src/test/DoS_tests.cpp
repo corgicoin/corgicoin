@@ -376,27 +376,19 @@ BOOST_AUTO_TEST_CASE(DoS_checkSig)
         tx.vin[j].prevout.n = 0;
         tx.vin[j].prevout.hash = orphans[j].GetHash();
     }
-    // Creating signatures primes the cache:
-    auto mst1 = std::chrono::steady_clock::now();
+    // Creating signatures primes the cache: signing checks each signature once, for real
+    const uint64_t nBeforeSign = nSignatureVerifications;
     for (unsigned int j = 0; j < tx.vin.size(); j++)
         BOOST_CHECK(SignSignature(keystore, orphans[j], tx, j));
-    auto mst2 = std::chrono::steady_clock::now();
-    long nOneValidate = std::chrono::duration_cast<std::chrono::milliseconds>(mst2 - mst1).count();
-    if (fDebug) printf("DoS_Checksig sign: %ld\n", nOneValidate);
+    BOOST_CHECK_EQUAL(nSignatureVerifications - nBeforeSign, (uint64_t)NPREV);
 
-    // ... now validating repeatedly should be quick:
-    // 2.8GHz machine, -g build: Sign takes ~760ms,
-    // uncached Verify takes ~250ms, cached Verify takes ~50ms
-    // (for 100 single-signature inputs)
-    mst1 = std::chrono::steady_clock::now();
+    // ... now validating repeatedly is answered from the cache: no signature is checked again. (This counts the
+    // checks instead of timing them, which an instrumented build or a busy machine makes unreliable.)
+    const uint64_t nBeforeRepeat = nSignatureVerifications;
     for (unsigned int i = 0; i < 5; i++)
         for (unsigned int j = 0; j < tx.vin.size(); j++)
             BOOST_CHECK(VerifySignature(orphans[j], tx, j, true, SIGHASH_ALL));
-    mst2 = std::chrono::steady_clock::now();
-    long nManyValidate = std::chrono::duration_cast<std::chrono::milliseconds>(mst2 - mst1).count();
-    if (fDebug) printf("DoS_Checksig five: %ld\n", nManyValidate);
-
-    BOOST_CHECK_MESSAGE(nManyValidate < nOneValidate, "Signature cache timing failed");
+    BOOST_CHECK_EQUAL(nSignatureVerifications - nBeforeRepeat, (uint64_t)0);
 
     // Empty a signature, validation should fail:
     CScript save = tx.vin[0].scriptSig;
