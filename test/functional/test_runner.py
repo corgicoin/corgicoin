@@ -152,11 +152,15 @@ TESTS = [
 ]
 
 
-def run(name, binary):
+def run(name, binary, retries=0, skip_code=None):
+    """Run one test. A failure is run again up to `retries` times; the result says how many runs it took (1 = first time)."""
     start = time.time()
-    proc = subprocess.run([sys.executable, os.path.join(HERE, name), "--corgicoind", binary],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return name, proc.returncode, time.time() - start, proc.stdout
+    for attempt in range(1, retries + 2):
+        proc = subprocess.run([sys.executable, os.path.join(HERE, name), "--corgicoind", binary],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if proc.returncode in (0, skip_code):
+            break
+    return name, proc.returncode, time.time() - start, proc.stdout, attempt
 
 
 def main():
@@ -166,6 +170,8 @@ def main():
     p.add_argument("tests", nargs="*", help="test scripts to run (default: all)")
     p.add_argument("--corgicoind", default=os.environ.get("CORGICOIND", default_binary()))
     p.add_argument("-j", "--jobs", type=int, default=4)
+    p.add_argument("--rerun-failed", type=int, default=0, metavar="N",
+                   help="run a failing test again up to N times; one that then passes is reported as FLAKY (and does not fail the run)")
     args = p.parse_args()
     binary = os.path.abspath(args.corgicoind)
     tests = args.tests or TESTS
@@ -176,17 +182,28 @@ def main():
     print("Running %d functional tests against %s" % (len(tests), binary), flush=True)
     failed = []
     skipped = []
+    flaky = []
+    durations = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for name, rc, secs, out in pool.map(lambda t: run(t, binary), tests):
+        for name, rc, secs, out, attempts in pool.map(lambda t: run(t, binary, args.rerun_failed, SKIP_EXIT_CODE), tests):
             if rc == SKIP_EXIT_CODE:
                 status = "SKIP"
                 skipped.append(name)
             else:
                 status = "PASS" if rc == 0 else "FAIL"
+                if rc == 0 and attempts > 1:
+                    status = "FLAKY"
+                    flaky.append("%s (passed on run %d)" % (name, attempts))
+            durations.append((secs, name))
             print("  %-28s %s  %5.1fs" % (name, status, secs), flush=True)
             if rc not in (0, SKIP_EXIT_CODE):
                 failed.append(name)
                 print("\n".join("      " + line for line in out.rstrip().splitlines()), flush=True)
+    if flaky:
+        print("FLAKY (failed, then passed on a rerun; these need looking at):")
+        for line in flaky:
+            print("  " + line)
+    print("slowest:", ", ".join("%s %.0fs" % (n, s) for s, n in sorted(durations, reverse=True)[:5]))
     print("%d/%d passed%s" % (len(tests) - len(failed) - len(skipped), len(tests),
                            (", %d skipped" % len(skipped)) if skipped else ""))
     sys.exit(1 if failed else 0)
