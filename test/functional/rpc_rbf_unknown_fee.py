@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """A transaction put back in the pool without its inputs being looked at has no known fee, and cannot be replaced for nothing.
 
-Two ways a transaction gets into the pool that way: a reorganisation puts back what was in the blocks it disconnected, and the wallet puts its
-own transactions back at start. The rule that a replacement must pay for what it throws out cannot be applied to a fee that is not known, so a
+The wallet puts its own transactions back at start that way (a reorganisation used to as well; it now checks the inputs, so the fee is known). The rule that a replacement must pay for what it throws out cannot be applied to a fee that is not known, so a
 conflict with such a transaction is refused (txn-mempool-conflict) although it signals replaceability.
 """
 from decimal import Decimal
@@ -29,7 +28,7 @@ class RBFUnknownFeeTest(CorgiTestFramework):
         self.disconnect_nodes(1, 0)
         coins = [c for c in a.listunspent() if c["amount"] > 100]
 
-        self.log("a reorganisation puts T back in the pool: its fee is not known, so a better-paying conflict is refused")
+        self.log("a reorganisation puts T back in the pool with its fee known, so a better-paying conflict replaces it")
         t = a.sendrawtransaction(self.signal_spend(a, coins[0], a.getnewaddress(), 2))
         a.generate(1)                                           # T is in node 0's chain
         assert_equal(a.getrawmempool(), [])
@@ -38,9 +37,9 @@ class RBFUnknownFeeTest(CorgiTestFramework):
         self.sync_blocks()
         assert_equal(a.getrawmempool(), [t])                    # put back by the reorganisation
         rich = self.signal_spend(a, coins[0], a.getnewaddress(), 500)
-        assert_raises_rpc_error(-22, "txn-mempool-conflict", a.sendrawtransaction, rich)
-        assert_equal(a.getrawmempool(), [t])
-        a.generate(1)                                           # and it confirms as it was
+        replacement = a.sendrawtransaction(rich)
+        assert_equal(a.getrawmempool(), [replacement])
+        a.generate(1)
         assert_equal(a.getrawmempool(), [])
         self.sync_blocks()
 
