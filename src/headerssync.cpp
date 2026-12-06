@@ -547,10 +547,17 @@ void HeadersFirstSendMessages(CNode* pto)
                   pto->addr.ToString().c_str(), (int)HeaderSyncTimeout(), (int)(HEADERS_FALLBACK_SECONDS / 60));
         pto->fSyncing = false;
         pto->fDisconnect = true;
-        LOCK(cs_vNodes);
+        // The other peers are pushed to outside cs_vNodes: a push takes the peer's cs_vSend, which is taken before cs_vNodes elsewhere
+        std::vector<CNode*> vNodesCopy;
+        {
+            LOCK(cs_vNodes);
+            vNodesCopy = vNodes;
+            for (CNode* pnode : vNodesCopy)
+                pnode->AddRef();
+        }
         int nAsked = 0;
         for (int nPass = 0; nPass < 2 && nAsked < 2; nPass++)
-            for (CNode* pnode : vNodes)
+            for (CNode* pnode : vNodesCopy)
             {
                 if (nAsked >= 2)
                     break;
@@ -565,6 +572,11 @@ void HeadersFirstSendMessages(CNode* pto)
                 pnode->PushGetBlocks(pindexBest, uint256(0));
                 nAsked++;
             }
+        {
+            LOCK(cs_vNodes);
+            for (CNode* pnode : vNodesCopy)
+                pnode->Release();
+        }
         return;
     }
 

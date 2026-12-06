@@ -4,3 +4,8 @@
 # every thread that opens a database) show up as lock-order inversions when TSan sees only the system library's side of them.
 # These are suppressed by library, so a report that has a CorgiCoin frame in it as well is still shown.
 deadlock:libdb_cxx
+
+# A connection is made with a CNode that no other thread can see yet, so nothing can hold its cs_vSend while waiting for the lock that the
+# thread making the connection (an RPC, say) holds. TSan keys mutexes by address and a std::recursive_mutex is never destroyed with
+# pthread_mutex_destroy, so when a freed node's address is reused it takes the old node's lock order for the new one.
+deadlock:CNode::PushVersion
