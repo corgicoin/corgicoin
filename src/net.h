@@ -265,7 +265,7 @@ public:
     bool fInbound;
     std::atomic<bool> fNetworkNode;     // set by the connecting thread after the node is already visible to the others
     bool fSuccessfullyConnected;
-    bool fDisconnect;
+    std::atomic<bool> fDisconnect;
     CSemaphoreGrant grantOutbound;
 protected:
     int nRefCount;
