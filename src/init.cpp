@@ -869,6 +869,12 @@ bool AppInit2()
             FILE *file = fopen(strFile.c_str(), "rb");
             if (file)
                 LoadExternalBlockFile(file);
+            else
+            {
+                // It used to be skipped without a word, so a mistyped path looked like an import that found nothing to do
+                LogPrintf("-loadblock: cannot open %s\n", strFile.c_str());
+                InitWarning(strprintf(_("Cannot open the -loadblock file %s"), strFile.c_str()));
+            }
         }
     }
 
