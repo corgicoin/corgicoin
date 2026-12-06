@@ -124,6 +124,7 @@ TESTS = [
     "wallet_bumpfee_edges.py",
     "wallet_maxtxfee.py",
     "wallet_notify.py",
+    "wallet_startup_blocks_arriving.py",
     "tool_makeseeds.py",
     "feature_init_error.py",
     "p2p_inbound_group.py",
