@@ -189,7 +189,7 @@ std::string EncodeBase32(const std::string& str);
 void ParseParameters(int argc, const char*const argv[]);
 bool WildcardMatch(const char* psz, const char* mask);
 bool WildcardMatch(const std::string& str, const std::string& mask);
-void FileCommit(FILE *fileout);
+bool FileCommit(FILE *fileout);   // false when the data could not be written out
 int GetFilesize(FILE* file);
 bool RenameOver(std::filesystem::path src, std::filesystem::path dest);
 std::filesystem::path GetDefaultDataDir();
