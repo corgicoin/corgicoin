@@ -33,6 +33,13 @@ extern int nBestHeight;
 
 
 inline unsigned int ReceiveBufferSize() { return 1000*GetArg("-maxreceivebuffer", 5*1000); }
+/** The most peers this node keeps (-maxconnections), less than select() can hold. */
+int GetMaxConnections();
+/** Most items a peer may have waiting to be asked for (50000 is the most one inv message can announce). */
+static const size_t MAPASKFOR_MAX_SZ = 50000;
+/** Most getdata items kept for one peer while earlier ones are being answered. */
+static const size_t MAX_GETDATA_QUEUE = 100000;
+
 inline unsigned int SendBufferSize() { return 1000*GetArg("-maxsendbuffer", 1*1000); }
 
 void AddOneShot(std::string strDest);
@@ -51,6 +58,9 @@ void StartNode(void* parg);
 // banlist.dat persistence: load at startup; dump writes only if bans changed
 void LoadBanlist();
 void DumpBanlist();
+// anchors.dat: up to two outbound peers kept across a restart, tried before any other address (so a restart does not hand a
+// connection slot to whoever an attacker put into the address table). Read, and the file removed, at start; written at stop.
+void LoadAnchors();
 bool StopNode();
 
 enum class Local
@@ -134,7 +144,40 @@ extern CCriticalSection cs_vNodes;
 extern std::map<CInv, CDataStream> mapRelay;
 extern std::deque<std::pair<int64, CInv> > vRelayExpiration;
 extern CCriticalSection cs_mapRelay;
-extern std::map<CInv, int64> mapAlreadyAskedFor;
+/** The time of the last request for each item that a peer announced to us. A peer chooses what it announces, so this is bounded:
+ *  the oldest entries are dropped when it is full. (It used to grow by every hash a peer ever announced and never delivered.) */
+class CAskedForMap
+{
+public:
+    static const size_t MAX_SIZE = 50000;
+    int64& operator[](const CInv& inv)
+    {
+        auto it = map.find(inv);
+        if (it != map.end())
+            return it->second;
+        order.push_back(inv);
+        // also on the queue's own size: entries are normally erased from the map when the item arrives, which leaves
+        // their names in the queue, and without this it would grow by one for every transaction ever received
+        if (map.size() >= MAX_SIZE || order.size() > 2 * MAX_SIZE)
+            Trim();
+        return map[inv];
+    }
+    size_t erase(const CInv& inv) { return map.erase(inv); }
+    size_t size() const { return map.size(); }
+private:
+    void Trim()
+    {
+        // drop the oldest until there is room; names in the queue that were erased since are skipped
+        while (!order.empty() && (map.size() >= MAX_SIZE || order.size() > 2 * MAX_SIZE))
+        {
+            map.erase(order.front());
+            order.pop_front();
+        }
+    }
+    std::map<CInv, int64> map;
+    std::deque<CInv> order;
+};
+extern CAskedForMap mapAlreadyAskedFor;
 
 // Manually-added peers (-addnode at startup, plus the `addnode` RPC).
 extern std::vector<std::string> vAddedNodes;
@@ -145,6 +188,15 @@ uint64 GetTotalBytesRecv();
 uint64 GetTotalBytesSent();
 void RecordBytesRecv(uint64 nBytes);
 void RecordBytesSent(uint64 nBytes);
+
+/** -maxuploadtarget: a cap on what the node sends in a 24 hour cycle (0: none). Once most of it is gone the node stops serving
+ *  old blocks (the load that a node that is syncing puts on it); once all of it is gone, it stops serving blocks. */
+void SetMaxUploadTarget(uint64 nBytesPerCycle);
+/** fHistorical: the question is about a block old enough that serving it is not part of keeping the network up to date. */
+bool UploadTargetReached(bool fHistorical);
+uint64 GetUploadTarget();
+uint64 GetUploadBytesLeft();
+int64 GetUploadTimeLeft();
 
 // How often to send a latency-measuring ping to each peer (BIP31).
 constexpr int64 PING_INTERVAL_SECONDS = 2 * 60;
@@ -170,6 +222,8 @@ public:
     int nMisbehavior;
     uint64 nSendBytes;
     uint64 nRecvBytes;
+    size_t nAddrKnown;  // addresses remembered for this peer (bounded)
+    size_t nGetDataQueued;  // getdata items waiting for send-buffer room
     double dPingTime;   // seconds; 0 if never measured
     double dPingWait;   // seconds an outstanding ping has been waiting; 0 if none
     double dMinPing;    // seconds; 0 if never measured
@@ -221,6 +275,8 @@ protected:
 
 public:
     int64 nReleaseTime;
+    double dGetHeadersTokens;     // getheaders answered for this peer: a bucket of MAX_GETHEADERS_BURST, refilled one a second (see ProcessMessage)
+    int64 nGetHeadersTokensTime;
     std::map<uint256, CRequestTracker> mapRequests;
     CCriticalSection cs_mapRequests;
     uint256 hashContinue;
@@ -230,7 +286,9 @@ public:
 
     // flood relay
     std::vector<CAddress> vAddrToSend;
-    std::set<CAddress> setAddrKnown;
+    // Addresses this peer already has or has told us. It is filled by what the peer sends, so it is bounded: each distinct
+    // address cost about 100 bytes, an addr message of 1000 of them carried no penalty, and the set was cleared once a day.
+    mruset<CAddress> setAddrKnown;
     bool fGetAddr;
     std::set<uint256> setKnown;
 
@@ -239,6 +297,8 @@ public:
     std::vector<CInv> vInventoryToSend;
     CCriticalSection cs_inventory;
     std::multimap<int64, CInv> mapAskFor;
+    // getdata items still to be answered. A reply is only built while the send buffer has room; the rest waits here.
+    std::deque<CInv> vRecvGetData;
 
     // traffic accounting
     uint64 nSendBytes;
@@ -249,6 +309,19 @@ public:
     int64 nPingUsecStart;      // when the outstanding ping was sent (micros)
     int64 nPingUsecTime;       // last measured round trip (micros)
     int64 nMinPingUsecTime;    // best round trip seen (micros); INT64_MAX if none
+    int64 nMinFeeFilter;       // feefilter: this peer wants no transaction announced that pays less than this (satoshi per kB); 0: none
+    // headers-first (-headersfirst): what this peer has told us of its chain, and which blocks we are waiting for from it
+    CBlockIndex* pindexBestKnown;                   // the most-work header it has sent us (a header index entry or a block index one)
+    bool fSyncStarted;                              // we have asked it for headers
+    bool fSyncing;                                  // and it has not yet said it has no more
+    int nUnconnectingHeaders;                       // headers messages from it that did not connect
+    int64 nSyncRequestTime;                         // when the getheaders it has not yet answered was sent
+    int64 nHeadersRetryTime;                        // do not ask it for headers again before this (it sent a header that failed a time check)
+    int64 nShortAnswerTime;                         // when it last answered for headers with none although it claims a longer chain (0: it has not)
+    int nHeadersAskedFrom;                          // the height of the header the request it has not answered started from (an answer must get past it)
+    bool fMinWorkHeld;                              // its best known header chain has less work than -minimumchainwork: no blocks are asked for (logged once)
+    int64 nHeadersFallbackUntil;                    // until then this peer is synced the old way (getblocks), because a silent peer made us ask it
+    std::map<uint256, int64> mapBlocksInFlight;     // block hash -> when we asked it for the block
     bool fPingQueued;          // `ping` RPC asked for an immediate ping
 
     CNode(SOCKET hSocketIn, CAddress addrIn, std::string addrNameIn = "", bool fInboundIn=false) : vSend(SER_NETWORK, MIN_PROTO_VERSION), vRecv(SER_NETWORK, MIN_PROTO_VERSION)
@@ -279,6 +352,8 @@ public:
         nStartingHeight = -1;
         fGetAddr = false;
         nMisbehavior = 0;
+        dGetHeadersTokens = 100;
+        nGetHeadersTokensTime = 0;
         nSendBytes = 0;
         nRecvBytes = 0;
         nPingNonceSent = 0;
@@ -286,7 +361,19 @@ public:
         nPingUsecTime = 0;
         nMinPingUsecTime = std::numeric_limits<int64>::max();
         fPingQueued = false;
+        nMinFeeFilter = 0;
+        pindexBestKnown = nullptr;
+        fSyncStarted = false;
+        fSyncing = false;
+        nUnconnectingHeaders = 0;
+        nSyncRequestTime = 0;
+        nHeadersRetryTime = 0;
+        nShortAnswerTime = 0;
+        nHeadersAskedFrom = 0;
+        fMinWorkHeld = false;
+        nHeadersFallbackUntil = 0;
         setInventoryKnown.max_size(SendBufferSize() / 1000);
+        setAddrKnown.max_size(5000);
 
         // Be shy and don't send version until we hear
         if (!fInbound)
@@ -365,6 +452,9 @@ public:
     {
         // We're using mapAskFor as a priority queue,
         // the key is the earliest time the request can be sent
+        // A peer can announce 50000 items per message and never deliver any of them: keep what is asked for per peer bounded
+        if (mapAskFor.size() >= MAPASKFOR_MAX_SZ)
+            return;
         int64& nRequestTime = mapAlreadyAskedFor[inv];
         LogPrint(LOG_NET, "askfor %s   %" PRI64d "\n", inv.ToString().c_str(), nRequestTime);
 
@@ -407,7 +497,7 @@ public:
 
     void EndMessage()
     {
-        if (mapArgs.count("-dropmessagestest") && GetRand(atoi(mapArgs["-dropmessagestest"])) == 0)
+        if (fRegTest && mapArgs.count("-dropmessagestest") && GetRand(atoi(mapArgs["-dropmessagestest"])) == 0)   // test hook, regtest only (as on receive)
         {
             LogPrintf("dropmessages DROPPING SEND MESSAGE\n");
             AbortMessage();

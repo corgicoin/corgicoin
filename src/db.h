@@ -12,6 +12,7 @@
 #include "main.h"
 #include "compat_bdb.h"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -119,6 +120,9 @@ protected:
             ssValue >> value;
         }
         catch (std::exception &e) {
+            // the buffer was allocated for us (DB_DBT_MALLOC): free it on this path too
+            memset(datValue.get_data(), 0, datValue.get_size());
+            free(datValue.get_data());
             return false;
         }
 
@@ -356,11 +360,20 @@ public:
 
 
 
+// The unspent-output set (coins.h) follows the index's transactions: what changes in one is applied, or dropped, with the other
+void CoinsTxnBegin();
+void CoinsTxnCommit();
+void CoinsTxnAbort();
+void CoinsSetBest(const uint256& hashBlock);
+
 /** Access to the transaction database (blkindex.dat) */
 class CTxDB : public CDB
 {
 public:
     CTxDB(const char* pszMode="r+") : CDB("blkindex.dat", pszMode) { }
+    bool TxnBegin();
+    bool TxnCommit();
+    bool TxnAbort();
 private:
     CTxDB(const CTxDB&) = delete;
     void operator=(const CTxDB&) = delete;
@@ -369,6 +382,7 @@ public:
     bool UpdateTxIndex(uint256 hash, const CTxIndex& txindex);
     bool AddTxIndex(const CTransaction& tx, const CDiskTxPos& pos, int nHeight);
     bool EraseTxIndex(const CTransaction& tx);
+    bool EraseTxIndexByHash(const uint256& hash);
     bool ContainsTx(uint256 hash);
     bool ReadDiskTx(uint256 hash, CTransaction& tx, CTxIndex& txindex);
     bool ReadDiskTx(uint256 hash, CTransaction& tx);
@@ -382,6 +396,8 @@ public:
     bool ReadInvalidatedBlocks(std::vector<uint256>& vHashes);
     bool WriteInvalidatedBlocks(const std::vector<uint256>& vHashes);
     bool LoadBlockIndex();
+    /** Calls fn for every record of the transaction index, in key order; stops, and returns false, if fn returns false. */
+    bool ForEachTxIndex(const std::function<bool(const uint256&, const CTxIndex&)>& fn);
 private:
     bool LoadBlockIndexGuts();
 };
@@ -409,6 +425,18 @@ public:
     CBanDB();
     bool Write(const std::map<CNetAddr, int64>& banMap);
     bool Read(std::map<CNetAddr, int64>& banMap);
+};
+
+/** anchors.dat: the outbound peers this node had when it was last stopped, tried first at the next start */
+class CAnchorDB
+{
+private:
+    std::filesystem::path pathAnchors;
+public:
+    CAnchorDB();
+    bool Write(const std::vector<CAddress>& vAnchors);
+    bool Read(std::vector<CAddress>& vAnchors);
+    void Remove();
 };
 
 #endif // BITCOIN_DB_H

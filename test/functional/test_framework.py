@@ -21,12 +21,19 @@ import subprocess
 import sys
 import tempfile
 import time
+import re
 import traceback
+import zlib
 from decimal import Decimal
 
 RPC_USER = "corgitest"
 RPC_PASS = "corgitest"
 SKIP_EXIT_CODE = 77   # a test that did not run exits with this (the automake convention)
+
+# What a sanitizer or an abort prints on stderr. Matching any of these fails the test, whatever its assertions say.
+STDERR_FAILURE = re.compile(
+    r"runtime error:|AddressSanitizer|LeakSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer"
+    r"|SUMMARY: \w*Sanitizer|terminate called|Assertion .* failed|\*\*\* stack smashing|glibc detected")
 
 
 class JSONRPCException(Exception):
@@ -40,10 +47,34 @@ class AssertionFailed(Exception):
     pass
 
 
+_port_window = {"next": None}
+_PORT_BASE = 12000
+_PORT_WINDOW = 40
+_PORT_WINDOWS = 500
+_PORT_END = _PORT_BASE + _PORT_WINDOWS * _PORT_WINDOW   # 32000, below the OS's outgoing ports (32768 and up)
+
+
 def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port that nothing is listening on and that other test processes are unlikely to take.
+
+    Asking the OS for port 0 and closing the socket handed the same number to two tests running side by side (and to the OS's
+    own outgoing connections, which use 32768 and up) before either node had bound it. Each process now takes ports in turn from
+    a block of its own below that range, picked from its process id, and checks that it can bind each one.
+    """
+    if _port_window["next"] is None:
+        # A window of 40 ports, picked from the process id and the time. The id alone gave only 100 different windows on Windows (ids are
+        # multiples of 4), so tests running side by side shared one now and then, and one node could not bind a port the other had taken.
+        _port_window["next"] = _PORT_BASE + (zlib.crc32(("%d/%d" % (os.getpid(), time.time_ns())).encode()) % _PORT_WINDOWS) * _PORT_WINDOW
+    while True:
+        port = _port_window["next"]
+        # wrap after the last port of the last window (31999), so every window has all of its 40 ports before the next one begins
+        _port_window["next"] = port + 1 if port + 1 < _PORT_END else _PORT_BASE
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
 
 
 def wait_until(predicate, timeout=30, interval=0.25, what="condition"):
@@ -126,6 +157,15 @@ class TestNode:
         self.rpc_port = free_port()
         self.extra_args = list(extra_args or [])
         self.process = None
+        self.problems = []          # things that make the run fail even if every assertion passed
+        self.stderr_file = None     # (set before anything else: unknown names fall through to the RPC proxy)
+        self._exit_noted = False
+        self._killed = False
+        self._abnormal_exit = False
+        # a release that is already out (the second build of feature_cross_binary): its exit status and stderr are not under
+        # test. Releases up to v4.9 can abort while exiting (a thread locks a mutex exit() is destroying); that is fixed in
+        # this tree and cannot be fixed in a binary that has shipped.
+        self.old_release = False
         self.rpc = RPCProxy(self.rpc_port)
         os.makedirs(datadir, exist_ok=True)
         with open(os.path.join(datadir, "corgicoin.conf"), "w") as f:
@@ -140,15 +180,32 @@ class TestNode:
                 "-port=%d" % self.p2p_port, "-rpcport=%d" % self.rpc_port,
                 "-bind=127.0.0.1", "-listen=1", "-printtoconsole=0", "-keypool=10"]
         args += self.extra_args + list(extra_args or [])
-        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        args += os.environ.get("CORGI_TEST_NODE_ARGS", "").split()      # for running the whole suite with an option on, e.g. -coinsvalidate=1
+        # stderr is kept (sanitizer reports and aborts go there); stdout is not used with -printtoconsole=0
+        self._close_stderr()
+        self.stderr_file = open(self.stderr_log, "ab")
+        # each process is judged on its own exit: without this, a crash after a restart went unrecorded
+        self._exit_noted = False
+        self._killed = False
+        self._abnormal_exit = False
+        # run in the datadir: an RPC given a relative path (a test passing junk to exportwalletencrypted, say) writes there, not into the checkout
+        args[0] = os.path.abspath(args[0])
+        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=self.stderr_file, cwd=self.datadir)
         self.wait_for_rpc()
 
     def wait_for_rpc(self, timeout=60):
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.process.poll() is not None:
-                raise AssertionFailed("node%d exited during startup (code %s); see %s"
-                                      % (self.index, self.process.returncode, self.debug_log))
+                self._exit_noted = True   # the test is told by the exception (some expect a refusal to start)
+                # what the node said on its way out (a port it could not bind, a refused option) goes to stderr, not to debug.log
+                try:
+                    with open(self.stderr_log, errors="replace") as f:
+                        said = f.read()[-600:].strip()
+                except OSError:
+                    said = ""
+                raise AssertionFailed("node%d exited during startup (code %s); see %s%s"
+                                      % (self.index, self.process.returncode, self.debug_log, ("; stderr: " + said) if said else "; stderr was empty"))
             try:
                 self.rpc.getblockcount()
                 return
@@ -158,7 +215,11 @@ class TestNode:
         raise AssertionFailed("node%d RPC did not come up within %ss" % (self.index, timeout))
 
     def stop(self, timeout=60):
+        """Ask the node to stop and wait for it. A node that does not exit in time, or exits non-zero, is a
+        problem the test run reports (it used to be killed silently)."""
         if not self.process or self.process.poll() is not None:
+            self._note_exit()
+            self._close_stderr()    # (a node that already exited, e.g. after encryptwallet: Windows will not rename an open file)
             return
         try:
             self.rpc.stop()
@@ -167,13 +228,60 @@ class TestNode:
         try:
             self.process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            self.problems.append("node%d did not exit within %ss of a stop request; it was killed" % (self.index, timeout))
             self.process.kill()
             self.process.wait()
+            self._exit_noted = True     # the hang is the problem; its exit status is just the kill
+        self._note_exit()
+        self._close_stderr()
+
+    def _note_exit(self):
+        """Record an abnormal exit status once the process has gone."""
+        if self.process is None or self.process.poll() is None or self._exit_noted:
+            return
+        self._exit_noted = True
+        if self.process.returncode != 0 and self.old_release:
+            print("[note] node%d (an earlier release) exited with status %s; not counted" % (self.index, self.process.returncode))
+            return
+        if self.process.returncode != 0:
+            self._abnormal_exit = True
+            self.problems.append("node%d exited with status %s" % (self.index, self.process.returncode))
+
+    def check_stderr(self):
+        """Record sanitizer output or abort messages found on stderr."""
+        if self.old_release:
+            return
+        if self.stderr_file is not None and not self.stderr_file.closed:
+            self.stderr_file.flush()
+        try:
+            with open(self.stderr_log, errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return
+        m = STDERR_FAILURE.search(text)
+        if m:
+            start = max(0, m.start() - 200)
+            self.problems.append("node%d stderr (%s):\n%s" % (self.index, self.stderr_log, text[start:m.end() + 800]))
+        elif self._abnormal_exit:   # not a kill, and not a refusal to start the test asked for
+            # Died without a message of a kind listed above (a signal, an exception that was not caught): whatever it said last
+            self.problems.append("node%d stderr (%s), its last lines:\n%s" % (self.index, self.stderr_log, text[-1500:] if text else "(empty)"))
 
     def kill(self):
+        """Stop a node the test is finished with; it is not a failure if it had to be killed here."""
         if self.process and self.process.poll() is None:
             self.process.kill()
             self.process.wait()
+            self._exit_noted = True
+            self._killed = True
+        self._close_stderr()
+
+    def _close_stderr(self):
+        if self.stderr_file is not None and not self.stderr_file.closed:
+            self.stderr_file.close()
+
+    @property
+    def stderr_log(self):
+        return os.path.join(self.datadir, "stderr.log")
 
     @property
     def debug_log(self):
@@ -281,6 +389,14 @@ class CorgiTestFramework:
                 n.stop()
             for n in self.nodes:
                 n.kill()
+            for n in self.nodes:
+                n.check_stderr()
+        problems = [p for n in self.nodes for p in n.problems]
+        if ok and problems:
+            ok = False
+            print("---- the test body passed, but the nodes misbehaved ----")
+            for p in problems:
+                print(p)
         if ok:
             self.log("PASSED")
             if not self.options.nocleanup and not self.options.tmpdir:

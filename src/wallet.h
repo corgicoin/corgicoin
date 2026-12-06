@@ -33,16 +33,65 @@ enum class WalletFeature
 
     FEATURE_WALLETCRYPT = 40000, // wallet encryption
     FEATURE_COMPRPUBKEY = 60000, // compressed public keys
-    FEATURE_HD = 130000,         // BIP32/39 hierarchical deterministic keys
+    // BIP32/39 hierarchical deterministic keys. This is the client version that first had them (4.5.0.0): the
+    // wallet's minimum version is compared with CLIENT_VERSION, so a number below the client versions of the 4.x
+    // releases that predate HD (130000 was) let those releases open an HD wallet. They skip the HD records and top
+    // the key pool up with random keys that the recovery phrase does not cover.
+    FEATURE_HD = 4050000,
 
-    FEATURE_LATEST = 130000
+    // What releases before this gate recorded for an HD wallet. Only used with -walletcompat.
+    FEATURE_HD_LEGACY = 130000,
+
+    // A wallet whose passphrase is derived with scrypt (-walletkdf=scrypt). Older releases cannot derive that key: they would say
+    // "incorrect passphrase" for the right one, so the wallet is marked as needing this version and they say what is wrong.
+    // It is the first release that has it, 4.11.0.0: 4.10.0.0 is out without scrypt and would open such a wallet (the minimum
+    // version is compared with CLIENT_VERSION). static_assert in wallet.cpp.
+    FEATURE_SCRYPT_KDF = 4110000,
+
+    FEATURE_LATEST = 4050000
 };
+
+/** The minimum version to record for an HD wallet, and for a wallet made or upgraded to the latest format. With
+ *  -walletcompat the old, low number: any 4.x release then opens the wallet, as before. Those that predate HD skip the HD
+ *  records and top the key pool up with random keys that the recovery phrase does not cover, so use it only to open a
+ *  wallet in an old release on purpose. */
+WalletFeature HDWalletFeature();
+
+/** Wallet background threads still running (the flush thread, key pool top-ups, the relock timer). Shutdown() waits for them before it
+ *  frees the wallet and the process exits: one still running then locks a mutex that is being destroyed (an abort at exit). The
+ *  code that starts such a thread counts it before starting it, and the thread uncounts itself when it ends (WalletThreadGuard). */
+extern std::atomic<int> nWalletThreadsRunning;
+struct WalletThreadGuard
+{
+    ~WalletThreadGuard() { nWalletThreadsRunning--; }
+};
+WalletFeature LatestWalletFeature();
 
 // BIP44 coin type for CorgiCoin HD derivation: m/44'/HD_COIN_TYPE'/0'/0/index.
 // Wallet-local only (not consensus); fixed so a seed always maps to the same
 // addresses. See doc/hd-wallet-spec.md.
 static constexpr uint32_t HD_COIN_TYPE = 99;
 
+
+/** What the wallet knows about a key besides the key: when it was made or imported, and for an HD key where it sits.
+ *  A wallet that restores from a key's birth time instead of from the first block saves a rescan of the whole chain. */
+class CKeyMetadata
+{
+public:
+    int64 nCreateTime;          // seconds since the epoch; 0 if unknown (a key from before this was recorded)
+    std::string strHDKeypath;   // "m/44'/99'/0'/0/7" for an HD key, empty otherwise
+
+    CKeyMetadata() : nCreateTime(0) {}
+    explicit CKeyMetadata(int64 nCreateTimeIn) : nCreateTime(nCreateTimeIn) {}
+
+    IMPLEMENT_SERIALIZE
+    (
+        if (!(nType & SER_GETHASH))
+            READWRITE(nVersion);
+        READWRITE(nCreateTime);
+        READWRITE(strHDKeypath);
+    )
+};
 
 /** A key pool entry */
 class CKeyPool
@@ -124,16 +173,25 @@ public:
     CExtKey hdMasterKey;
     bool fHDEnabled = false;
     uint32_t nHDExternalIndex = 0;   // next external chain child index
-    std::string strHDMnemonic;       // recovery phrase (in memory; empty while locked)
+    std::string strHDMnemonic;       // recovery phrase (in memory; empty while an encrypted wallet is locked)
+    bool fHDMasterLoaded = false;    // hdMasterKey and strHDMnemonic hold the seed (false while locked, or if it failed to decrypt)
     CKeyID hdSeedId;                 // fingerprint of the HD master pubkey (non-secret)
     std::vector<unsigned char> vchCryptedHDMnemonic; // encrypted phrase (crypted wallets)
 
     bool IsHDEnabled() const { return fHDEnabled; }
+    bool IsHDSeedAvailable() const { return fHDEnabled && fHDMasterLoaded; }
+    // whether the key at external-chain index nIndex of the wallet's recovery phrase is the one with this ID (false if the seed is not available)
+    bool HDKeyAtIndexIs(uint32_t nIndex, const CKeyID& keyid) const;
     std::string GetHDMnemonic() const { return strHDMnemonic; }
     CKeyID GetHDSeedId() const { return hdSeedId; }
     // Set the HD seed from a BIP39 mnemonic, persist it (encrypted if the
     // wallet is encrypted and unlocked), and reset the keypool to HD keys.
     bool SetHDSeedFromMnemonic(const std::string& mnemonic, std::string& strError);
+    // After a seed was restored from a phrase: derive keys ahead of the last one the chain shows in use (nGap past it, at
+    // least 1), rescan the block chain for what they received, and move the next-address counter past the last used key.
+    // Without it a restored wallet knows only the first -keypool keys, shows no balance until -rescan, and misses coins
+    // on later keys. nUsedRet is the number of keys up to and including the last used one.
+    bool RestoreHDKeys(unsigned int nGap, int& nUsedRet, std::string& strError);
     // Decrypt the stored HD mnemonic using the master key (called from Unlock).
     bool DecryptHDSeed(const CKeyingMaterial& vMasterKeyIn);
     // Load-time setup (no persistence, no counter reset) — used by CWalletDB.
@@ -155,6 +213,11 @@ public:
     bool IsLockedCoin(const uint256& hash, unsigned int n) const;
     void ListLockedCoins(std::vector<COutPoint>& vOutpts) const;
 
+    /** The other wallet transactions that spend an output this one spends (a double spend, or a malleated twin). */
+    std::set<uint256> GetConflicts(const CWalletTx& wtx) const;
+    /** True if wtx is not in the main chain and a transaction that conflicts with it is. Such a transaction can never
+     *  confirm: what it paid, and its change, are not the wallet's to count or to spend. */
+    bool IsConflicted(const CWalletTx& wtx) const;
     // With a coinControl that has selected outputs, only those are returned.
     void AvailableCoins(std::vector<COutput>& vCoins, bool fOnlyConfirmed=true, const CCoinControl* coinControl = nullptr) const;
     bool SelectCoinsMinConf(int64 nTargetValue, int nConfMine, int nConfTheirs, std::vector<COutput> vCoins, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, int64& nValueRet) const;
@@ -189,6 +252,12 @@ public:
     bool LoadCScript(const CScript& redeemScript) { return CCryptoKeyStore::AddCScript(redeemScript); }
 
     bool Unlock(const SecureString& strWalletPassphrase);
+    /** Lock the wallet. Waits for cs_wallet, so key generation, signing and dumps that are under way finish first
+     *  (a relock in the middle of them used to make them throw). */
+    bool Lock();
+    /** Forget the HD recovery phrase and master key in memory (an encrypted wallet that is locked keeps only the
+     *  encrypted phrase, so memory dumps, swap and crash reports no longer hold the root secret). */
+    void WipeHDSecrets();
     // Derive the key for one master key from the passphrase, decrypt the master key and unlock the keystore with it
     bool UnlockWithMasterKey(const SecureString& strWalletPassphrase, const CMasterKey& kMasterKey, CKeyingMaterial& vMasterKeyOut);
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
@@ -199,6 +268,7 @@ public:
     bool AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pblock, bool fUpdate = false, bool fFindBlock = false);
     bool EraseFromWallet(uint256 hash);
     bool AbandonTransaction(const uint256& hashTx, std::string& strError);
+    void TransactionsReplaced(const std::set<uint256>& setReplaced);
     void WalletUpdateSpent(const CTransaction& prevout);
     int ScanForWalletTransactions(CBlockIndex* pindexStart, bool fUpdate = false);
     int ScanForWalletTransaction(const uint256& hashTx);
@@ -223,6 +293,24 @@ public:
     bool GetKeyFromPool(CPubKey &key, bool fAllowReuse=true);
     int64 GetOldestKeyPoolTime();
     void GetAllReserveKeys(std::set<CKeyID>& setAddress);
+
+    // scripts followed but not spendable (importaddress, importpubkey): see AddWatchOnly
+    std::set<CScript> setWatchOnly;
+    // when each key was made, and where an HD key sits (see CKeyMetadata)
+    std::map<CKeyID, CKeyMetadata> mapKeyMetadata;
+    void SetKeyMetadata(const CPubKey& vchPubKey, const CKeyMetadata& meta);
+    // Add a key and its metadata: the key is written first and the metadata after it, so a key that fails to be added leaves no
+    // metadata record behind. (AddKey on its own stamps "now" on a key with no metadata.)
+    bool AddKeyWithMetadata(const CKey& key, const CKeyMetadata& meta);
+    bool LoadKeyMetadata(const CPubKey& vchPubKey, const CKeyMetadata& meta) { mapKeyMetadata[vchPubKey.GetID()] = meta; return true; }
+    bool AddWatchOnly(const CScript& script);
+    // all of them or none: a script that cannot be saved takes back the ones added before it
+    bool AddWatchOnlyScripts(const std::vector<CScript>& vScripts);
+    bool VerifyKeys(int& nKeysChecked, int& nHDChecked, std::vector<std::string>& vProblems);
+    bool LoadWatchOnly(const CScript& script) { setWatchOnly.insert(script); return true; }
+    bool IsWatchOnly(const CTxOut& txout) const { return setWatchOnly.count(txout.scriptPubKey) != 0 && !::IsMine(*this, txout.scriptPubKey); }
+    bool IsWatchOnlyTx(const CTransaction& tx) const;
+    int64 GetWatchOnlyBalance(int nMinDepth) const;
 
     bool IsMine(const CTxIn& txin) const;
     int64 GetDebit(const CTxIn& txin) const;
@@ -617,6 +705,9 @@ public:
             return true;
         if (!IsFromMe()) // using wtx's cached debit
             return false;
+        // after IsFromMe: the scan is over the whole wallet, and anyone can send us unconfirmed transactions
+        if (pwallet->IsConflicted(*this))
+            return false;
 
         // If no confirmations but it's from us, we can still
         // consider it confirmed if all dependencies are confirmed
@@ -634,6 +725,14 @@ public:
                 continue;
             if (!pwallet->IsFromMe(*ptx))
                 return false;
+            if (ptx != this) // this one was checked above
+            {
+                // a dependency that a transaction in the chain conflicts with will never confirm either
+                LOCK(pwallet->cs_wallet);
+                auto itDep = pwallet->mapWallet.find(ptx->GetHash());
+                if (itDep != pwallet->mapWallet.end() && pwallet->IsConflicted(itDep->second))
+                    return false;
+            }
 
             if (mapPrev.empty())
             {

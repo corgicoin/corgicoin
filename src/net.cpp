@@ -13,6 +13,7 @@
 #include "addrman.h"
 #include "ui_interface.h"
 #include "logging.h"
+#include "corgicoinrpc.h"
 
 #include <memory>
 
@@ -31,6 +32,19 @@ using namespace std;
 using namespace boost;
 
 static constexpr int MAX_OUTBOUND_CONNECTIONS = 8;
+
+// select() holds descriptor numbers below FD_SETSIZE (1024 on Linux and macOS): FD_SET with a larger one writes past the
+// fd_set on the stack. Leave room for the descriptors that are not peers (listening sockets, RPC connections, database and
+// log files, blk files) and cap the number of peers accordingly.
+int GetMaxConnections()
+{
+#ifdef WIN32
+    return static_cast<int>(GetArg("-maxconnections", 125));
+#else
+    static const int nCeiling = FD_SETSIZE - 1 - 150;
+    return static_cast<int>(std::min<int64>(GetArg("-maxconnections", 125), nCeiling));
+#endif
+}
 
 void ThreadMessageHandler2(void* parg);
 void ThreadSocketHandler2(void* parg);
@@ -68,7 +82,7 @@ CCriticalSection cs_vNodes;
 map<CInv, CDataStream> mapRelay;
 deque<pair<int64, CInv> > vRelayExpiration;
 CCriticalSection cs_mapRelay;
-map<CInv, int64> mapAlreadyAskedFor;
+CAskedForMap mapAlreadyAskedFor;
 
 static deque<string> vOneShots;
 CCriticalSection cs_vOneShots;
@@ -85,7 +99,63 @@ static std::atomic<uint64> nTotalBytesSent{0};
 uint64 GetTotalBytesRecv() { return nTotalBytesRecv.load(); }
 uint64 GetTotalBytesSent() { return nTotalBytesSent.load(); }
 void RecordBytesRecv(uint64 nBytes) { nTotalBytesRecv += nBytes; }
-void RecordBytesSent(uint64 nBytes) { nTotalBytesSent += nBytes; }
+
+static std::atomic<uint64> nUploadTarget{0};           // bytes per cycle; 0 means no limit
+static std::atomic<uint64> nUploadInCycle{0};
+static std::atomic<int64> nUploadCycleStart{0};
+static const int64 UPLOAD_CYCLE_SECONDS = 24 * 60 * 60;
+
+static void RollUploadCycle()
+{
+    const int64 now = GetTime();
+    if (nUploadCycleStart.load() == 0 || now - nUploadCycleStart.load() >= UPLOAD_CYCLE_SECONDS)
+    {
+        nUploadCycleStart = now;
+        nUploadInCycle = 0;
+    }
+}
+
+void RecordBytesSent(uint64 nBytes)
+{
+    nTotalBytesSent += nBytes;
+    if (nUploadTarget.load() != 0)
+    {
+        RollUploadCycle();
+        nUploadInCycle += nBytes;
+    }
+}
+
+void SetMaxUploadTarget(uint64 nBytesPerCycle) { nUploadTarget = nBytesPerCycle; }
+uint64 GetUploadTarget() { return nUploadTarget.load(); }
+
+bool UploadTargetReached(bool fHistorical)
+{
+    const uint64 nTarget = nUploadTarget.load();
+    if (nTarget == 0)
+        return false;
+    RollUploadCycle();
+    // Old blocks stop a tenth of the target early: what is left is kept for the blocks that are new, which the rest of the
+    // network needs from this node more than a node syncing from scratch needs the old ones.
+    const uint64 nBuffer = fHistorical ? nTarget / 10 : 0;
+    return nUploadInCycle.load() + nBuffer >= nTarget;
+}
+
+uint64 GetUploadBytesLeft()
+{
+    const uint64 nTarget = nUploadTarget.load();
+    if (nTarget == 0)
+        return 0;
+    RollUploadCycle();
+    return nUploadInCycle.load() >= nTarget ? 0 : nTarget - nUploadInCycle.load();
+}
+
+int64 GetUploadTimeLeft()
+{
+    if (nUploadTarget.load() == 0)
+        return 0;
+    RollUploadCycle();
+    return std::max<int64>(0, UPLOAD_CYCLE_SECONDS - (GetTime() - nUploadCycleStart.load()));
+}
 
 static std::unique_ptr<CSemaphore> semOutbound;
 
@@ -247,8 +317,9 @@ bool AddLocal(const CService& addr, int nScore)
         bool fAlready = mapLocalHost.count(addr) > 0;
         LocalServiceInfo &info = mapLocalHost[addr];
         if (!fAlready || nScore >= info.nScore) {
-            info.nScore = nScore;
-            info.nPort = addr.GetPort() + (fAlready ? 1 : 0);
+            // an address added again scores one more (as Bitcoin does); its port is the one it came with
+            info.nScore = nScore + (fAlready ? 1 : 0);
+            info.nPort = addr.GetPort();
         }
         SetReachable(addr.GetNetwork());
     }
@@ -690,6 +761,8 @@ void CNode::copyStats(CNodeStats &stats)
     X(nMisbehavior);
     X(nSendBytes);
     X(nRecvBytes);
+    stats.nAddrKnown = setAddrKnown.size();
+    stats.nGetDataQueued = vRecvGetData.size();
 
     // Ping times are written by the message-handler thread; a torn read here
     // only affects a diagnostic RPC, matching upstream Bitcoin's tolerance.
@@ -881,6 +954,17 @@ void ThreadSocketHandler2(void* parg)
 #endif
             socklen_t len = sizeof(sockaddr);
             SOCKET hSocket = accept(hListenSocket, (struct sockaddr*)&sockaddr, &len);
+#ifndef WIN32
+            if (hSocket != INVALID_SOCKET && hSocket >= FD_SETSIZE)
+            {
+                // the socket handler could not wait on it without writing outside its fd_set
+                LogPrintf("socket error: connection refused, descriptor %d is beyond what select() can hold\n", static_cast<int>(hSocket));
+                closesocket(hSocket);
+                hSocket = INVALID_SOCKET;
+                Sleep(10);
+                continue;
+            }
+#endif
             CAddress addr;
             int nInbound = 0;
 
@@ -888,25 +972,38 @@ void ThreadSocketHandler2(void* parg)
                 if (!addr.SetSockAddr((const struct sockaddr*)&sockaddr))
                     LogPrintf("warning: unknown socket family\n");
 
+            int nInGroup = 0;       // inbound peers already connected from this address's network group
             {
                 LOCK(cs_vNodes);
+                const std::vector<unsigned char> vchGroup = addr.GetGroup();
                 for (CNode* pnode : vNodes)
                     if (pnode->fInbound)
+                    {
                         nInbound++;
+                        if (!pnode->fDisconnect && pnode->addr.GetGroup() == vchGroup)
+                            nInGroup++;
+                    }
             }
+            // -maxinboundpergroup: one address range may not hold more than this many of the inbound slots (0: no limit). A peer on
+            // this machine is not counted, except under the regtest hook that lets a test see the rule at work.
+            const int nMaxPerGroup = (int)GetArg("-maxinboundpergroup", 0);
+            const bool fGroupFull = nMaxPerGroup > 0 && nInGroup >= nMaxPerGroup && (!addr.IsLocal() || (fRegTest && GetBoolArg("-testgrouplocal", false)));
 
             if (hSocket == INVALID_SOCKET)
             {
                 if (WSAGetLastError() != WSAEWOULDBLOCK)
                     LogPrintf("socket error accept failed: %d\n", WSAGetLastError());
             }
-            else if (nInbound >= GetArg("-maxconnections", 125) - MAX_OUTBOUND_CONNECTIONS)
+            else if (fGroupFull)
             {
-                {
-                    LOCK(cs_setservAddNodeAddresses);
-                    if (!setservAddNodeAddresses.count(addr))
-                        closesocket(hSocket);
-                }
+                LogPrintf("connection from %s dropped (already %d inbound from its network group)\n", addr.ToString().c_str(), nInGroup);
+                closesocket(hSocket);
+            }
+            else if (nInbound >= GetMaxConnections() - MAX_OUTBOUND_CONNECTIONS)
+            {
+                // inbound is full: this connection is not kept, an -addnode address included (no CNode is made for it below, so the socket
+                // was only leaked, one descriptor each time, until the process ran out)
+                closesocket(hSocket);
             }
             else if (CNode::IsBanned(addr))
             {
@@ -956,7 +1053,7 @@ void ThreadSocketHandler2(void* parg)
 
                     if (nPos > ReceiveBufferSize()) {
                         if (!pnode->fDisconnect)
-                            LogPrintf("socket recv flood control disconnect (%d bytes)\n", vRecv.size());
+                            LogPrintf("socket recv flood control disconnect (%d bytes)\n", (int)vRecv.size());
                         pnode->CloseSocketDisconnect();
                     }
                     else {
@@ -1364,6 +1461,60 @@ void LoadBanlist()
     LogPrintf("Loaded %d banned addresses from banlist.dat\n", (int)banMap.size());
 }
 
+static constexpr size_t MAX_ANCHORS = 2;
+static std::vector<CAddress> vAnchors;   // read at start (before the connection thread runs); the connection thread takes from it
+static std::vector<CAddress> vAnchorsAtStop;
+
+// The outbound peers worth keeping: handshake done, not going away, not a one-shot or banned, and the longest connected first
+static std::vector<CAddress> ChooseAnchors()
+{
+    std::vector<std::pair<int64, CAddress> > vCandidates;
+    if (!GetBoolArg("-anchors", !fRegTest))
+        return std::vector<CAddress>();
+    {
+        LOCK(cs_vNodes);
+        for (CNode* pnode : vNodes)
+        {
+            if (pnode->fInbound || pnode->fOneShot || pnode->fDisconnect || pnode->nVersion == 0 || !pnode->fSuccessfullyConnected)
+                continue;
+            if (!pnode->addr.IsValid() || !(pnode->addr.IsRoutable() || fRegTest) || CNode::IsBanned(pnode->addr))
+                continue;
+            vCandidates.push_back(std::make_pair(pnode->nTimeConnected, pnode->addr));
+        }
+    }
+    std::sort(vCandidates.begin(), vCandidates.end(),
+              [](const std::pair<int64, CAddress>& a, const std::pair<int64, CAddress>& b) { return a.first < b.first; });
+    std::vector<CAddress> v;
+    for (size_t i = 0; i < vCandidates.size() && v.size() < MAX_ANCHORS; i++)
+        v.push_back(vCandidates[i].second);
+    return v;
+}
+
+void LoadAnchors()
+{
+    vAnchors.clear();
+    CAnchorDB db;
+    std::vector<CAddress> v;
+    if (GetBoolArg("-anchors", !fRegTest) && db.Read(v))
+    {
+        for (const CAddress& a : v)
+            if (a.IsValid() && vAnchors.size() < MAX_ANCHORS)
+                vAnchors.push_back(a);
+        LogPrintf("Loaded %d anchor peers from anchors.dat\n", (int)vAnchors.size());
+    }
+    // Gone once read: a node that is stopped hard, or whose anchors turned out bad, starts the next time without them
+    db.Remove();
+}
+
+static void DumpAnchors()
+{
+    if (vAnchorsAtStop.empty())
+        return;
+    CAnchorDB db;
+    if (db.Write(vAnchorsAtStop))
+        LogPrintf("Flushed %d anchor peers to anchors.dat\n", (int)vAnchorsAtStop.size());
+}
+
 void ThreadDumpAddress2(void* parg)
 {
     vnThreadsRunning[static_cast<int>(ThreadId::DumpAddress)]++;
@@ -1477,6 +1628,24 @@ void ThreadOpenConnections2(void* parg)
         vnThreadsRunning[static_cast<int>(ThreadId::OpenConnections)]++;
         if (fShutdown)
             return;
+
+        // The peers this node had when it was last stopped come first
+        if (!vAnchors.empty())
+        {
+            const CAddress addrAnchor = vAnchors.back();
+            vAnchors.pop_back();
+            // (on regtest every node is 127.0.0.1: a peer is told apart by its port, as addnode does)
+            const std::string strAnchor = addrAnchor.ToStringIPPort();
+            const bool fHave = fRegTest ? FindNode(strAnchor.c_str()) != nullptr : FindNode((CNetAddr)addrAnchor) != nullptr;
+            // an anchor is held to what -onlynet allows, like any other outbound address: one saved while the node ran on another
+            // network is dropped, not dialled
+            if (!CNode::IsBanned(addrAnchor) && !fHave && !IsLimited(addrAnchor))
+            {
+                LogPrintf("Connecting to anchor peer %s\n", strAnchor.c_str());
+                OpenNetworkConnection(addrAnchor, &grant, fRegTest ? strAnchor.c_str() : nullptr);
+            }
+            continue;
+        }
 
         // Add seed nodes if no addresses are known yet
         if (addrman.size()==0 && (GetTime() - nStart > 60) && !fTestNet)
@@ -1937,7 +2106,7 @@ void StartNode(void* parg)
 
     if (!semOutbound) {
         // initialize semaphore
-        int nMaxOutbound = min(MAX_OUTBOUND_CONNECTIONS, static_cast<int>(GetArg("-maxconnections", 125)));
+        int nMaxOutbound = min(MAX_OUTBOUND_CONNECTIONS, GetMaxConnections());
         semOutbound = std::make_unique<CSemaphore>(nMaxOutbound);
     }
 
@@ -1991,8 +2160,10 @@ void StartNode(void* parg)
 bool StopNode()
 {
     LogPrintf("StopNode()\n");
+    vAnchorsAtStop = ChooseAnchors();   // before the connections are closed
     fShutdown = true;
     nTransactionsUpdated++;
+    RPCAbortConnections();   // idle keep-alive clients would otherwise hold their handler threads, and this, forever
     int64 nStart = GetTime();
     if (semOutbound)
         for (int i=0; i<MAX_OUTBOUND_CONNECTIONS; i++)
@@ -2020,10 +2191,24 @@ bool StopNode()
     if (vnThreadsRunning[static_cast<int>(ThreadId::DnsSeed)] > 0) LogPrintf("ThreadDNSAddressSeed still running\n");
     if (vnThreadsRunning[static_cast<int>(ThreadId::AddedConnections)] > 0) LogPrintf("ThreadOpenAddedConnections still running\n");
     if (vnThreadsRunning[static_cast<int>(ThreadId::DumpAddress)] > 0) LogPrintf("ThreadDumpAddresses still running\n");
+    // Handlers finish the request they are in and exit. Connections that arrived late are aborted on each pass. There is
+    // no time limit: a handler can be in a long rescan or reorganisation, and Shutdown() closes the databases and frees the
+    // wallet without cs_main or cs_wallet, so going on without it would pull them from under a live thread.
+    int64 nWaitStart = GetTime();
+    bool fLoggedWait = false;
     while (vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)] > 0 || vnThreadsRunning[static_cast<int>(ThreadId::RpcHandler)] > 0)
+    {
+        RPCAbortConnections();
+        if (!fLoggedWait && GetTime() - nWaitStart > 30)
+        {
+            LogPrintf("StopNode(): message or RPC handler threads still running after 30 seconds (a long command or reorganisation?); waiting for them\n");
+            fLoggedWait = true;
+        }
         Sleep(20);
+    }
     Sleep(50);
     DumpAddresses();
+    DumpAnchors();
     return true;
 }
 

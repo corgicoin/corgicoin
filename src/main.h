@@ -35,10 +35,15 @@ class CNode;
 constexpr unsigned int MAX_BLOCK_SIZE = 1000000;
 constexpr unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
 constexpr unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
+/** Relay policy, not consensus: the largest transaction and the most signature operations one transaction may have. */
+constexpr unsigned int MAX_STANDARD_TX_SIZE = 100000;
+constexpr unsigned int MAX_STANDARD_TX_SIGOPS = MAX_BLOCK_SIGOPS/5;
 constexpr unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;
 // Orphan blocks (parent not yet known) are held in memory. Cap how many, and how many bytes in total.
 constexpr unsigned int MAX_ORPHAN_BLOCKS = 750;
 constexpr unsigned int MAX_ORPHAN_BLOCKS_BYTES = 32 * MAX_BLOCK_SIZE;
+constexpr unsigned int MAX_LOCATOR_SZ = 101;                    // hashes in a block locator from a peer (an honest one has about 30)
+constexpr int MAX_GETHEADERS_BURST = 100;                          // getheaders answered at once for a peer; then one a second
 constexpr int64 MIN_TX_FEE = 100000000;
 constexpr int64 MIN_RELAY_TX_FEE = MIN_TX_FEE;
 constexpr int64 MAX_MONEY = 10000000000 * COIN;
@@ -62,6 +67,9 @@ extern uint256 hashGenesisBlock;
 extern CBlockIndex* pindexGenesisBlock;
 extern int nBestHeight;
 extern CBigNum bnBestChainWork;
+/** -minimumchainwork: a chain with less total work than this is never taken for the real, finished one (0: no floor). */
+extern CBigNum bnMinimumChainWork;
+static const char* const MAINNET_MINIMUM_CHAIN_WORK = "29990c451eb92";   // total work of mainnet block 80000 (hash b9d09330ebf52c48015511933586fa4a01e50e401f6c5219bd9cf404f67e6674), see doc/minimum-chain-work.md
 extern CBigNum bnBestInvalidWork;
 extern std::set<uint256> setInvalidatedBlocks;
 extern uint256 hashBestChain;
@@ -79,6 +87,9 @@ extern unsigned char pchMessageStart[4];
 
 // Settings
 extern int64 nTransactionFee;
+/** The wallet refuses to make a transaction that pays more fee than this (-maxtxfee). It is a guard against a fee
+ *  that was set, or computed from a very large transaction, far beyond what was meant. */
+extern int64 nMaxTxFee;
 extern int64 nMinimumInputValue;
 
 constexpr int DEFAULT_CONNECT_TIMEOUT_MS = 5000;
@@ -91,12 +102,32 @@ constexpr uint64 nMinDiskSpace = 52428800;
 class CReserveKey;
 class CTxDB;
 class CTxIndex;
+class CTxIndexCache;
 struct CTxAcceptCheck;
 
 void RegisterWallet(CWallet* pwalletIn);
 void UnregisterWallet(CWallet* pwalletIn);
 void SyncWithWallets(const CTransaction& tx, const CBlock* pblock = nullptr, bool fUpdate = false);
 bool ProcessBlock(CNode* pfrom, CBlock* pblock);
+// headers-first sync (headerssync.cpp)
+bool HeadersFirstEnabled();
+/** Headers-first with this peer: enabled, and the peer speaks 70014 (has the getheaders fix). Never ask any other peer for headers. */
+bool HeadersFirstWith(const CNode* pnode);
+
+/** The block's entry in the header index, taken out of it (nullptr if there is none): when a block whose header was taken before arrives,
+ *  that same entry becomes its block index entry, so every block is held once, not once as a header and once as a block, and every
+ *  pointer to the header (the header chain, a peer's best known block, the entries above it) is still the block's. */
+CBlockIndex* HeadersTakeIndexFor(const uint256& hash);
+/** How many headers are held that are not (yet) blocks. */
+size_t HeaderOnlyCount();
+bool HaveHeaderFor(const uint256& hash);
+bool ProcessHeadersMessage(CNode* pfrom, CDataStream& vRecv);
+void HeadersFirstSendMessages(CNode* pto);
+void HeadersFirstChainInvalidated();     // blocks were marked failed or invalidated (or reconsidered): mark the header entries built on them, pick the best header again
+/** A block from pfrom has been through ProcessBlock: if we now hold it, nobody is waited on for it; if not, only pfrom's request is over. */
+void HeadersFirstBlockArrived(CNode* pfrom, const uint256& hash);
+bool IsOrphanBlock(const uint256& hash);
+unsigned int GetNextWorkRequiredForHeader(const CBlockIndex* pindexLast, const CBlock* pblock);
 void AddOrphanBlock(const std::shared_ptr<CBlock>& pblock);
 unsigned int LimitOrphanBlocks(unsigned int nMaxBlocks, unsigned int nMaxBytes);
 uint64 GetOrphanBlockBytes();
@@ -671,7 +702,7 @@ public:
     bool ReadFromDisk(CTxDB& txdb, COutPoint prevout, CTxIndex& txindexRet);
     bool ReadFromDisk(CTxDB& txdb, COutPoint prevout);
     bool ReadFromDisk(COutPoint prevout);
-    bool DisconnectInputs(CTxDB& txdb);
+    bool DisconnectInputs(CTxIndexCache& view);
 
     /** Fetch from memory and/or disk. inputsRet keys are transaction hashes.
 
@@ -891,6 +922,9 @@ public:
 
     // memory only
     mutable std::vector<uint256> vMerkleTree;
+    /** Set by CheckBlock when the merged-mining proof is what failed. The block hash does not cover the proof, so another
+     *  copy of the same block (same hash, a good proof) may exist: do not treat the hash as spoiled. */
+    mutable bool fBadAuxProof = false;
 
     // Denial-of-service detection:
     mutable int nDoS;
@@ -920,6 +954,13 @@ public:
             {
                 if (fRead)
                     const_cast<CBlock*>(this)->auxpow = std::make_shared<CAuxPow>();
+                else if (!auxpow)
+                    // A header built from CBlockIndex (e.g. GetBlockHeader()) carries the
+                    // AuxPoW version bit but no proof object. Serializing one would
+                    // dereference this null pointer; throw instead so callers that forgot
+                    // to attach the proof fail loudly (and ProcessMessages' catch keeps the
+                    // node up) rather than crashing the process.
+                    throw std::ios_base::failure("CBlock::SerializationOp() : AuxPoW version bit set but no proof attached");
                 READWRITE(*auxpow);
             }
             else if (fRead)
@@ -944,6 +985,7 @@ public:
         vtx.clear();
         auxpow.reset();
         vMerkleTree.clear();
+        fBadAuxProof = false;
         nDoS = 0;
     }
 
@@ -1052,7 +1094,7 @@ public:
         return true;
     }
 
-    bool ReadFromDisk(unsigned int nFile, unsigned int nBlockPos, bool fReadTransactions=true)
+    bool ReadFromDisk(unsigned int nFile, unsigned int nBlockPos, bool fReadTransactions=true, bool fCheckPoW=true)
     {
         SetNull();
 
@@ -1071,8 +1113,9 @@ public:
             return LogError("%s() : deserialize or I/O error", __PRETTY_FUNCTION__);
         }
 
-        // Check the header (AuxPoW-aware)
-        if (!CheckAuxProofOfWork(*this, nBits))
+        // Check the header (AuxPoW-aware). A caller that is serving a block this node already accepted may skip it:
+        // the check is a scrypt hash and, for merged mining, the AuxPoW proof, which a getdata for thousands of blocks paid each time
+        if (fCheckPoW && !CheckAuxProofOfWork(*this, nBits))
             return LogError("CBlock::ReadFromDisk() : errors in block header");
 
         return true;
@@ -1104,7 +1147,8 @@ public:
 
     bool DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex);
     bool ConnectBlock(CTxDB& txdb, CBlockIndex* pindex);
-    bool ReadFromDisk(const CBlockIndex* pindex, bool fReadTransactions=true);
+    void NotifyConnected() const;
+    bool ReadFromDisk(const CBlockIndex* pindex, bool fReadTransactions=true, bool fCheckPoW=true);
     bool SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew);
     bool AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos);
     bool CheckBlock() const;
@@ -1392,6 +1436,11 @@ public:
     bool IsNull()
     {
         return vHave.empty();
+    }
+
+    size_t Size() const
+    {
+        return vHave.size();
     }
 
     void Set(const CBlockIndex* pindex)
@@ -1694,6 +1743,37 @@ struct CTxAcceptCheck
     int64 nFees = -1;           // out: fee paid, once the inputs were found (-1 until then)
 };
 
+
+/** Learns from the blocks this node sees how long a transaction waits for a given fee rate, and so what to pay to be in a block
+ *  within N blocks. A transaction counts only if this node had it in its memory pool before the block arrived (so it knows when
+ *  it was first seen). Estimates start from nothing after a restart: they are not saved. Everything is under cs_main. */
+class CFeeEstimator
+{
+public:
+    static const int MAX_TARGET = 25;       // blocks
+    static const int NBUCKETS = 24;         // fee rates from the relay minimum, each 1.5 times the one before
+    static constexpr double DECAY = 0.998;  // per block: older blocks count for less
+    static constexpr double MIN_SUCCESS = 0.85;
+    static constexpr double MIN_SAMPLES = 5.0;
+
+    CFeeEstimator();
+    /** A transaction paying nFeeRate (satoshi per kB) was in a block nBlocks after this node first saw it (1: the next block). */
+    void Record(int nBlocks, double nFeeRate);
+    /** Call once per block, before its transactions are recorded. */
+    void Decay();
+    /** The lowest fee rate (satoshi per kB) at which transactions confirmed within nTarget blocks at least MIN_SUCCESS of the time
+     *  (with enough of them to say); -1 if that cannot be told yet. */
+    double Estimate(int nTarget) const;
+    void Clear();
+
+private:
+    double vBound[NBUCKETS];
+    double mConfirmed[MAX_TARGET + 1][NBUCKETS];
+    double vTotal[NBUCKETS];
+    int Bucket(double nFeeRate) const;
+};
+extern CFeeEstimator feeEstimator;
+
 class CTxMemPool
 {
 public:
@@ -1703,6 +1783,23 @@ public:
     /** Operator adjustments from prioritisetransaction: priority and fee deltas that only steer block assembly and
      *  relay admission. Kept by txid (so a transaction can be prioritised before it arrives), dropped when it leaves. */
     std::map<uint256, std::pair<double, int64> > mapDeltas;
+    /** What the size limit and the expiry need to know about each entry: its fee (before any prioritisetransaction
+     *  delta), size in bytes and the time it was accepted. */
+    struct PoolEntry { int64 nFee; unsigned int nSize; int64 nTime; bool fFeeKnown; int nHeight; };    // nHeight: the best height when it arrived
+    std::map<uint256, PoolEntry> mapEntry;
+    size_t nPoolBytes = 0;
+
+    /** Drop entries older than -mempoolexpiry hours (default 72) with whatever spends them, then, while the pool holds more
+     *  than -maxmempoolkb (default 100000), the leaf entry with the lowest fee per byte. Returns how many were dropped. */
+    unsigned int Trim();
+    /** Trim() candidates, lowest fee per byte first. Needs cs. */
+    std::vector<std::pair<double, uint256> > EvictionCandidates() const;
+    /** Would a transaction of this size and fee be the first one dropped if it were added now? (No side effects: a dry
+     *  run asks this, because the cap is only applied after a transaction is stored.) */
+    bool WouldBeDropped(int64 nFee, unsigned int nSize, const std::set<uint256>* pEvicted = nullptr);
+    /** Remove a transaction and every pool transaction that spends it. */
+    void RemoveRecursive(const uint256& hash);
+    void RemoveConflicts(const CTransaction& tx);       // the pool transactions that spend a coin tx (in a block) spends, and what is built on them
 
     bool accept(CTxDB& txdb, CTransaction &tx,
                 bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck = nullptr);
@@ -1730,5 +1827,8 @@ public:
 };
 
 extern CTxMemPool mempool;
+
+// after CTxIndex, which it holds
+#include "txindexcache.h"
 
 #endif

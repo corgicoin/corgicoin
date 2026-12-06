@@ -28,6 +28,15 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Modules")
 # C++ Standard
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Keep assert() live in every build type. CMake adds -DNDEBUG to Release flags, which compiles
+# out every assert, including ones that guard consensus and signing code. A failed assert aborts
+# the node instead of continuing with a corrupt state. (See NOFORK-PLAN 3.4.)
+foreach(_cfg RELEASE RELWITHDEBINFO MINSIZEREL)
+  foreach(_lang CXX C)
+    string(REGEX REPLACE "[-/]D ?NDEBUG" "" CMAKE_${_lang}_FLAGS_${_cfg} "${CMAKE_${_lang}_FLAGS_${_cfg}}")
+  endforeach()
+endforeach()
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Build options
@@ -39,6 +48,7 @@ option(USE_SQLITE "Enable SQLite wallets (-wallet=<name>.sqlite, -migratewallet)
 option(USE_DBUS "Enable D-Bus support for desktop notifications" OFF)
 option(BUILD_TESTS "Build test suite" OFF)
 option(ENABLE_HARDENING "Enable security hardening flags" ON)
+option(ENABLE_WERROR_FORMAT "Make a printf format that does not match its arguments a build error (the logging functions are checked)" OFF)
 
 # Platform detection
 if(WIN32)
@@ -118,9 +128,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wno-deprecated-declarations
     )
 
+    if(ENABLE_WERROR_FORMAT)
+        add_compile_options(-Werror=format)
+    endif()
+
     # GCC-specific warning suppressions (C++ only — avoid passing to C compiler)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-stringop-truncation> $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-copy>)
+    endif()
+
+    # Reproducible builds: the directory the source is in must not end up in the binary (__FILE__, assert messages, debug info)
+    if((CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 8.0) OR
+       (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 10.0))
+        add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.)
     endif()
 
     # Security hardening flags
@@ -144,7 +164,26 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             add_link_options(
                 -Wl,-z,relro
                 -Wl,-z,now
+                -Wl,-z,noexecstack
             )
+
+            # _FORTIFY_SOURCE=3 (GCC 12+; on an older glibc it behaves as 2) and control-flow protection (x86 only)
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+                add_compile_options(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
+            endif()
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$" AND
+               ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 8.0) OR
+                (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 7.0)))
+                add_compile_options(-fcf-protection=full)
+            endif()
+        endif()
+
+        # Windows (MinGW): address space randomisation and no-execute data
+        if(WINDOWS AND MINGW)
+            add_link_options(-Wl,--dynamicbase -Wl,--nxcompat)
+            if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+                add_link_options(-Wl,--high-entropy-va -Wl,--image-base,0x140000000)
+            endif()
         endif()
     endif()
 endif()
@@ -199,6 +238,10 @@ set(DAEMON_SOURCES
     src/walletdump.cpp
     src/rpcnet.cpp
     src/rpcrawtransaction.cpp
+    src/utxoset.cpp
+    src/txindexcache.cpp
+    src/coins.cpp
+    src/headerssync.cpp
     src/bech32.cpp
     src/bip32.cpp
     src/bip39.cpp
@@ -263,6 +306,32 @@ if(USE_SQLITE)
     endif()
 endif()
 
+# Signature verification with libsecp256k1 (the library Bitcoin Core uses) instead of OpenSSL. OFF by default: whether a signature is valid is
+# consensus, so this is an option to be run and compared (src/fuzz/secp_diff.cpp checks it against OpenSSL's own ECDSA_verify, the check master
+# makes) before any release turns it on. The signature is read with the strictness OpenSSL has (see IsCanonicalDERSignature in src/key.cpp).
+# contrib/build-secp256k1.sh builds the pinned release. The library is linked through ZMQ_LIBRARIES, which every target already uses.
+option(USE_LIBSECP256K1 "Verify signatures with libsecp256k1 instead of OpenSSL" OFF)
+if(USE_LIBSECP256K1)
+    # no search of the system: a distribution's libsecp256k1 is not the pinned release, and may be a shared library
+    if(NOT SECP256K1_LIBRARY OR NOT SECP256K1_INCLUDE_DIR OR NOT EXISTS "${SECP256K1_LIBRARY}" OR NOT EXISTS "${SECP256K1_INCLUDE_DIR}/secp256k1.h")
+        message(FATAL_ERROR "Build the pinned libsecp256k1 with contrib/build-secp256k1.sh <prefix> and pass "
+                            "-DSECP256K1_INCLUDE_DIR=<prefix>/include -DSECP256K1_LIBRARY=<prefix>/lib/libsecp256k1.a, "
+                            "or leave -DUSE_LIBSECP256K1 off.")
+    endif()
+    add_definitions(-DUSE_LIBSECP256K1)
+    include_directories(${SECP256K1_INCLUDE_DIR})
+    list(APPEND ZMQ_LIBRARIES ${SECP256K1_LIBRARY})
+endif()
+# LevelDB: the unspent-output set and the undo data of each block (src/coins.cpp, 8.1). contrib/build-leveldb.sh builds the pinned release.
+find_library(LEVELDB_LIBRARY leveldb)
+find_path(LEVELDB_INCLUDE_DIR leveldb/db.h)
+if(NOT LEVELDB_LIBRARY OR NOT LEVELDB_INCLUDE_DIR)
+    message(FATAL_ERROR "LevelDB not found. Build the pinned release with contrib/build-leveldb.sh <prefix> and pass "
+                        "-DLEVELDB_INCLUDE_DIR=<prefix>/include -DLEVELDB_LIBRARY=<prefix>/lib/libleveldb.a, or install libleveldb-dev.")
+endif()
+include_directories(${LEVELDB_INCLUDE_DIR})
+set(LEVELDB_LIBRARIES ${LEVELDB_LIBRARY})
+
 # Daemon executable
 add_executable(corgicoind ${DAEMON_SOURCES} ${JSON_SOURCES})
 add_dependencies(corgicoind generate_build_info)
@@ -274,6 +343,7 @@ target_link_libraries(corgicoind
     ${Boost_LIBRARIES}
     ${ZMQ_LIBRARIES}
     ${SQLITE_LIBRARIES}
+    ${LEVELDB_LIBRARIES}
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )
@@ -504,10 +574,12 @@ if(BUILD_QT_GUI)
 
     # Link other libraries
     target_link_libraries(corgicoin-qt
+        ${LEVELDB_LIBRARIES}
         ${OPENSSL_LIBRARIES}
         ${BERKELEYDB_LIBRARY}
         ${Boost_LIBRARIES}
         ${SQLITE_LIBRARIES}
+        ${ZMQ_LIBRARIES}
         Threads::Threads
         ${CMAKE_DL_LIBS}
     )
@@ -533,6 +605,57 @@ if(BUILD_QT_GUI)
     endif()
 endif()
 
+# Fuzz targets (src/fuzz). With clang and -DFUZZ_LIBFUZZER=ON this is a libFuzzer binary; otherwise it is built with a small
+# driver that replays a corpus and mutates it, which needs nothing but the compiler.
+option(BUILD_FUZZ "Build the fuzz targets (src/fuzz)" OFF)
+option(FUZZ_LIBFUZZER "Link the fuzz binary with libFuzzer (clang only)" OFF)
+if(BUILD_FUZZ)
+    set(FUZZ_DAEMON_SOURCES ${DAEMON_SOURCES})
+    list(REMOVE_ITEM FUZZ_DAEMON_SOURCES src/init.cpp)
+    set(FUZZ_SOURCES src/fuzz/fuzz.cpp)
+    if(NOT FUZZ_LIBFUZZER)
+        list(APPEND FUZZ_SOURCES src/fuzz/fuzz_driver.cpp)
+    endif()
+    add_executable(fuzz_corgicoin ${FUZZ_SOURCES} ${FUZZ_DAEMON_SOURCES} ${JSON_SOURCES})
+    add_dependencies(fuzz_corgicoin generate_build_info)
+    if(FUZZ_LIBFUZZER)
+        target_compile_definitions(fuzz_corgicoin PRIVATE FUZZ_LIBFUZZER)
+        # coverage instrumentation on every source the target compiles, not only at link time: without it libFuzzer runs blind
+        target_compile_options(fuzz_corgicoin PRIVATE -fsanitize=fuzzer-no-link)
+        target_link_options(fuzz_corgicoin PRIVATE -fsanitize=fuzzer)
+    endif()
+    target_link_libraries(fuzz_corgicoin ${OPENSSL_LIBRARIES} ${BERKELEYDB_LIBRARY} ${Boost_LIBRARIES} ${ZMQ_LIBRARIES} ${LEVELDB_LIBRARIES}
+        Threads::Threads ${CMAKE_DL_LIBS})
+    if(LINUX)
+        target_link_libraries(fuzz_corgicoin rt)
+    endif()
+    if(USE_UPNP)
+        target_link_libraries(fuzz_corgicoin ${MINIUPNPC_LIBRARY})
+    endif()
+endif()
+
+# Differential check of the node's signature verification (CKey::Verify) against OpenSSL's ECDSA_verify on the raw bytes, which is what master
+# does (src/fuzz/secp_diff.cpp). With -DUSE_LIBSECP256K1=ON it compares libsecp256k1 with OpenSSL; with it off it checks the harness itself.
+option(BUILD_SECP_DIFF "Build the signature verification differential" OFF)
+if(BUILD_SECP_DIFF)
+    if(NOT SECP256K1_LIBRARY OR NOT SECP256K1_INCLUDE_DIR OR NOT EXISTS "${SECP256K1_LIBRARY}" OR NOT EXISTS "${SECP256K1_INCLUDE_DIR}/secp256k1.h")
+        message(FATAL_ERROR "BUILD_SECP_DIFF needs the pinned libsecp256k1 (contrib/build-secp256k1.sh): pass -DSECP256K1_INCLUDE_DIR and -DSECP256K1_LIBRARY.")
+    endif()
+    set(DIFF_DAEMON_SOURCES ${DAEMON_SOURCES})
+    list(REMOVE_ITEM DIFF_DAEMON_SOURCES src/init.cpp)
+    add_executable(secp_diff src/fuzz/secp_diff.cpp ${DIFF_DAEMON_SOURCES} ${JSON_SOURCES})
+    add_dependencies(secp_diff generate_build_info)
+    target_include_directories(secp_diff PRIVATE ${SECP256K1_INCLUDE_DIR})
+    target_link_libraries(secp_diff ${SECP256K1_LIBRARY} ${OPENSSL_LIBRARIES} ${BERKELEYDB_LIBRARY} ${Boost_LIBRARIES} ${ZMQ_LIBRARIES} ${LEVELDB_LIBRARIES}
+        Threads::Threads ${CMAKE_DL_LIBS})
+    if(LINUX)
+        target_link_libraries(secp_diff rt)
+    endif()
+    if(USE_UPNP)
+        target_link_libraries(secp_diff ${MINIUPNPC_LIBRARY})
+    endif()
+endif()
+
 # Test suite
 if(BUILD_TESTS)
     enable_testing()
@@ -549,9 +672,11 @@ if(BUILD_TESTS)
         src/test/getarg_tests.cpp
         src/test/key_tests.cpp
         src/test/miner_tests.cpp
+        src/test/addrman_tests.cpp
         src/test/mruset_tests.cpp
         src/test/multisig_tests.cpp
         src/test/netbase_tests.cpp
+        src/test/json_compat_tests.cpp
         src/test/rpc_tests.cpp
         src/test/script_P2SH_tests.cpp
         src/test/script_tests.cpp
@@ -561,6 +686,9 @@ if(BUILD_TESTS)
         src/test/uint160_tests.cpp
         src/test/uint256_tests.cpp
         src/test/util_tests.cpp
+        src/test/mempool_replace_tests.cpp
+        src/test/pool_conflict_tests.cpp
+        src/test/sigverify_tests.cpp
         src/test/wallet_tests.cpp
         src/test/wallet_crypto_tests.cpp
         src/test/scrypt_tests.cpp
@@ -590,6 +718,7 @@ if(BUILD_TESTS)
         ${Boost_LIBRARIES}
         ${ZMQ_LIBRARIES}
         ${SQLITE_LIBRARIES}
+        ${LEVELDB_LIBRARIES}
         Threads::Threads
         ${CMAKE_DL_LIBS}
     )

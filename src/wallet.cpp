@@ -14,7 +14,10 @@
 #include "base58.h"
 #include "logging.h"
 #include "bip39.h"
+#include <openssl/crypto.h>
+#include <boost/algorithm/string/replace.hpp>
 #include <random>
+#include <thread>
 
 using namespace std;
 
@@ -46,6 +49,14 @@ static bool DeriveHDChild(const CExtKey& master, uint32_t nIndex, CKey& keyOut)
     return true;
 }
 
+bool CWallet::HDKeyAtIndexIs(uint32_t nIndex, const CKeyID& keyid) const
+{
+    CKey key;
+    if (!IsHDSeedAvailable() || !DeriveHDChild(hdMasterKey, nIndex, key))
+        return false;
+    return key.GetPubKey().GetID() == keyid;
+}
+
 // IV for encrypting the HD mnemonic: derived from the (non-secret) seed
 // fingerprint, mirroring how crypted keys use the pubkey hash as IV.
 static uint256 HDSeedIV(const CKeyID& id)
@@ -61,12 +72,15 @@ bool CWallet::LoadHDMnemonic(const std::string& mnemonic)
     // valid-looking key nobody can recover (or, for an all-zero seed, everybody can)
     std::vector<unsigned char> seed = bip39::MnemonicToSeed(mnemonic);
     CExtKey master;
-    if (seed.empty() || !master.SetSeed(&seed[0], (unsigned int)seed.size()))
+    const bool fDerived = !seed.empty() && master.SetSeed(&seed[0], (unsigned int)seed.size());
+    OPENSSL_cleanse(seed.data(), seed.size());
+    if (!fDerived)
         return false;
     hdMasterKey = master;
     strHDMnemonic = mnemonic;
     hdSeedId = hdMasterKey.key.GetPubKey().GetID();
     fHDEnabled = true;
+    fHDMasterLoaded = true;
     return true;
 }
 
@@ -78,9 +92,11 @@ bool CWallet::DecryptHDSeed(const CKeyingMaterial& vMasterKeyIn)
     if (!DecryptSecret(vMasterKeyIn, vchCryptedHDMnemonic, HDSeedIV(hdSeedId), sec))
         return false;
     std::string mnemonic(sec.begin(), sec.end());
-    if (!bip39::CheckMnemonic(mnemonic))
-        return false;
-    return LoadHDMnemonic(mnemonic); // sets hdMasterKey, strHDMnemonic, recomputes hdSeedId
+    const bool fOk = bip39::CheckMnemonic(mnemonic) && LoadHDMnemonic(mnemonic); // sets hdMasterKey, strHDMnemonic, recomputes hdSeedId
+    // strHDMnemonic holds the copy this session needs; this one must not stay on the heap after the unlock
+    if (!mnemonic.empty())
+        OPENSSL_cleanse(&mnemonic[0], mnemonic.size());
+    return fOk;
 }
 
 bool CWallet::SetHDSeedFromMnemonic(const std::string& mnemonicIn, std::string& strError)
@@ -98,45 +114,83 @@ bool CWallet::SetHDSeedFromMnemonic(const std::string& mnemonicIn, std::string& 
         return false;
     }
 
+    // Setting the seed the wallet already uses must not rewind the derivation index:
+    // the next address would repeat one already handed out.
+    const bool fSameSeed = fHDEnabled;
+    const CKeyID idBefore = hdSeedId;
+    const uint32_t nIndexBefore = nHDExternalIndex;
+
+    // Everything the seed change touches in memory, so a failed write can put it back: the wallet
+    // must never run on a seed that is not the one on disk.
+    const CExtKey keyBefore = hdMasterKey;
+    const bool fEnabledBefore = fHDEnabled;
+    const std::string mnemonicBefore = strHDMnemonic;
+    const std::vector<unsigned char> cryptedBefore = vchCryptedHDMnemonic;
+    auto Restore = [&]() {
+        hdMasterKey = keyBefore;
+        fHDEnabled = fEnabledBefore;
+        strHDMnemonic = mnemonicBefore;
+        hdSeedId = idBefore;
+        nHDExternalIndex = nIndexBefore;
+        vchCryptedHDMnemonic = cryptedBefore;
+    };
+
     if (!LoadHDMnemonic(mnemonic))
     {
+        // (it leaves the wallet as it was when the derivation fails)
         strError = "Could not derive the seed from the recovery phrase (key derivation failed)";
         return false;
     }
-    nHDExternalIndex = 0;
-    SetMinVersion(WalletFeature::FEATURE_HD);
+    nHDExternalIndex = (fSameSeed && hdSeedId == idBefore) ? nIndexBefore : 0;
 
     if (fFileBacked)
     {
+        // Seed id, chain index, phrase and minimum version go in as one unit: a crash or a failed
+        // write leaves the old seed in the file, never half of the new one.
         CWalletDB walletdb(strWalletFile);
-        if (!walletdb.WriteHDSeedId(hdSeedId) || !walletdb.WriteHDChain(nHDExternalIndex))
+        if (!walletdb.TxnBegin())
         {
-            strError = "Failed to write HD seed to wallet";
+            Restore();
+            strError = "Failed to start a wallet transaction";
             return false;
         }
-        if (IsCrypted())
+        bool fOk = walletdb.WriteHDSeedId(hdSeedId) && walletdb.WriteHDChain(nHDExternalIndex);
+        if (fOk && IsCrypted())
         {
             std::vector<unsigned char> ct;
             CSecret sec(mnemonic.begin(), mnemonic.end());
             if (!EncryptSecret(vMasterKey, sec, HDSeedIV(hdSeedId), ct))
             {
+                walletdb.TxnAbort();
+                Restore();
                 strError = "Failed to encrypt HD seed";
                 return false;
             }
             vchCryptedHDMnemonic = ct;
-            if (!walletdb.WriteCryptedHDMnemonic(ct))
-            {
-                strError = "Failed to write encrypted HD seed";
-                return false;
-            }
-            walletdb.EraseHDMnemonic(); // no plaintext phrase on disk
+            fOk = walletdb.WriteCryptedHDMnemonic(ct) && walletdb.EraseHDMnemonic(); // no plaintext phrase on disk
         }
-        else if (!walletdb.WriteHDMnemonic(mnemonic))
+        else if (fOk)
+            fOk = walletdb.WriteHDMnemonic(mnemonic);
+        if (fOk)
+            fOk = SetMinVersion(HDWalletFeature(), &walletdb);
+        if (fRegTest && GetArg("-testwalletwritefault", "") == "hdseed")
+            fOk = false; // test hook (regtest only): fail the write so the rollback can be checked
+        if (!fOk)
         {
+            walletdb.TxnAbort();
+            Restore();
             strError = "Failed to write HD seed to wallet";
             return false;
         }
+        if (!walletdb.TxnCommit())
+        {
+            Restore();
+            strError = "Failed to commit the HD seed to the wallet file";
+            return false;
+        }
     }
+    else
+        SetMinVersion(HDWalletFeature());
     return true;
 }
 
@@ -150,13 +204,23 @@ CPubKey CWallet::GenerateNewKey()
     // unencrypted wallets and unlocked encrypted ones (doc/hd-wallet-spec.md).
     if (fHDEnabled && !IsLocked())
     {
+        if (!fHDMasterLoaded)
+            throw std::runtime_error("CWallet::GenerateNewKey() : the HD seed is not available (it could not be decrypted when the wallet was unlocked), so no new keys can be made");
         if (!DeriveHDChild(hdMasterKey, nHDExternalIndex, key))
             throw std::runtime_error("CWallet::GenerateNewKey() : HD derivation failed");
-        if (!AddKey(key))
+        // The same index can come up twice: restoring a phrase derives keys ahead, and restoring one that is already
+        // in the wallet derives the same keys again. A key that is already there is the one asked for, not a failure.
+        if (!HaveKey(key.GetPubKey().GetID()) && !AddKey(key))
             throw std::runtime_error("CWallet::GenerateNewKey() : AddKey failed");
+        {
+            // where it sits, for whoever has to find it again from the recovery phrase
+            CKeyMetadata meta = mapKeyMetadata[key.GetPubKey().GetID()];
+            meta.strHDKeypath = strprintf("m/44'/%u'/0'/0/%u", (unsigned)HD_COIN_TYPE, (unsigned)nHDExternalIndex);
+            SetKeyMetadata(key.GetPubKey(), meta);
+        }
         nHDExternalIndex++;
-        if (fFileBacked)
-            CWalletDB(strWalletFile).WriteHDChain(nHDExternalIndex);
+        if (fFileBacked && !CWalletDB(strWalletFile).WriteHDChain(nHDExternalIndex))
+            throw std::runtime_error("CWallet::GenerateNewKey() : could not save the HD index");
         if (fCompressed)
             SetMinVersion(WalletFeature::FEATURE_COMPRPUBKEY);
         return key.GetPubKey();
@@ -174,8 +238,44 @@ CPubKey CWallet::GenerateNewKey()
     return key.GetPubKey();
 }
 
+void CWallet::SetKeyMetadata(const CPubKey& vchPubKey, const CKeyMetadata& meta)
+{
+    LOCK(cs_wallet);
+    mapKeyMetadata[vchPubKey.GetID()] = meta;
+    if (fFileBacked)
+        CWalletDB(strWalletFile).WriteKeyMetadata(vchPubKey, meta);
+}
+
+bool CWallet::AddKeyWithMetadata(const CKey& key, const CKeyMetadata& meta)
+{
+    LOCK(cs_wallet);
+    const CPubKey pubkey = key.GetPubKey();
+    const CKeyID keyid = pubkey.GetID();
+    const bool fHad = mapKeyMetadata.count(keyid) != 0;
+    const CKeyMetadata metaBefore = fHad ? mapKeyMetadata[keyid] : CKeyMetadata();
+    mapKeyMetadata[keyid] = meta;           // in memory only: AddKey then does not stamp "now" or write it
+    if (!AddKey(key))
+    {
+        if (fHad)
+            mapKeyMetadata[keyid] = metaBefore;
+        else
+            mapKeyMetadata.erase(keyid);
+        return false;
+    }
+    if (fFileBacked)
+        CWalletDB(strWalletFile).WriteKeyMetadata(pubkey, meta);
+    return true;
+}
+
 bool CWallet::AddKey(const CKey& key)
 {
+    // A key that arrives now is new to this wallet as of now. (Keys the wallet already had when this was added have no time:
+    // it is 0, "unknown", not the day they were encrypted or the day the wallet was upgraded.)
+    {
+        LOCK(cs_wallet);
+        if (!mapKeyMetadata.count(key.GetPubKey().GetID()))
+            SetKeyMetadata(key.GetPubKey(), CKeyMetadata(GetTime()));
+    }
     if (!CCryptoKeyStore::AddKey(key))
         return false;
     if (!fFileBacked)
@@ -309,6 +409,15 @@ bool CWallet::AddCScript(const CScript& redeemScript)
     return CWalletDB(strWalletFile).WriteCScript(Hash160(redeemScript), redeemScript);
 }
 
+// -walletkdf=scrypt: encrypt, and change the passphrase of, a wallet with the memory-hard derivation
+static_assert(CLIENT_VERSION >= static_cast<int>(WalletFeature::FEATURE_SCRYPT_KDF),
+              "a release with scrypt wallets must be numbered at least FEATURE_SCRYPT_KDF, or it cannot open its own");
+
+static bool WantScryptKDF()
+{
+    return GetArg("-walletkdf", "") == "scrypt";
+}
+
 // Milliseconds since nStart, at least 1: the key-derivation calibration divides by this, and a fast machine can finish
 // a short derivation inside one clock tick
 static double ElapsedMillis(int64 nStart)
@@ -350,9 +459,8 @@ bool CWallet::UnlockWithMasterKey(const SecureString& strWalletPassphrase, const
 
 bool CWallet::Unlock(const SecureString& strWalletPassphrase)
 {
-    if (!IsLocked())
-        return false;
-
+    // Not refused when the wallet is already unlocked: the passphrase is checked the same way, and walletpassphrase uses
+    // that to extend an unlock. (It returned false here, so a second walletpassphrase failed with "incorrect passphrase".)
     CKeyingMaterial vMasterKey;
 
     {
@@ -361,8 +469,10 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
         {
             if (UnlockWithMasterKey(strWalletPassphrase, pMasterKey.second, vMasterKey))
             {
-                // Make the HD seed usable for this unlocked session.
-                DecryptHDSeed(vMasterKey);
+                // Make the HD seed usable for this unlocked session. If it cannot be decrypted the wallet still
+                // unlocks (its existing keys work), but it cannot make new keys: say so, and getwalletinfo reports it
+                if (!DecryptHDSeed(vMasterKey))
+                    LogPrintf("Unlock: the HD seed could not be decrypted; existing keys work but no new keys can be derived (hdseed_available is false)\n");
                 return true;
             }
         }
@@ -388,6 +498,17 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                 // passphrase must keep working in memory as well as on disk
                 const CMasterKey kOldMasterKey = pMasterKey.second;
 
+                // A wallet that uses scrypt stays on scrypt (going back to the weaker derivation by changing a passphrase would
+                // be a silent downgrade), and -walletkdf=scrypt moves a wallet to it.
+                const bool fScrypt = WantScryptKDF() || kOldMasterKey.nDerivationMethod == WALLET_DERIVATION_SCRYPT;
+                if (fScrypt)
+                {
+                    pMasterKey.second.nDerivationMethod = WALLET_DERIVATION_SCRYPT;
+                    pMasterKey.second.nDeriveIterations = WALLET_SCRYPT_N;
+                    LogPrintf("Wallet passphrase changed, derived with scrypt, N = %i\n", pMasterKey.second.nDeriveIterations);
+                }
+                else
+                {
                 // Re-encrypt with the standard derivation (this also migrates a v4.2-v4.7 PBKDF2 master key)
                 pMasterKey.second.nDerivationMethod = WALLET_DERIVATION_BYTESTOKEY_SHA512;
                 int64 nStartTime = GetTimeMillis();
@@ -402,9 +523,13 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                     pMasterKey.second.nDeriveIterations = 25000;
 
                 LogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", pMasterKey.second.nDeriveIterations);
+                }
 
                 // The database can fail by returning false or by throwing (it cannot open its file): either way the
                 // old master key goes back, so memory and disk agree
+                // the wallet is marked as needing a release that has scrypt before the key that needs it is written
+                if (pMasterKey.second.nDerivationMethod == WALLET_DERIVATION_SCRYPT)
+                    SetMinVersion(WalletFeature::FEATURE_SCRYPT_KDF);
                 bool fPersisted = false;
                 try
                 {
@@ -417,6 +542,8 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                     pMasterKey.second = kOldMasterKey;
                     if (fWasLocked)
                         Lock();   // verifying the old passphrase unlocked the key store
+                    else
+                        DecryptHDSeed(vMasterKey); // Lock() above wiped the HD seed; the wallet stays unlocked
                     throw;
                 }
                 if (!fPersisted)
@@ -424,10 +551,14 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                     pMasterKey.second = kOldMasterKey;
                     if (fWasLocked)
                         Lock();
+                    else
+                        DecryptHDSeed(vMasterKey);
                     return false;
                 }
                 if (fWasLocked)
                     Lock();
+                else
+                    DecryptHDSeed(vMasterKey); // Lock() at the top wiped the HD seed: without this an unlocked HD wallet could not make keys
                 return true;
             }
         }
@@ -454,6 +585,18 @@ public:
     )
 };
 
+std::atomic<int> nWalletThreadsRunning(0);
+
+WalletFeature HDWalletFeature()
+{
+    return GetBoolArg("-walletcompat", false) ? WalletFeature::FEATURE_HD_LEGACY : WalletFeature::FEATURE_HD;
+}
+
+WalletFeature LatestWalletFeature()
+{
+    return GetBoolArg("-walletcompat", false) ? WalletFeature::FEATURE_HD_LEGACY : WalletFeature::FEATURE_LATEST;
+}
+
 bool CWallet::SetMinVersion(WalletFeature nVersion, CWalletDB* pwalletdbIn, bool fExplicit)
 {
     if (nWalletVersion >= static_cast<int>(nVersion))
@@ -461,7 +604,7 @@ bool CWallet::SetMinVersion(WalletFeature nVersion, CWalletDB* pwalletdbIn, bool
 
     // when doing an explicit upgrade, if we pass the max version permitted, upgrade all the way
     if (fExplicit && static_cast<int>(nVersion) > nWalletMaxVersion)
-            nVersion = WalletFeature::FEATURE_LATEST;
+            nVersion = LatestWalletFeature();
 
     nWalletVersion = static_cast<int>(nVersion);
 
@@ -528,6 +671,15 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
     }
 
     CCrypter crypter;
+    if (WantScryptKDF())
+    {
+        // a fixed cost: the work is in the memory, not in a count that has to be timed
+        kMasterKey.nDerivationMethod = WALLET_DERIVATION_SCRYPT;
+        kMasterKey.nDeriveIterations = WALLET_SCRYPT_N;
+        LogPrintf("Encrypting Wallet with scrypt, N = %i\n", kMasterKey.nDeriveIterations);
+    }
+    else
+    {
     int64 nStartTime = GetTimeMillis();
     crypter.SetKeyFromPassphrase(strWalletPassphrase, kMasterKey.vchSalt, 25000, kMasterKey.nDerivationMethod);
     kMasterKey.nDeriveIterations = 2500000 / ElapsedMillis(nStartTime);
@@ -540,6 +692,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         kMasterKey.nDeriveIterations = 25000;
 
     LogPrintf("Encrypting Wallet with an nDeriveIterations of %i\n", kMasterKey.nDeriveIterations);
+    }
 
     if (!crypter.SetKeyFromPassphrase(strWalletPassphrase, kMasterKey.vchSalt, kMasterKey.nDeriveIterations, kMasterKey.nDerivationMethod))
         return false;
@@ -553,8 +706,19 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         {
             pwalletdbEncryption = std::make_unique<CWalletDB>(strWalletFile);
             if (!pwalletdbEncryption->TxnBegin())
+            {
+                mapMasterKeys.erase(nMasterKeyMaxID--);
+                pwalletdbEncryption.reset();
                 return false;
-            pwalletdbEncryption->WriteMasterKey(nMasterKeyMaxID, kMasterKey);
+            }
+            if (!pwalletdbEncryption->WriteMasterKey(nMasterKeyMaxID, kMasterKey))
+            {
+                pwalletdbEncryption->TxnAbort();
+                pwalletdbEncryption.reset();
+                mapMasterKeys.erase(nMasterKeyMaxID--);
+                LogPrintf("EncryptWallet() : could not write the master key\n");
+                return false;
+            }
         }
 
         if (!EncryptKeys(vMasterKey))
@@ -578,13 +742,18 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
             vchCryptedHDMnemonic = ct;
             if (fFileBacked)
             {
-                pwalletdbEncryption->WriteCryptedHDMnemonic(ct);
-                pwalletdbEncryption->EraseHDMnemonic();
+                if (!pwalletdbEncryption->WriteCryptedHDMnemonic(ct) || !pwalletdbEncryption->EraseHDMnemonic())
+                {
+                    pwalletdbEncryption->TxnAbort();
+                    exit(1); // keys are encrypted in memory only: die and let the user reload the unencrypted wallet
+                }
             }
         }
 
         // Encryption was introduced in version 0.4.0
         SetMinVersion(WalletFeature::FEATURE_WALLETCRYPT, pwalletdbEncryption.get(), true);
+        if (kMasterKey.nDerivationMethod == WALLET_DERIVATION_SCRYPT)
+            SetMinVersion(WalletFeature::FEATURE_SCRYPT_KDF, pwalletdbEncryption.get());
 
         if (fFileBacked)
         {
@@ -609,6 +778,147 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
     return true;
 }
 
+// Watch-only scripts: followed, never spent. They are kept apart from the keys so that nothing that picks coins to spend can
+// pick one of these (IsMine stays false for them).
+// Check what the wallet holds: every private key has to produce the public key it is filed under, and for an HD wallet every key
+// derived so far has to be there. Nothing is changed. A locked wallet cannot be checked: the caller says so.
+bool CWallet::VerifyKeys(int& nKeysChecked, int& nHDChecked, std::vector<std::string>& vProblems)
+{
+    LOCK2(cs_main, cs_wallet);
+    nKeysChecked = 0;
+    nHDChecked = 0;
+    if (IsLocked())
+        return false;
+
+    std::set<CKeyID> setKeys;
+    GetKeys(setKeys);
+    for (const CKeyID& keyid : setKeys)
+    {
+        CKey key;
+        CPubKey pubkey;
+        if (!GetKey(keyid, key))
+        {
+            vProblems.push_back("the private key for " + CBitcoinAddress(keyid).ToString() + " cannot be read");
+            continue;
+        }
+        if (!GetPubKey(keyid, pubkey) || !pubkey.IsValid())
+        {
+            vProblems.push_back("no public key for " + CBitcoinAddress(keyid).ToString());
+            continue;
+        }
+        if (key.GetPubKey().GetID() != keyid || key.GetPubKey() != pubkey)
+            vProblems.push_back("the private key filed under " + CBitcoinAddress(keyid).ToString() + " belongs to a different public key");
+        nKeysChecked++;
+    }
+
+    if (fHDEnabled)
+    {
+        if (!fHDMasterLoaded)
+        {
+            vProblems.push_back("the HD seed is not available, so the HD keys could not be re-derived");
+        }
+        else
+        {
+            for (uint32_t i = 0; i < nHDExternalIndex; i++)
+            {
+                if (vProblems.size() >= 100)
+                {
+                    // enough to know the wallet is not right: not a list as long as the index, and not the time it takes to make it
+                    vProblems.push_back("more problems were found; the check stopped after 100");
+                    break;
+                }
+                CKey key;
+                if (!DeriveHDChild(hdMasterKey, i, key))
+                {
+                    vProblems.push_back(strprintf("HD key %u could not be derived", (unsigned)i));
+                    continue;
+                }
+                if (!HaveKey(key.GetPubKey().GetID()))
+                    vProblems.push_back(strprintf("HD key %u (%s) is missing from the wallet", (unsigned)i, CBitcoinAddress(key.GetPubKey().GetID()).ToString().c_str()));
+                nHDChecked++;
+            }
+        }
+    }
+    return true;
+}
+
+bool CWallet::AddWatchOnly(const CScript& script)
+{
+    LOCK(cs_wallet);
+    if (::IsMine(*this, script))
+        return false;   // the wallet holds the key: it is not watch-only
+    const bool fNew = setWatchOnly.insert(script).second;
+    if (fFileBacked && !CWalletDB(strWalletFile).WriteWatchOnly(script))
+    {
+        if (fNew)
+            setWatchOnly.erase(script);     // not saved: not kept in memory either
+        return false;
+    }
+    MarkDirty();                            // what is counted changes
+    return true;
+}
+
+bool CWallet::AddWatchOnlyScripts(const std::vector<CScript>& vScripts)
+{
+    LOCK(cs_wallet);
+    for (const CScript& script : vScripts)
+        if (::IsMine(*this, script))
+            return false;
+    std::vector<CScript> vAdded;
+    for (const CScript& script : vScripts)
+    {
+        const bool fNew = setWatchOnly.insert(script).second;
+        if (fFileBacked && !CWalletDB(strWalletFile).WriteWatchOnly(script))
+        {
+            if (fNew)
+                setWatchOnly.erase(script);
+            for (const CScript& done : vAdded)
+            {
+                setWatchOnly.erase(done);
+                if (fFileBacked)
+                    CWalletDB(strWalletFile).EraseWatchOnly(done);
+            }
+            return false;
+        }
+        if (fNew)
+            vAdded.push_back(script);
+    }
+    MarkDirty();
+    return true;
+}
+
+bool CWallet::IsWatchOnlyTx(const CTransaction& tx) const
+{
+    LOCK(cs_wallet);
+    for (const CTxOut& txout : tx.vout)
+        if (IsWatchOnly(txout))
+            return true;
+    // one that spends a watch-only coin: it has to be kept to know the coin is gone
+    for (const CTxIn& txin : tx.vin)
+    {
+        auto mi = mapWallet.find(txin.prevout.hash);
+        if (mi != mapWallet.end() && txin.prevout.n < (*mi).second.vout.size() && IsWatchOnly((*mi).second.vout[txin.prevout.n]))
+            return true;
+    }
+    return false;
+}
+
+int64 CWallet::GetWatchOnlyBalance(int nMinDepth) const
+{
+    int64 nTotal = 0;
+    LOCK2(cs_main, cs_wallet);
+    for (const auto& item : mapWallet)
+    {
+        const CWalletTx& wtx = item.second;
+        if (!wtx.IsFinal() || wtx.GetBlocksToMaturity() > 0 || wtx.GetDepthInMainChain() < nMinDepth)
+            continue;
+        for (unsigned int i = 0; i < wtx.vout.size(); i++)
+            if (IsWatchOnly(wtx.vout[i]) && !wtx.IsSpent(i))
+                nTotal += wtx.vout[i].nValue;
+    }
+    return nTotal;
+}
+
 void CWallet::WalletUpdateSpent(const CTransaction &tx)
 {
     // Anytime a signature is successfully verified, it's proof the outpoint is spent.
@@ -622,7 +932,7 @@ void CWallet::WalletUpdateSpent(const CTransaction &tx)
             if (mi != mapWallet.end())
             {
                 CWalletTx& wtx = (*mi).second;
-                if (!wtx.IsSpent(txin.prevout.n) && IsMine(wtx.vout[txin.prevout.n]))
+                if (!wtx.IsSpent(txin.prevout.n) && (IsMine(wtx.vout[txin.prevout.n]) || IsWatchOnly(wtx.vout[txin.prevout.n])))
                 {
                     LogPrintf("WalletUpdateSpent found spent coin %sbc %s\n", FormatMoney(wtx.GetCredit()).c_str(), wtx.GetHash().ToString().c_str());
                     wtx.MarkSpent(txin.prevout.n);
@@ -686,6 +996,27 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
         if (fInsertedNew || fUpdated)
             if (!wtx.WriteToDisk())
                 return false;
+
+        // -walletnotify: tell the operator's command about a transaction that is new to the wallet or has changed (it
+        // confirmed, say). %s is the transaction id, which is hex, so nothing a peer sent reaches the shell.
+        if (fInsertedNew || fUpdated)
+        {
+            std::string strCmd = GetArg("-walletnotify", "");
+            if (!strCmd.empty())
+            {
+                boost::replace_all(strCmd, "%s", hash.GetHex());
+                // a rescan can start thousands of these at once: running out of threads must not throw into AddToWallet's callers
+                try
+                {
+                    std::thread t(runCommand, strCmd);
+                    t.detach();
+                }
+                catch (const std::system_error& e)
+                {
+                    LogPrintf("-walletnotify: could not start the command for %s: %s\n", hash.ToString().c_str(), e.what());
+                }
+            }
+        }
 #ifndef QT_GUI
         // If default receiving address gets used, replace it with a new one
         CScript scriptDefaultKey;
@@ -732,7 +1063,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pbl
             if (fFileBacked)
                 CWalletDB(strWalletFile).EraseAbandoned(hash);
         }
-        if (fExisted || IsMine(tx) || IsFromMe(tx))
+        if (fExisted || IsMine(tx) || IsFromMe(tx) || IsWatchOnlyTx(tx))
         {
             CWalletTx wtx(this,tx);
             // Get merkle branch if transaction was found in a block
@@ -827,6 +1158,22 @@ bool CWallet::AbandonTransaction(const uint256& hashTx, std::string& strError)
         NotifyTransactionChanged(this, hash, ChangeType::CT_DELETED);
     }
     return true;
+}
+
+// The pool took these out for a replacement that pays more (another party's, or a copy of this wallet's): the wallet stops counting
+// them, as for an abandoned transaction, or their change would stay in the balance, their coins would stay spent, and they would be
+// sent again (and, put back into the pool without its fee checks, would push the replacement out). One that is in a block is left.
+void CWallet::TransactionsReplaced(const std::set<uint256>& setReplaced)
+{
+    LOCK(cs_wallet);
+    for (const uint256& hash : setReplaced)
+    {
+        if (!mapWallet.count(hash))
+            continue;
+        std::string strError;
+        if (!AbandonTransaction(hash, strError))
+            LogPrintf("CWallet::TransactionsReplaced() : %s kept: %s\n", hash.ToString().substr(0,10).c_str(), strError.c_str());
+    }
 }
 
 bool CWallet::EraseFromWallet(uint256 hash)
@@ -1041,8 +1388,11 @@ void CWalletTx::AddSupportingTransactions(CTxDB& txdb)
             LOCK(pwallet->cs_wallet);
             map<uint256, const CMerkleTx*> mapWalletPrev;
             set<uint256> setAlreadyDone;
-            for (const auto& hash : vWorkQueue)
+            // by index, and a copy of the hash: the queue grows below, and a push_back that reallocates it leaves a range-for iterator (and a
+            // reference to an element) pointing at freed memory
+            for (size_t iQueue = 0; iQueue < vWorkQueue.size(); iQueue++)
             {
+                const uint256 hash = vWorkQueue[iQueue];
                 if (setAlreadyDone.count(hash))
                     continue;
                 setAlreadyDone.insert(hash);
@@ -1145,7 +1495,7 @@ void CWallet::ReacceptWalletTransactions()
                 // Update fSpent if a tx got spent somewhere else by a copy of wallet.dat
                 if (txindex.vSpent.size() != wtx.vout.size())
                 {
-                    LogPrintf("ERROR: ReacceptWalletTransactions() : txindex.vSpent.size() %d != wtx.vout.size() %d\n", txindex.vSpent.size(), wtx.vout.size());
+                    LogPrintf("ERROR: ReacceptWalletTransactions() : txindex.vSpent.size() %d != wtx.vout.size() %d\n", (int)txindex.vSpent.size(), (int)wtx.vout.size());
                     continue;
                 }
                 for (unsigned int i = 0; i < txindex.vSpent.size(); i++)
@@ -1238,6 +1588,11 @@ void CWallet::ResendWalletTransactions()
         for (std::pair<const uint256, CWalletTx>& item : mapWallet)
         {
             CWalletTx& wtx = item.second;
+            // As before for everything else (an unconfirmed payment received is announced again too); the one exception is a transaction that
+            // touches a watched address and that we did not send: announcing it would tell the network which addresses this wallet follows
+            // (one we sent is still ours to announce, whatever it pays).
+            if (!wtx.IsFromMe() && IsWatchOnlyTx(wtx))
+                continue;
             // Don't rebroadcast until it's had plenty of time that
             // it should have gotten in already by now.
             if (nTimeBestReceived - static_cast<int64>(wtx.nTimeReceived) > 5 * 60)
@@ -1308,6 +1663,53 @@ int64 CWallet::GetImmatureBalance() const
     return nTotal;
 }
 
+std::set<uint256> CWallet::GetConflicts(const CWalletTx& wtx) const
+{
+    std::set<uint256> result;
+    // every coinbase has the same null prevout: they never conflict with each other, nor with anything else
+    if (wtx.IsCoinBase())
+        return result;
+    LOCK(cs_wallet);
+    const uint256 hash = wtx.GetHash();
+    for (const auto& item : mapWallet)
+    {
+        if (item.first == hash)
+            continue;
+        if (item.second.IsCoinBase())
+            continue;
+        for (const CTxIn& other : item.second.vin)
+        {
+            bool fShared = false;
+            for (const CTxIn& mine : wtx.vin)
+                if (mine.prevout == other.prevout)
+                {
+                    fShared = true;
+                    break;
+                }
+            if (fShared)
+            {
+                result.insert(item.first);
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+bool CWallet::IsConflicted(const CWalletTx& wtx) const
+{
+    if (wtx.IsCoinBase() || wtx.GetDepthInMainChain() >= 1)
+        return false;
+    LOCK(cs_wallet);
+    for (const uint256& hashOther : GetConflicts(wtx))
+    {
+        auto it = mapWallet.find(hashOther);
+        if (it != mapWallet.end() && it->second.GetDepthInMainChain() >= 1)
+            return true;
+    }
+    return false;
+}
+
 // populate vCoins with vector of spendable COutputs
 void CWallet::AvailableCoins(vector<COutput>& vCoins, bool fOnlyConfirmed, const CCoinControl* coinControl) const
 {
@@ -1373,6 +1775,8 @@ static void ApproximateBestSubset(vector<pair<int64, pair<const CWalletTx*,unsig
                                   vector<char>& vfBest, int64& nBest, int iterations = 1000)
 {
     vector<char> vfIncluded;
+    // one draw from the system RNG per call, not one per coin per pass: this runs up to 1000 times over every coin, under cs_main
+    std::mt19937 rng{static_cast<std::mt19937::result_type>(GetRandInt(std::numeric_limits<int>::max()))};
 
     vfBest.assign(vValue.size(), true);
     nBest = nTotalLower;
@@ -1386,7 +1790,7 @@ static void ApproximateBestSubset(vector<pair<int64, pair<const CWalletTx*,unsig
         {
             for (unsigned int i = 0; i < vValue.size(); i++)
             {
-                if (nPass == 0 ? rand() % 2 : !vfIncluded[i])
+                if (nPass == 0 ? (rng() & 1) : !vfIncluded[i])
                 {
                     nTotal += vValue[i].first;
                     vfIncluded[i] = true;
@@ -1542,9 +1946,13 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64> >& vecSend, CW
     int64 nValue = 0;
     for (const std::pair<CScript, int64>& s : vecSend)
     {
-        if (nValue < 0)
+        // Every amount, and every running total, must be a possible amount of money: a signed sum that wraps is
+        // undefined behaviour, and a negative one used to be noticed only by looking at the total afterwards
+        if (s.second < 0 || !MoneyRange(s.second))
             return false;
         nValue += s.second;
+        if (!MoneyRange(nValue))
+            return false;
     }
     if (vecSend.empty() || nValue < 0)
         return false;
@@ -1615,8 +2023,10 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64> >& vecSend, CW
                         scriptChange.SetDestination(vchPubKey.GetID());
                     }
 
-                    // Insert change txn at random position:
-                    auto position = wtxNew.vout.begin()+GetRandInt(wtxNew.vout.size());
+                    // Insert change txn at random position, the last one included: GetRandInt(n) is 0..n-1, so
+                    // with n outputs there are n+1 places. (With one recipient the change used to be always
+                    // output 0, which made every send of this wallet easy to read off the chain.)
+                    auto position = wtxNew.vout.begin()+GetRandInt(wtxNew.vout.size() + 1);
                     wtxNew.vout.insert(position, CTxOut(nChange, scriptChange));
                 }
                 else
@@ -1625,6 +2035,10 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64> >& vecSend, CW
                 // Fill vin
                 for (const std::pair<const CWalletTx*,unsigned int>& coin : setCoins)
                     wtxNew.vin.emplace_back(coin.first->GetHash(),coin.second);
+                // -walletrbf: say that the transaction may be replaced by one that pays more (BIP 125), so bumpfee can
+                if (GetBoolArg("-walletrbf", false))
+                    for (CTxIn& txin : wtxNew.vin)
+                        txin.nSequence = 0xfffffffd;
 
                 // Sign
                 int nIn = 0;
@@ -1646,6 +2060,11 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64> >& vecSend, CW
                 {
                     nFeeRet = max(nPayFee, nMinFee);
                     continue;
+                }
+                if (nFeeRet > nMaxTxFee)
+                {
+                    LogPrintf("CreateTransaction() : the fee of %s is over -maxtxfee (%s)\n", FormatMoney(nFeeRet).c_str(), FormatMoney(nMaxTxFee).c_str());
+                    return false;
                 }
 
                 // Fill vtxPrev by copying from previous transactions vtxPrev
@@ -1671,6 +2090,21 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
 {
     {
         LOCK2(cs_main, cs_wallet);
+
+        // Ask the mempool first, without storing anything: a transaction it would refuse must not leave the wallet with its
+        // coins marked spent and nothing on the network. (Before, the coins were marked and the refusal came after.)
+        {
+            CTxDB txdb("r");
+            CTxAcceptCheck check;
+            check.fTestOnly = true;
+            bool fMissingInputs = false;
+            if (!wtxNew.CTransaction::AcceptToMemoryPool(txdb, true, &fMissingInputs, &check))
+            {
+                LogPrintf("CommitTransaction() : the transaction was refused before it was recorded: %s%s\n", check.strReject.c_str(), fMissingInputs ? " (missing inputs)" : "");
+                return false;
+            }
+        }
+
         LogPrintf("CommitTransaction:\n%s", wtxNew.ToString().c_str());
         {
             // This is only to keep the database open to defeat the auto-flush for the
@@ -1731,7 +2165,9 @@ string CWallet::SendMoney(CScript scriptPubKey, int64 nValue, CWalletTx& wtxNew,
     if (!CreateTransaction(scriptPubKey, nValue, wtxNew, reservekey, nFeeRequired))
     {
         string strError;
-        if (nValue + nFeeRequired > GetBalance())
+        if (nFeeRequired > nMaxTxFee)
+            strError = strprintf(_("Error: The fee for this transaction, %s, is more than -maxtxfee (%s). Send less in one transaction, or raise -maxtxfee.  "), FormatMoney(nFeeRequired).c_str(), FormatMoney(nMaxTxFee).c_str());
+        else if (nValue + nFeeRequired > GetBalance())
             strError = strprintf(_("Error: This transaction requires a transaction fee of at least %s because of its amount, complexity, or use of recently received funds  "), FormatMoney(nFeeRequired).c_str());
         else
             strError = _("Error: Transaction creation failed  ");
@@ -1790,7 +2226,34 @@ int CWallet::LoadWallet(bool& fFirstRunRet)
         return nLoadWalletRet;
     fFirstRunRet = !vchDefaultKey.IsValid();
 
-    CreateThread(ThreadFlushWalletDB, &strWalletFile);
+    // HD wallets made by 4.5 to 4.8 carry the old, too low minimum version: raise it, so releases before HD refuse
+    // to open them from now on
+    if (IsHDEnabled())
+    {
+        if (GetBoolArg("-walletcompat", false))
+        {
+            // Put the old number back, so that an older release can open the wallet (the gate cannot otherwise be undone)
+            // but never below what a scrypt passphrase needs: an older release would open the wallet and then call the right
+            // passphrase incorrect
+            int nCompat = static_cast<int>(WalletFeature::FEATURE_HD_LEGACY);
+            for (const MasterKeyMap::value_type& pMasterKey : mapMasterKeys)
+                if (pMasterKey.second.nDerivationMethod == WALLET_DERIVATION_SCRYPT)
+                    nCompat = std::max(nCompat, static_cast<int>(WalletFeature::FEATURE_SCRYPT_KDF));
+            if (nWalletVersion > nCompat)
+            {
+                nWalletVersion = nCompat;
+                if (fFileBacked)
+                    CWalletDB(strWalletFile).WriteMinVersion(nWalletVersion);
+            }
+            LogPrintf("-walletcompat: the wallet's minimum version is %d; releases from before HD wallets will open it and ignore the HD seed\n", nWalletVersion);
+        }
+        else
+            SetMinVersion(WalletFeature::FEATURE_HD);
+    }
+
+    nWalletThreadsRunning++;
+    if (!CreateThread(ThreadFlushWalletDB, &strWalletFile))
+        nWalletThreadsRunning--;
     return DB_LOAD_OK;
 }
 
@@ -1822,7 +2285,7 @@ void CWallet::PrintWallet(const CBlock& block)
         if (mapWallet.count(block.vtx[0].GetHash()))
         {
             CWalletTx& wtx = mapWallet[block.vtx[0].GetHash()];
-            LogPrintf("    mine:  %d  %d  %d", wtx.GetDepthInMainChain(), wtx.GetBlocksToMaturity(), wtx.GetCredit());
+            LogPrintf("    mine:  %d  %d  %" PRI64d "", wtx.GetDepthInMainChain(), wtx.GetBlocksToMaturity(), wtx.GetCredit());
         }
     }
     LogPrintf("\n");
@@ -1865,6 +2328,96 @@ bool GetWalletFile(CWallet* pwallet, string &strWalletFileOut)
 // Mark old keypool keys as used,
 // and generate all new keys
 //
+bool CWallet::RestoreHDKeys(unsigned int nGap, int& nUsedRet, std::string& strError)
+{
+    LOCK2(cs_main, cs_wallet);
+    if (!IsHDSeedAvailable() || IsLocked())
+    {
+        strError = "The HD seed is not available (unlock the wallet first)";
+        return false;
+    }
+    nGap = std::max(1u, nGap);
+
+    // keys 0 .. nDerived-1 are in the key store; mapIndex says which index each one is
+    unsigned int nDerived = 0;
+    std::map<CKeyID, unsigned int> mapIndex;
+    auto DeriveTo = [&](unsigned int nTo) {
+        for (; nDerived < nTo; nDerived++)
+        {
+            CKey key;
+            if (!DeriveHDChild(hdMasterKey, nDerived, key))
+                return false;
+            const CKeyID keyid = key.GetPubKey().GetID();
+            // a key that is already here (an earlier restore of the same phrase, or the key pool) is not an error
+            const std::string strPath = strprintf("m/44'/%u'/0'/0/%u", (unsigned)HD_COIN_TYPE, (unsigned)nDerived);
+            if (!HaveKey(keyid))
+            {
+                // a restored key may already have years of history: its birth is unknown (0), not today (which would start a later
+                // backup's rescan at today and miss everything before it). It is a new key here, so its metadata is new too.
+                CKeyMetadata meta(0);
+                meta.strHDKeypath = strPath;
+                if (!AddKeyWithMetadata(key, meta))
+                    return false;
+            }
+            else
+            {
+                // a key the wallet has keeps its creation time; it only gets the path if it had none
+                auto itMeta = mapKeyMetadata.find(keyid);
+                if (itMeta != mapKeyMetadata.end() && itMeta->second.strHDKeypath.empty())
+                {
+                    CKeyMetadata meta = itMeta->second;
+                    meta.strHDKeypath = strPath;
+                    SetKeyMetadata(key.GetPubKey(), meta);
+                }
+            }
+            mapIndex[keyid] = nDerived;
+        }
+        return true;
+    };
+
+    // Look for the last key that has been paid. Each round derives nGap keys past the last one found and rescans; it ends
+    // when a round finds nothing further.
+    int nHighest = -1;
+    while (true)
+    {
+        if (!DeriveTo(static_cast<unsigned int>(nHighest + 1) + nGap))
+        {
+            strError = "Could not derive the HD keys";
+            return false;
+        }
+        ScanForWalletTransactions(pindexGenesisBlock, true);
+
+        int nFound = nHighest;
+        for (const auto& item : mapWallet)
+            for (const CTxOut& txout : item.second.vout)
+            {
+                CTxDestination dest;
+                if (!ExtractDestination(txout.scriptPubKey, dest))
+                    continue;
+                const CKeyID* pkeyid = std::get_if<CKeyID>(&dest);
+                auto it = pkeyid ? mapIndex.find(*pkeyid) : mapIndex.end();
+                if (it != mapIndex.end())
+                    nFound = std::max(nFound, static_cast<int>(it->second));
+            }
+        if (nFound == nHighest)
+            break;
+        nHighest = nFound;
+        if (nDerived > 1000000)       // a runaway guard: a million keys is not a wallet
+            break;
+    }
+
+    // The next address is the first one never used. (The keys before it stay in the key store: coins sent to any of them
+    // are the wallet's.)
+    // (Never lower it: restoring the phrase the wallet already uses must not hand out addresses it has given out before,
+    // and those are not on the chain yet.)
+    nHDExternalIndex = std::max(nHDExternalIndex, static_cast<uint32_t>(nHighest + 1));
+    if (fFileBacked)
+        CWalletDB(strWalletFile).WriteHDChain(nHDExternalIndex);
+    nUsedRet = nHighest + 1;
+    ReacceptWalletTransactions();
+    return true;
+}
+
 bool CWallet::NewKeyPool()
 {
     {
@@ -1889,6 +2442,32 @@ bool CWallet::NewKeyPool()
     return true;
 }
 
+bool CWallet::Lock()
+{
+    LOCK(cs_wallet);
+    if (!CCryptoKeyStore::Lock())
+        return false;
+    WipeHDSecrets();
+    return true;
+}
+
+void CWallet::WipeHDSecrets()
+{
+    LOCK(cs_wallet);
+    // Only when the encrypted copy of the phrase exists to bring it back at the next unlock
+    if (vchCryptedHDMnemonic.empty())
+        return;
+    if (!strHDMnemonic.empty())
+        OPENSSL_cleanse(&strHDMnemonic[0], strHDMnemonic.size());
+    strHDMnemonic.clear();
+    strHDMnemonic.shrink_to_fit();
+    // CKey assignment (EC_KEY_copy) keeps the private scalar of a key it is given none for: free it explicitly
+    hdMasterKey.key.Reset();
+    OPENSSL_cleanse(hdMasterKey.vchChainCode, sizeof(hdMasterKey.vchChainCode));
+    hdMasterKey = CExtKey();
+    fHDMasterLoaded = false;
+}
+
 bool CWallet::TopUpKeyPool()
 {
     {
@@ -1909,7 +2488,7 @@ bool CWallet::TopUpKeyPool()
             if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
                 throw runtime_error("TopUpKeyPool() : writing generated key failed");
             setKeyPool.insert(nEnd);
-            LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, setKeyPool.size());
+            LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, (int)setKeyPool.size());
         }
     }
     return true;

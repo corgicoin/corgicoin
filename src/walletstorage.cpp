@@ -33,7 +33,15 @@ public:
     {
     public:
         BerkeleyCursor(CBerkeleyWalletStorage& dbIn, Dbc* pcursorIn) : db(dbIn), pcursor(pcursorIn) {}
-        ~BerkeleyCursor() override { if (pcursor) pcursor->close(); }
+        // The environment throws DbException (DB_CXX_NO_EXCEPTIONS is not set): a throw from a destructor that runs while another
+        // exception unwinds would call std::terminate
+        ~BerkeleyCursor() override
+        {
+            if (!pcursor)
+                return;
+            try { pcursor->close(); }
+            catch (...) { LogPrintf("wallet storage: closing a cursor failed\n"); }
+        }
 
         Result Seek(CDataStream& ssKey, CDataStream& ssValue) override { return Get(ssKey, ssValue, DB_SET_RANGE); }
         Result Next(CDataStream& ssKey, CDataStream& ssValue) override { return Get(ssKey, ssValue, DB_NEXT); }
@@ -98,11 +106,20 @@ bool BackupBerkeleyWallet(const std::string& strFile, const std::string& strDest
                 if (std::filesystem::is_directory(pathDest))
                     pathDest /= strFile;
 
+                // Copy beside the destination and move it into place when complete and the same size as the
+                // source: a failure part way (disk full, a network share) must not destroy the previous backup
+                const std::filesystem::path pathTmp = pathDest.string() + ".tmp";
                 try {
-                    std::filesystem::copy_file(pathSrc, pathDest, std::filesystem::copy_options::overwrite_existing);
+                    std::filesystem::copy_file(pathSrc, pathTmp, std::filesystem::copy_options::overwrite_existing);
+                    if (std::filesystem::file_size(pathTmp) != std::filesystem::file_size(pathSrc))
+                        throw std::filesystem::filesystem_error("copy is not the size of the original",
+                                                                pathTmp, std::make_error_code(std::errc::io_error));
+                    std::filesystem::rename(pathTmp, pathDest);
                     LogPrintf("copied %s to %s\n", strFile.c_str(), pathDest.string().c_str());
                     return true;
                 } catch(const std::filesystem::filesystem_error &e) {
+                    std::error_code ecRemove;
+                    std::filesystem::remove(pathTmp, ecRemove);
                     LogPrintf("error copying %s to %s - %s\n", strFile.c_str(), pathDest.string().c_str(), e.what());
                     return false;
                 }

@@ -11,6 +11,7 @@
 #include "corgicoinrpc.h"
 #include "net.h"
 #include "init.h"
+#include "coins.h"
 #include "util.h"
 #include "main.h"
 #include "ui_interface.h"
@@ -18,6 +19,7 @@
 #include "compat_boost.h"
 #include "logging.h"
 #include "zmqnotify.h"
+#include <cstdlib>
 #include <filesystem>
 #include <boost/interprocess/sync/file_lock.hpp>
 
@@ -82,10 +84,16 @@ void Shutdown(void* parg)
     if (fFirstThread)
     {
         fShutdown = true;
+        DeleteRPCCookie();
         nTransactionsUpdated++;
         bitdb.Flush(false);
         StopNode();
         ZMQShutdown();
+        // the wallet threads that StopNode does not count (flush, key pool top-up, relock timer) must be gone before the
+        // wallet is freed and exit() destroys the mutexes they lock
+        while (nWalletThreadsRunning > 0)
+            Sleep(20);
+        CoinsShutdown();
         bitdb.Flush(true);
         std::filesystem::remove(GetPidFile());
         UnregisterWallet(pwalletMain.get());
@@ -96,7 +104,11 @@ void Shutdown(void* parg)
         fExit = true;
 #ifndef QT_GUI
         // ensure non UI client get's exited here, but let Bitcoin-Qt reach return 0; in bitcoin.cpp
-        exit(0);
+        // _Exit, not exit: everything that has to reach the disk is flushed and closed above, and exit() would run the static
+        // destructors while threads that StopNode does not count (the external IP lookup, a late log line) may still lock the
+        // mutexes being destroyed: an intermittent abort at exit ("mutex lock failed", status -6)
+        fflush(nullptr);
+        std::_Exit(0);
 #endif
     }
     else
@@ -249,10 +261,14 @@ bool AppInit(int argc, char* argv[])
 
         fRet = AppInit2();
     }
+    // (Continue: PrintException rethrows, and an exception that leaves main aborts the process instead of letting Shutdown flush
+    // and close what init opened. A damaged blkindex.dat makes the database open throw.)
     catch (std::exception& e) {
-        PrintException(&e, "AppInit()");
+        PrintExceptionContinue(&e, "AppInit()");
+        fRet = false;
     } catch (...) {
-        PrintException(nullptr, "AppInit()");
+        PrintExceptionContinue(nullptr, "AppInit()");
+        fRet = false;
     }
     if (!fRet)
         Shutdown(nullptr);
@@ -311,6 +327,7 @@ std::string HelpMessage()
         "  -gen=0                 " + _("Don't generate coins") + "\n" +
         "  -datadir=<dir>         " + _("Specify data directory") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 25)") + "\n" +
+        "  -dbmaxlocks=<n>        " + _("Set the Berkeley DB lock table size, which bounds how big a block or reorganisation can be (default: 537000)") + "\n" +
         "  -dblogsize=<n>         " + _("Set database disk log size in megabytes (default: 100)") + "\n" +
         "  -timeout=<n>           " + _("Specify connection timeout (in milliseconds)") + "\n" +
         "  -proxy=<ip:port>       " + _("Connect through socks proxy") + "\n" +
@@ -318,7 +335,7 @@ std::string HelpMessage()
         "  -tor=<ip:port>         " + _("Use proxy to reach tor hidden services (default: same as -proxy)") + "\n"
         "  -dns                   " + _("Allow DNS lookups for -addnode, -seednode and -connect") + "\n" +
         "  -port=<port>           " + _("Listen for connections on <port> (default: 62556 or testnet: 64556)") + "\n" +
-        "  -maxconnections=<n>    " + _("Maintain at most <n> connections to peers (default: 125)") + "\n" +
+        "  -maxconnections=<n>    " + _("Maintain at most <n> connections to peers (default: 125; at most about 870 where select() is used)") + "\n" +
         "  -addnode=<ip>          " + _("Add a node to connect to and attempt to keep the connection open") + "\n" +
         "  -connect=<ip>          " + _("Connect only to the specified node(s)") + "\n" +
         "  -seednode=<ip>         " + _("Connect to a node to retrieve peer addresses, and disconnect") + "\n" +
@@ -354,17 +371,42 @@ std::string HelpMessage()
         "  -debug                 " + _("Output extra debugging information. Implies all other -debug* options") + "\n" +
         "  -debugnet              " + _("Output extra network debugging information") + "\n" +
         "  -logtimestamps         " + _("Prepend debug output with timestamp") + "\n" +
+        "  -logformat=<fmt>       " + _("debug.log line format: text (default) or json (one object per line, with time and msg)") + "\n" +
+        "  -logips=<0|1>          " + _("Write peers' public IPv4 addresses to the log; 0 replaces them by [ip], keeping private and loopback ones. IPv6 and onion addresses are always written (default: 1)") + "\n" +
         "  -printtoconsole        " + _("Send trace/debug info to console instead of debug.log file") + "\n" +
 #ifdef WIN32
         "  -printtodebugger       " + _("Send trace/debug info to debugger") + "\n" +
 #endif
+        "  -anchors=<0|1>         " + _("Keep up to two outbound peers across a restart (anchors.dat) and connect to them first (default: 1, 0 on regtest)") + "\n" +
         "  -rpcuser=<user>        " + _("Username for JSON-RPC connections") + "\n" +
         "  -rpcpassword=<pw>      " + _("Password for JSON-RPC connections") + "\n" +
+        "  -rpcauth=<u>:<salt>$<hash> " + _("A login for JSON-RPC that holds no password: <hash> is the hex of HMAC-SHA256 of the password with <salt> as key (contrib/rpcauth.py makes the line). May be given more than once") + "\n" +
+        "  -norpccookie           " + _("Without -rpcuser and -rpcpassword, refuse to serve RPC instead of making a cookie file (<datadir>/.cookie) the client reads") + "\n" +
+        "  -rpcmaxauthfailures=<n> " + _("Refuse a client address for a minute after <n> failed logins (default: 20)") + "\n" +
         "  -rpcport=<port>        " + _("Listen for JSON-RPC connections on <port> (default: 62555)") + "\n" +
         "  -rpcallowip=<ip>       " + _("Allow JSON-RPC connections from specified IP address") + "\n" +
+        "  -rpcservertimeout=<n>  " + _("Close a JSON-RPC connection that makes no progress for <n> seconds (default: 30)") + "\n" +
+        "  -rpcmaxbody=<n>        " + _("Largest JSON-RPC request body accepted, in bytes (default: 8388608)") + "\n" +
+        "  -rpcmaxconnections=<n> " + _("Most JSON-RPC connections served at once; more get HTTP 503 (default: 64)") + "\n" +
+        "  -rpcbind=<ip>          " + _("Listen for JSON-RPC connections on this address only (repeatable; default: loopback, or every interface if -rpcallowip is set)") + "\n" +
         "  -rpcconnect=<ip>       " + _("Send commands to node running on <ip> (default: 127.0.0.1)") + "\n" +
+        "  -walletnotify=<cmd>    " + _("Execute command when a wallet transaction is new or changes (%s in cmd is replaced by the transaction id)") + "\n" +
+        "  -blockmaxsize=<n>      " + _("Largest block, in bytes, this node makes (default: the most it may, 500000)") + "\n" +
+        "  -blockprioritysize=<n> " + _("Bytes of each block it fills with the highest-priority (old, large-valued) transactions before it goes by fee per byte (default: 27000)") + "\n" +
+        "  -maxinboundpergroup=<n> " + _("Accept at most n inbound connections from one network group (the /16 of an IPv4 address); 0: no limit (default: 0)") + "\n" +
+        "  -minimumchainwork=<hex> " + _("A chain with less total work than this (as chainwork in getblockchaininfo) is never taken for a finished sync (default: the work of mainnet block 80000; none on testnet and regtest; 0 turns it off, see doc/minimum-chain-work.md)") + "\n" +
+        "  -maxreorgdepth=<n>     " + _("Never take a chain with more work that would remove more than <n> blocks from this node's chain (default: 0, no limit). A node that sets it stays on its own chain when a longer one forks further back, which protects against a deep reorganisation by someone with rented hash power but splits it from the network if that chain is the honest one; see doc/reorg-depth.md") + "\n" +
+        "  -maxuploadtarget=<MiB> " + _("Try to keep what the node sends in 24 hours under this many MiB: past 90% it stops serving blocks a week older than the tip (and lets the peers that ask go); new blocks are always sent (default: 0, no limit)") + "\n" +
+        "  -feefilter=<n>         " + _("Ask peers (protocol 70013) not to announce transactions that pay less than n satoshi per kB; 0 asks nothing (default: 0)") + "\n" +
+        "  -coinsvalidate         " + _("Check the inputs of a block against the unspent-output database (chainstate) instead of reading the transactions they spend from the block files (regtest only in this release, default: 0; the database is checked against the index either way, see gettxoutsetinfo)") + "\n" +
+        "  -mempoolreplacement    " + _("Let a transaction that pays more replace one in the pool that signalled it can be replaced (BIP 125, see doc/replace-by-fee.md; wallets report bip125-replaceable; default: 0 in this release)") + "\n" +
+        "  -walletrbf             " + _("Send the wallet's transactions as replaceable, so that bumpfee can raise their fee (default: 0)") + "\n" +
+        "  -headersfirst          " + _("Download the block headers first, check them, then fetch the blocks from several peers at once (default: 0, the old one-peer getblocks sync)") + "\n" +
+        "  -headersynctimeout=<n> " + _("Seconds a peer may take to answer a request for headers before it is dropped and the others are synced with getblocks for a while (headers-first sync; default: 120)") + "\n" +
+        "  -blocktimeout=<n>      " + _("Seconds a peer may hold a requested block before it is dropped (headers-first sync; default: 120; below 1 means the default)") + "\n" +
         "  -blocknotify=<cmd>     " + _("Execute command when the best block changes (%s in cmd is replaced by block hash)") + "\n" +
         "  -standardsigs=<0|1>    " + _("Relay only transactions whose signatures are strict DER with a low S value (default: 0)") + "\n" +
+        "  -acceptnonstdtxn=<0|1> " + _("Relay and mine non-standard transactions (default: 0 on mainnet, 1 on testnet and regtest)") + "\n" +
         "  -zmqpubhashblock=<address> " + _("Publish the hash of each new best block on a ZeroMQ socket, e.g. tcp://127.0.0.1:28332") + "\n" +
         "  -zmqpubrawblock=<address>  " + _("Publish each new best block, serialized") + "\n" +
         "  -zmqpubhashtx=<address>    " + _("Publish the txid of each transaction entering the memory pool or a block") + "\n" +
@@ -373,6 +415,12 @@ std::string HelpMessage()
         "  -migratewallet         " + _("Convert wallet.dat (or -wallet=<file>) into a new SQLite wallet, -migrateto=<file> (default: wallet.sqlite), and exit. The old wallet is only read, from a copy; stop the node first") + "\n" +
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
+        "  -hdrestoregap=<n>      " + _("How many keys past the last used one sethdseed derives and looks for when restoring a phrase (default: 1000)") + "\n" +
+        "  -maxmempoolkb=<n>      " + _("Keep the transaction memory pool under <n> kB, dropping the lowest fee rate first (default: 100000)") + "\n" +
+        "  -mempoolexpiry=<n>     " + _("Drop transactions that have waited <n> hours in the memory pool (default: 72)") + "\n" +
+        "  -walletcompat          " + _("Record the old low minimum version in HD wallets so releases from before HD wallets can open them (they ignore the HD seed: use only on purpose)") + "\n" +
+        "  -walletkdf=scrypt      " + _("Derive the wallet passphrase key with scrypt (memory hard) when encrypting or changing the passphrase. Releases before 4.11 cannot open such a wallet; a wallet that has it keeps it (default: the older iterated hash)") + "\n" +
+        "  -maxtxfee=<amt>        " + _("Refuse to make a transaction that pays more than <amt> in fees (default: 10000)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-6, default: 1)") + "\n" +
@@ -473,15 +521,21 @@ bool AppInit2()
     // ********************************************************* Step 3: parameter-to-internal-flags
 
     // Initialize logging subsystem
-    InitLogging(GetArg("-debug", ""), GetBoolArg("-printtoconsole"), GetBoolArg("-logtimestamps"));
+    // a bare -debug is stored as "", which InitLogging reads as no categories: it means all of them
+    InitLogging(mapArgs.count("-debug") && mapArgs["-debug"].empty() ? std::string("1") : GetArg("-debug", ""),
+                GetBoolArg("-printtoconsole"), GetBoolArg("-logtimestamps"));
 
-    fDebug = GetBoolArg("-debug");
-
-    // -debug implies fDebug*
-    if (fDebug)
+    // InitLogging has set fDebug and fDebugNet from the -debug categories ("-debug=net" is a list of categories, not a
+    // boolean: reading it as one switched everything off again). A plain -debug (or -debug=1) turns on all of it, and
+    // -debugnet adds the network output.
+    const bool fDebugAll = GetBoolArg("-debug");
+    fDebug = fDebug || fDebugAll;
+    if (fDebugAll || GetBoolArg("-debugnet"))
         fDebugNet = true;
-    else
-        fDebugNet = GetBoolArg("-debugnet");
+
+    if (GetArg("-maxconnections", 125) > GetMaxConnections())
+        LogPrintf("-maxconnections reduced from %d to %d: select() cannot wait on more descriptors than that%s",
+                  static_cast<int>(GetArg("-maxconnections", 125)), GetMaxConnections(), "\n");
 
     bitdb.SetDetach(GetBoolArg("-detachdb", false));
 
@@ -503,6 +557,11 @@ bool AppInit2()
     fPrintToConsole = GetBoolArg("-printtoconsole");
     fPrintToDebugger = GetBoolArg("-printtodebugger");
     fLogTimestamps = GetBoolArg("-logtimestamps");
+    fLogIPs = GetBoolArg("-logips", true);
+    if (GetArg("-logformat", "text") == "json")
+        fLogJson = true;
+    else if (GetArg("-logformat", "text") != "text")
+        return InitError(_("-logformat must be text or json"));
 
     if (mapArgs.count("-timeout"))
     {
@@ -524,6 +583,39 @@ bool AppInit2()
             return InitError(strprintf(_("Invalid amount for -paytxfee=<amount>: '%s'"), mapArgs["-paytxfee"].c_str()));
         if (nTransactionFee > 25.0 * COIN)
             InitWarning(_("Warning: -paytxfee is set very high. This is the transaction fee you will pay if you send a transaction."));
+    }
+
+    if (mapArgs.count("-maxtxfee"))
+    {
+        int64 nMax = 0;
+        if (!ParseMoney(mapArgs["-maxtxfee"], nMax) || nMax <= 0)
+            return InitError(strprintf(_("Invalid amount for -maxtxfee=<amount>: '%s'"), mapArgs["-maxtxfee"].c_str()));
+        nMaxTxFee = nMax;
+        if (nTransactionFee > nMaxTxFee)
+            return InitError(_("-paytxfee is more than -maxtxfee. Lower one of them."));
+    }
+
+    if (mapArgs.count("-minimumchainwork"))
+    {
+        const std::string strWork = mapArgs["-minimumchainwork"];
+        if (strWork.empty() || strWork.size() > 64 || strWork.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+            return InitError(strprintf(_("Invalid -minimumchainwork=<hex>: '%s'"), strWork.c_str()));
+        bnMinimumChainWork.SetHex(strWork);
+    }
+    else if (!fTestNet && !fRegTest)
+    {
+        // Mainnet: a floor a few days behind the tip when it was set (block 80000, b9d09330ebf52c48015511933586fa4a01e50e401f6c5219bd9cf404f67e6674).
+        // A node whose best chain has less work than this never counts itself synced, so a chain someone makes up cheaply cannot make a new
+        // node think it has caught up. -minimumchainwork=0 turns it off. See doc/minimum-chain-work.md for how it is set and renewed.
+        bnMinimumChainWork.SetHex(MAINNET_MINIMUM_CHAIN_WORK);
+    }
+
+    if (mapArgs.count("-maxuploadtarget"))
+    {
+        const int64 nMiB = GetArg("-maxuploadtarget", 0);
+        if (nMiB < 0 || nMiB > 1000000)
+            return InitError(_("-maxuploadtarget must be a number of MiB per day, 0 for no limit"));
+        SetMaxUploadTarget((uint64)nMiB * 1024 * 1024);
     }
 
     if (mapArgs.count("-mininput"))
@@ -564,8 +656,8 @@ bool AppInit2()
     }
 #endif
 
-    if (!fDebug)
-        ShrinkDebugFile();
+    // With -debug the log is kept for looking through, so it is cut only when it is huge
+    ShrinkDebugFile(fDebug ? 1000ULL * 1000000 : 10 * 1000000);
     LogPrintf("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
     LogPrintf("CorgiCoin version %s (%s)\n", FormatFullVersion().c_str(), CLIENT_DATE.c_str());
 
@@ -715,6 +807,10 @@ bool AppInit2()
             strErrors << _("Error rolling back an invalidated block (see debug.log)") << "\n";
     }
 
+    // a block index that did not load is fatal: stop here, before the wallet, the network and RPC are started on top of it
+    if (!strErrors.str().empty())
+        return InitError(strErrors.str());
+
     // as LoadBlockIndex can take several minutes, it's possible the user
     // requested to kill corgicoin-qt during the last operation. If so, exit.
     // As the program has not fully started yet, Shutdown() is possibly overkill.
@@ -765,6 +861,23 @@ bool AppInit2()
         return InitError(strprintf(_("Invalid -wallet=<file>: '%s' is not a file name in the data directory"), strWalletFile.c_str()));
     if (!WalletStorageAvailable(strWalletFile))
         return InitError(strprintf(_("-wallet=%s is a SQLite wallet, and this build has no SQLite support (build with -DUSE_SQLITE=ON)"), strWalletFile.c_str()));
+    {
+        // A wallet rewrite keeps the original as wallet.dat.rewrite-orig until the new file is in place (and builds the new one
+        // as wallet.dat.rewrite). If the wallet file is missing but one of those is there, the process stopped in the
+        // middle of a rewrite: starting now would create a new, empty wallet.dat next to the real one, and the
+        // user would see an empty wallet. Stop and say where the wallet is.
+        const std::filesystem::path pathWallet = GetDataDir() / strWalletFile;
+        std::error_code ec;
+        if (!std::filesystem::exists(pathWallet, ec))
+            for (const char* pszSuffix : {".rewrite-orig", ".rewrite"})
+            {
+                const std::filesystem::path pathOther = pathWallet.string() + pszSuffix;
+                if (std::filesystem::exists(pathOther, ec))
+                    return InitError(strprintf(_("%s is missing, but %s exists: CorgiCoin stopped in the middle of rewriting the wallet. "
+                                                 "Your keys are in that file. Stop CorgiCoin, copy it to %s, and start again. "
+                                                 "(Not starting, so that a new empty wallet does not hide it.)"), strWalletFile.c_str(), pathOther.string().c_str(), strWalletFile.c_str()));
+            }
+    }
     pwalletMain = std::make_unique<CWallet>(strWalletFile);
     int nLoadWalletRet = pwalletMain->LoadWallet(fFirstRun);
     if (nLoadWalletRet != DB_LOAD_OK)
@@ -788,9 +901,9 @@ bool AppInit2()
         int nMaxVersion = GetArg("-upgradewallet", 0);
         if (nMaxVersion == 0) // the -upgradewallet without argument case
         {
-            LogPrintf("Performing wallet upgrade to %i\n", static_cast<int>(WalletFeature::FEATURE_LATEST));
+            LogPrintf("Performing wallet upgrade to %i\n", static_cast<int>(LatestWalletFeature()));
             nMaxVersion = CLIENT_VERSION;
-            pwalletMain->SetMinVersion(WalletFeature::FEATURE_LATEST); // permanently upgrade the wallet immediately
+            pwalletMain->SetMinVersion(LatestWalletFeature()); // permanently upgrade the wallet immediately
         }
         else
             LogPrintf("Allowing wallet upgrade up to %i\n", nMaxVersion);
@@ -814,6 +927,9 @@ bool AppInit2()
 
     LogPrintf("%s", strErrors.str().c_str());
     LogPrintf(" wallet      %15" PRI64d "ms\n", GetTimeMillis() - nStart);
+    // likewise a wallet that did not load properly: do not go on to start the node and RPC server with it
+    if (!strErrors.str().empty())
+        return InitError(strErrors.str());
 
     RegisterWallet(pwalletMain.get());
 
@@ -857,13 +973,17 @@ bool AppInit2()
     {
         CAddrDB adb;
         if (!adb.Read(addrman))
+        {
+            addrman.Clear();   // a read that failed part way leaves counts that do not match the tables
             LogPrintf("Invalid or missing peers.dat; recreating\n");
+        }
     }
 
     LogPrintf("Loaded %i addresses from peers.dat  %" PRI64d "ms\n",
            addrman.size(), GetTimeMillis() - nStart);
 
     LoadBanlist();
+    LoadAnchors();
 
     // ********************************************************* Step 10: start node
 
@@ -873,11 +993,11 @@ bool AppInit2()
     RandAddSeedPerfmon();
 
     //// debug print
-    LogPrintf("mapBlockIndex.size() = %d\n",   mapBlockIndex.size());
+    LogPrintf("mapBlockIndex.size() = %d\n",   (int)mapBlockIndex.size());
     LogPrintf("nBestHeight = %d\n",            nBestHeight);
-    LogPrintf("setKeyPool.size() = %d\n",      pwalletMain->setKeyPool.size());
-    LogPrintf("mapWallet.size() = %d\n",       pwalletMain->mapWallet.size());
-    LogPrintf("mapAddressBook.size() = %d\n",  pwalletMain->mapAddressBook.size());
+    LogPrintf("setKeyPool.size() = %d\n",      (int)pwalletMain->setKeyPool.size());
+    LogPrintf("mapWallet.size() = %d\n",       (int)pwalletMain->mapWallet.size());
+    LogPrintf("mapAddressBook.size() = %d\n",  (int)pwalletMain->mapAddressBook.size());
 
     {
         std::string strZMQError;
@@ -896,10 +1016,7 @@ bool AppInit2()
     uiInterface.InitMessage(_("Done loading"));
     LogPrintf("Done loading\n");
 
-    if (!strErrors.str().empty())
-        return InitError(strErrors.str());
-
-     // Add wallet transactions that aren't already in a block to mapTransactions
+    // Add wallet transactions that aren't already in a block to mapTransactions
     pwalletMain->ReacceptWalletTransactions();
 
 #if !defined(QT_GUI)
