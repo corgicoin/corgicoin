@@ -114,6 +114,7 @@ bool CDBEnv::Open(std::filesystem::path pathEnv_)
 
 void CDBEnv::CheckpointLSN(std::string strFile)
 {
+    SyncBlockFile();
     dbenv.txn_checkpoint(0, 0, 0);
     dbenv.lsn_reset(strFile.c_str(), 0);
 }
@@ -209,6 +210,7 @@ void CDB::Close()
     if (IsChainFile(strFile) && IsInitialBlockDownload())
         nMinutes = 5;
 
+    SyncBlockFile();
     bitdb.dbenv.txn_checkpoint(nMinutes ? GetArg("-dblogsize", 100)*1024 : 0, nMinutes, 0);
 
     {
@@ -398,6 +400,7 @@ void CDBEnv::Flush(bool fShutdown)
                 // Move log data to the dat file
                 CloseDb(strFile);
                 LogPrintf("%s checkpoint\n", strFile.c_str());
+                SyncBlockFile();
                 dbenv.txn_checkpoint(0, 0, 0);
                 if (!IsChainFile(strFile) || fDetachDB) {
                     LogPrintf("%s detach\n", strFile.c_str());
