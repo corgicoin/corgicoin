@@ -76,6 +76,14 @@ def script_for_address(addr: str):
 # RPC
 
 
+class RPCError(RuntimeError):
+    """The node answered with an error; .code is its JSON-RPC code."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
 class CorgiRPC:
     """Minimal JSON-RPC client. corgicoind returns HTTP 500 for application
     errors (Bitcoin-RPC convention), so parse the body before raising."""
@@ -94,7 +102,8 @@ class CorgiRPC:
         resp = self.session.post(self.url, json=payload, timeout=30)
         body = resp.json()
         if body.get("error"):
-            raise RuntimeError(f"RPC {method}: {body['error']}")
+            err = body["error"]
+            raise RPCError(f"RPC {method}: {err}", err.get("code") if isinstance(err, dict) else None)
         return body["result"]
 
 
@@ -210,6 +219,15 @@ class Indexer(threading.Thread):
         db.commit()
 
     def index_block(self, db: sqlite3.Connection, height: int):
+        # One block is one database transaction: an error part way through leaves nothing of it behind, and the next pass
+        # indexes the block again from the start.
+        try:
+            self._index_block(db, height)
+        except Exception:
+            db.rollback()
+            raise
+
+    def _index_block(self, db: sqlite3.Connection, height: int):
         bhash = self.rpc.call("getblockhash", height)
         blk = self.rpc.call("getblock", bhash)
         db.execute(
@@ -220,9 +238,12 @@ class Indexer(threading.Thread):
         for idx, txid in enumerate(blk["tx"]):
             try:
                 tx = self.rpc.call("getrawtransaction", txid, 1)
-            except RuntimeError:
-                # The genesis coinbase is not in the daemon's tx index;
-                # record the tx with no outputs (it is unspendable anyway)
+            except RPCError as e:
+                # Only the genesis coinbase is missing from the daemon's tx index (-5, no information about the transaction); record
+                # it with no outputs (it is unspendable anyway). Any other error, at any other height, is a node that was busy or
+                # restarting: it used to be stored as a transaction with no outputs for good, so the block's coins vanished.
+                if height != 0 or e.code != -5:
+                    raise
                 log.warning("tx %s at height %d not in tx index; indexing without outputs", txid, height)
                 db.execute("INSERT OR REPLACE INTO txs VALUES (?,?,?,?,?)",
                            (txid, height, idx, blk["time"], 1))
