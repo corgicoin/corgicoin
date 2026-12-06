@@ -28,6 +28,10 @@ namespace boost {
 #include <filesystem>
 #include <fstream>
 #include <boost/thread.hpp>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <stdarg.h>
@@ -1583,4 +1587,77 @@ void RenameThread(const char* name)
     // Prevent warnings for unused parameters...
     (void)name;
 #endif
+}
+
+// -blocknotify and -walletnotify commands run on a few worker threads fed by a queue. A rescan or a burst of wallet
+// transactions used to start one thread and one process for each command at once, without a limit.
+namespace {
+class NotifyQueue
+{
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::string> q;
+    int nWorkers = 0;
+    int nIdle = 0;
+    bool fDropLogged = false;
+    static const int MAX_WORKERS = 8;
+    static const size_t MAX_QUEUED = 10000;
+
+    void Worker()
+    {
+        for (;;)
+        {
+            std::string cmd;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                nIdle++;
+                cv.wait(lock, [this] { return !q.empty(); });
+                nIdle--;
+                cmd = std::move(q.front());
+                q.pop_front();
+            }
+            runCommand(cmd);
+        }
+    }
+
+public:
+    bool Push(const std::string& cmd)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (q.size() >= MAX_QUEUED)
+        {
+            if (!fDropLogged)
+                LogPrintf("notify commands: %u are waiting to run, dropping new ones until they catch up\n", (unsigned)q.size());
+            fDropLogged = true;
+            return false;
+        }
+        fDropLogged = false;
+        q.push_back(cmd);
+        if (nIdle == 0 && nWorkers < MAX_WORKERS)
+        {
+            try
+            {
+                std::thread(&NotifyQueue::Worker, this).detach();
+                nWorkers++;
+            }
+            catch (const std::system_error& e)
+            {
+                LogPrintf("notify commands: could not start a worker thread: %s\n", e.what());
+                if (nWorkers == 0)
+                {
+                    q.pop_back();
+                    return false;
+                }
+            }
+        }
+        cv.notify_one();
+        return true;
+    }
+};
+}
+
+bool QueueNotifyCommand(const std::string& strCommand)
+{
+    static NotifyQueue* pQueue = new NotifyQueue;       // never destroyed: its workers run until the process ends
+    return pQueue->Push(strCommand);
 }
