@@ -126,6 +126,8 @@ TESTS = [
     "wallet_notify.py",
     "tool_makeseeds.py",
     "feature_init_error.py",
+    "feature_blockfile_damage.py",
+    "feature_reindex.py",
     "p2p_inbound_group.py",
     "p2p_foreign_peer.py",
     "p2p_alerts_retired.py",
