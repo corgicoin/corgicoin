@@ -25,7 +25,9 @@ class KeyMetadataTest(CorgiTestFramework):
         addr = node.getnewaddress()
         after = int(time.time())
         info = node.validateaddress(addr)
-        assert before - 2 <= info["timestamp"] <= after + 2, info
+        # the key comes from the key pool, which was made when the node started: the time it was made is that, some seconds before this call on a
+        # loaded machine (a key without a time reads 0, which this still refuses)
+        assert before - 60 <= info["timestamp"] <= after + 2, info
         assert "hdkeypath" not in info
 
         self.log("an HD wallet gives its keys their path: m/44'/99'/0'/0/<index>, in order")
