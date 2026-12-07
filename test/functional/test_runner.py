@@ -30,6 +30,7 @@ TESTS = [
     "wallet_conflicts.py",
     "wallet_dump.py",
     "wallet_backup.py",
+    "rpc_hex_arguments_backup_safety.py",
     "wallet_import_range.py",
     "wallet_encryption.py",
     "wallet_accounting.py",

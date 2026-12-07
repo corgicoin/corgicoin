@@ -10,6 +10,11 @@
 #include "wallet.h"
 #include "logging.h"
 #include <filesystem>
+#include <fstream>
+#ifndef WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace std;
 using namespace boost;
@@ -458,6 +463,45 @@ static void FlushWalletDBLoop(const string& strFile)
     }
 }
 
+// Copies a file to a new name that is created here and only here: never opened if it exists, never through a symlink, readable by its
+// owner alone (a wallet's keys are in it), and written out to disk before it is reported done.
+static bool CopyToNewFile(const std::filesystem::path& pathSrc, const std::filesystem::path& pathDest)
+{
+#ifndef WIN32
+    std::error_code ec;
+    std::filesystem::remove(pathDest, ec);      // a leftover of a failed backup (a symlink is removed, not followed)
+    const int fd = open(pathDest.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return false;
+    bool fOk = true;
+    std::ifstream in(pathSrc, std::ios::binary);
+    char buf[65536];
+    while (fOk && in.good())
+    {
+        in.read(buf, sizeof(buf));
+        const std::streamsize nRead = in.gcount();
+        for (std::streamsize nDone = 0; fOk && nDone < nRead; )
+        {
+            const ssize_t n = write(fd, buf + nDone, nRead - nDone);
+            if (n <= 0)
+                fOk = false;
+            else
+                nDone += n;
+        }
+    }
+    if (!in.eof())
+        fOk = false;
+    if (fOk && fsync(fd) != 0)
+        fOk = false;
+    if (close(fd) != 0)
+        fOk = false;
+    return fOk;
+#else
+    std::filesystem::copy_file(pathSrc, pathDest, std::filesystem::copy_options::overwrite_existing);
+    return true;
+#endif
+}
+
 bool BackupWallet(const CWallet& wallet, const string& strDest)
 {
     if (!wallet.fFileBacked)
@@ -483,7 +527,8 @@ bool BackupWallet(const CWallet& wallet, const string& strDest)
                 // source: a failure part way (disk full, a network share) must not destroy the previous backup
                 const std::filesystem::path pathTmp = pathDest.string() + ".tmp";
                 try {
-                    std::filesystem::copy_file(pathSrc, pathTmp, std::filesystem::copy_options::overwrite_existing);
+                    if (!CopyToNewFile(pathSrc, pathTmp))
+                        throw std::filesystem::filesystem_error("the copy could not be written", pathTmp, std::make_error_code(std::errc::io_error));
                     if (std::filesystem::file_size(pathTmp) != std::filesystem::file_size(pathSrc))
                         throw std::filesystem::filesystem_error("copy is not the size of the original",
                                                                 pathTmp, std::make_error_code(std::errc::io_error));
