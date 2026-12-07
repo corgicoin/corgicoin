@@ -261,7 +261,7 @@ public:
     bool fInbound;
     bool fNetworkNode;
     bool fSuccessfullyConnected;
-    bool fDisconnect;
+    std::atomic<bool> fDisconnect;   // set from any thread (Misbehaving, the message handler, RPC); only the socket thread closes the socket
     CSemaphoreGrant grantOutbound;
 protected:
     int nRefCount;

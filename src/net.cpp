@@ -621,7 +621,10 @@ void CNode::CloseSocketDisconnect()
         LogPrintf("disconnecting node %s\n", addrName.c_str());
         closesocket(hSocket);
         hSocket = INVALID_SOCKET;
-        vRecv.clear();
+        // (the message handler may be reading vRecv: if it is, the buffer is left, and goes with the node)
+        TRY_LOCK(cs_vRecv, lockRecv);
+        if (lockRecv)
+            vRecv.clear();
     }
 }
 
@@ -737,7 +740,10 @@ bool CNode::Misbehaving(int howmuch)
     {
         int64 banTime = GetTime()+GetArg("-bantime", 60*60*24);  // Default 24-hour ban
         Ban(addr, banTime);
-        CloseSocketDisconnect();
+        // Not CloseSocketDisconnect() here: this runs on the message-handler thread, and closing the descriptor and clearing vRecv under
+        // the socket thread's select() and recv() let a recv() read from a descriptor another connection had already been given. The
+        // flag is enough: the socket thread closes it on its next pass, and the message handler stops reading from the peer at once.
+        fDisconnect = true;
         LogPrintf("Disconnected %s for misbehavior (score=%d)\n", addrName.c_str(), nMisbehavior);
         return true;
     }
