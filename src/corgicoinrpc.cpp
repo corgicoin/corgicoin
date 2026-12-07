@@ -1035,6 +1035,8 @@ Value burncoin(const Array& params, bool fHelp)
 
     // Data to embed (hex string)
     string strData = params[1].get_str();
+    if (!IsHex(strData))
+        throw JSONRPCError(-8, "Data must be a hex string");
     vector<unsigned char> vData = ParseHex(strData);
     if (vData.empty() || vData.size() > 80)
         throw JSONRPCError(-3, "Data must be 1-80 bytes (as hex string, so 2-160 hex chars)");
@@ -1151,6 +1153,8 @@ Value decodeburn(const Array& params, bool fHelp)
             "Returns an error if the script is not a valid bridge burn.");
 
     string strHex = params[0].get_str();
+    if (!IsHex(strHex))
+        throw JSONRPCError(-8, "The script must be a hex string");
     vector<unsigned char> vScript = ParseHex(strHex);
     CScript script(vScript.begin(), vScript.end());
 
@@ -2540,6 +2544,8 @@ Value getworkex(const Array& params, bool fHelp)
     else
     {
         // Parse parameters
+        if (!IsHex(params[0].get_str()) || (params.size() == 2 && !IsHex(params[1].get_str())))
+            throw JSONRPCError(-8, "Invalid parameter: hex strings expected");
         vector<unsigned char> vchData = ParseHex(params[0].get_str());
         vector<unsigned char> coinbase;
 
@@ -2679,6 +2685,8 @@ Value getwork(const Array& params, bool fHelp)
     else
     {
         // Parse parameters
+        if (!IsHex(params[0].get_str()))
+            throw JSONRPCError(-8, "Invalid parameter: a hex string expected");
         vector<unsigned char> vchData = ParseHex(params[0].get_str());
         if (vchData.size() != 128)
             throw JSONRPCError(-8, "Invalid parameter");
@@ -5114,6 +5122,11 @@ Value exportblocks(const Array& params, bool fHelp)
             out << FLATDATA(pchMessageStart) << nSize << block;
             nBytes += 4 + 4 + nSize;
         }
+        // a write that failed (a full disk) shows at the flush or the close: the file is then not reported as written
+        FILE* fRaw = out.release();
+        const bool fWritten = fflush(fRaw) == 0 && !ferror(fRaw);
+        if (::fclose(fRaw) != 0 || !fWritten)
+            throw std::runtime_error("The file could not be written in full (is the disk full?)");
     }
     catch (const std::exception& e)
     {
