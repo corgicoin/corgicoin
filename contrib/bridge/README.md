@@ -19,7 +19,7 @@ corgicoind  ──JSON-RPC──▶  bridge.py  ──solana-py──▶  Solana
 Per tick, the bridge:
 
 1. Polls `getblockcount` and walks every block since `state.last_height`,
-   waiting `--confirmations` blocks (default 10) for reorg safety.
+   waiting `--confirmations` blocks (default 50: at least the 30-block coinbase maturity) for reorg safety.
 2. For each tx, calls `decodeburn <scriptPubKey_hex>` on every output —
    the daemon is the authoritative parser, the bridge does not re-implement
    payload parsing.
@@ -119,7 +119,7 @@ From a wallet with CORG, with the bridge running:
 corgicoin-cli burnforpartner 1.0 CORG <your-solana-devnet-address>
 ```
 
-After ~10 blocks + one poll interval, the bridge logs:
+After ~50 blocks (about 50 minutes at the one-minute block time) + one poll interval, the bridge logs:
 
 ```
 dispatched 1.0 CORG -> <your-solana-address> (corg tx ..., sol sig ...)

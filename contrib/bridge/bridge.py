@@ -79,6 +79,19 @@ class RPCError(RuntimeError):
         self.code = code
 
 
+def check_rpc_url(url: str) -> str:
+    """The RPC login travels in every request: refuse to send it in the clear to another machine. https, or http to this
+    machine (or through an ssh tunnel that ends on it), only."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "https":
+        return url
+    if parts.scheme == "http" and (host == "localhost" or host == "::1" or host.startswith("127.")):
+        return url
+    raise SystemExit("CORGI_RPC_URL %r would send the RPC password unencrypted to another host: use https, or tunnel to a local port" % url)
+
+
 class CorgiRPC:
     """Tiny JSON-RPC wrapper for corgicoind."""
 
@@ -556,7 +569,7 @@ def main() -> int:
         return reconcile_reset(s, args.reset, force=args.force)
 
     rpc = CorgiRPC(
-        url=os.environ.get("CORGI_RPC_URL", "http://127.0.0.1:62555"),
+        url=check_rpc_url(os.environ.get("CORGI_RPC_URL", "http://127.0.0.1:62555")),
         user=os.environ["CORGI_RPC_USER"],
         password=os.environ["CORGI_RPC_PASSWORD"],
     )
