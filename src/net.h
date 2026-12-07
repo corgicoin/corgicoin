@@ -249,8 +249,8 @@ public:
     CDataStream vRecv;
     CCriticalSection cs_vSend;
     CCriticalSection cs_vRecv;
-    int64 nLastSend;
-    int64 nLastRecv;
+    std::atomic<int64> nLastSend;   // written by the socket thread, read by getpeerinfo and the handlers
+    std::atomic<int64> nLastRecv;
     int64 nLastSendEmpty;
     int64 nTimeConnected;
     int nHeaderStart;
@@ -305,8 +305,8 @@ public:
     std::deque<CInv> vRecvGetData;
 
     // traffic accounting
-    uint64 nSendBytes;
-    uint64 nRecvBytes;
+    std::atomic<uint64> nSendBytes;
+    std::atomic<uint64> nRecvBytes;
 
     // BIP31 ping/pong latency measurement
     std::atomic<uint64> nPingNonceSent;     // nonce of the outstanding ping, 0 if none
@@ -810,6 +810,25 @@ public:
 
 
 
+
+/** The peers, each with a reference taken, copied under cs_vNodes. Work done with them (a push takes the peer's cs_vSend) is then done outside it:
+ *  the message handler holds a peer's cs_vSend when it calls SendMessages, and cs_vNodes is held before cs_vSend elsewhere (RelayInventory).
+ *  Give the list back with ReleaseNodes. */
+inline std::vector<CNode*> CopyNodesAddRef()
+{
+    LOCK(cs_vNodes);
+    std::vector<CNode*> vCopy = vNodes;
+    for (CNode* pnode : vCopy)
+        pnode->AddRef();
+    return vCopy;
+}
+
+inline void ReleaseNodes(const std::vector<CNode*>& vCopy)
+{
+    LOCK(cs_vNodes);
+    for (CNode* pnode : vCopy)
+        pnode->Release();
+}
 
 inline void RelayInventory(const CInv& inv)
 {

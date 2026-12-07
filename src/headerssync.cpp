@@ -548,13 +548,7 @@ void HeadersFirstSendMessages(CNode* pto)
         pto->fSyncing = false;
         pto->fDisconnect = true;
         // The other peers are pushed to outside cs_vNodes: a push takes the peer's cs_vSend, which is taken before cs_vNodes elsewhere
-        std::vector<CNode*> vNodesCopy;
-        {
-            LOCK(cs_vNodes);
-            vNodesCopy = vNodes;
-            for (CNode* pnode : vNodesCopy)
-                pnode->AddRef();
-        }
+        std::vector<CNode*> vNodesCopy = CopyNodesAddRef();
         int nAsked = 0;
         for (int nPass = 0; nPass < 2 && nAsked < 2; nPass++)
             for (CNode* pnode : vNodesCopy)
@@ -572,11 +566,7 @@ void HeadersFirstSendMessages(CNode* pto)
                 pnode->PushGetBlocks(pindexBest, uint256(0));
                 nAsked++;
             }
-        {
-            LOCK(cs_vNodes);
-            for (CNode* pnode : vNodesCopy)
-                pnode->Release();
-        }
+        ReleaseNodes(vNodesCopy);
         return;
     }
 
@@ -622,10 +612,11 @@ void HeadersFirstSendMessages(CNode* pto)
         {
             bool fServed = false;
             {
-                LOCK(cs_vNodes);
-                for (CNode* pnode : vNodes)
+                std::vector<CNode*> vNodesCopy = CopyNodesAddRef();
+                for (CNode* pnode : vNodesCopy)
                     if (!pnode->fDisconnect && pnode->pindexBestKnown && pnode->pindexBestKnown->bnChainWork >= pindexBestHeader->bnChainWork)
                         fServed = true;
+                ReleaseNodes(vNodesCopy);
             }
             if (!fServed)
                 RepickBestHeader(nullptr);
@@ -637,9 +628,10 @@ void HeadersFirstSendMessages(CNode* pto)
     {
         int nSyncing = 0;
         {
-            LOCK(cs_vNodes);
-            for (CNode* pnode : vNodes)
+            std::vector<CNode*> vNodesCopy = CopyNodesAddRef();
+            for (CNode* pnode : vNodesCopy)
                 nSyncing += pnode->fSyncing;
+            ReleaseNodes(vNodesCopy);
         }
         if (nSyncing < MAX_HEADER_SYNC_PEERS)
         {

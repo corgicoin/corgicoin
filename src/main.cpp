@@ -3821,10 +3821,15 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         // nStartingHeight is self-reported, but the worst a lying peer gets
         // is one getblocks round trip; all blocks are still fully validated.
         static int nAskedForBlocks = 0;
+        size_t nPeers;
+        {
+            LOCK(cs_vNodes);        // the socket thread erases from vNodes under it
+            nPeers = vNodes.size();
+        }
         if (!pfrom->fClient && !pfrom->fOneShot &&
             (pfrom->nVersion < NOBLKS_VERSION_START ||
              pfrom->nVersion >= NOBLKS_VERSION_END) &&
-             (nAskedForBlocks < 1 || vNodes.size() <= 1 || pfrom->nStartingHeight > nBestHeight) &&
+             (nAskedForBlocks < 1 || nPeers <= 1 || pfrom->nStartingHeight > nBestHeight) &&
              !HeadersFirstWith(pfrom))    // headers-first asks for headers instead, from SendMessages (of a peer that speaks it)
         {
             nAskedForBlocks++;
@@ -4537,8 +4542,9 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         if (!IsInitialBlockDownload() && (GetTime() - nLastRebroadcast > 24 * 60 * 60))
         {
             {
-                LOCK(cs_vNodes);
-                for (CNode* pnode : vNodes)
+                // Outside cs_vNodes: this thread holds pto's cs_vSend, and cs_vNodes is taken before a peer's cs_vSend elsewhere
+                std::vector<CNode*> vNodesCopy = CopyNodesAddRef();
+                for (CNode* pnode : vNodesCopy)
                 {
                     // Periodically clear setAddrKnown to allow refresh broadcasts
                     if (nLastRebroadcast)
@@ -4552,6 +4558,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                             pnode->PushAddress(addr);
                     }
                 }
+                ReleaseNodes(vNodesCopy);
             }
             nLastRebroadcast = GetTime();
         }
