@@ -268,7 +268,7 @@ public:
     std::atomic<bool> fDisconnect;
     CSemaphoreGrant grantOutbound;
 protected:
-    int nRefCount;
+    std::atomic<int> nRefCount;      // changed under cs_vNodes or, when a list of peers is given back, without it
 
     // Denial-of-service detection/prevention
     // Key is ip address, value is banned-until-time
@@ -408,7 +408,7 @@ public:
 
     int GetRefCount()
     {
-        return std::max(nRefCount, 0) + (GetTime() < nReleaseTime ? 1 : 0);
+        return std::max(nRefCount.load(), 0) + (GetTime() < nReleaseTime ? 1 : 0);
     }
 
     CNode* AddRef(int64 nTimeout=0)
@@ -811,21 +811,22 @@ public:
 
 
 
-/** The peers, each with a reference taken, copied under cs_vNodes. Work done with them (a push takes the peer's cs_vSend) is then done outside it:
- *  the message handler holds a peer's cs_vSend when it calls SendMessages, and cs_vNodes is held before cs_vSend elsewhere (RelayInventory).
- *  Give the list back with ReleaseNodes. */
-inline std::vector<CNode*> CopyNodesAddRef()
+/** The peers, each with a reference taken, copied under cs_vNodes, for work that is done outside it (a push takes the peer's cs_vSend).
+ *  For the message handler, which holds a peer's cs_vSend in SendMessages: cs_vNodes is taken before a peer's cs_vSend elsewhere (RelayInventory,
+ *  AcceptBlock), so it is only tried here, and false means it was busy: do it on the next pass. Give the list back with ReleaseNodes. */
+inline bool TryCopyNodesAddRef(std::vector<CNode*>& vCopy)
 {
-    LOCK(cs_vNodes);
-    std::vector<CNode*> vCopy = vNodes;
+    TRY_LOCK(cs_vNodes, lockNodes);
+    if (!lockNodes)
+        return false;
+    vCopy = vNodes;
     for (CNode* pnode : vCopy)
         pnode->AddRef();
-    return vCopy;
+    return true;
 }
 
 inline void ReleaseNodes(const std::vector<CNode*>& vCopy)
 {
-    LOCK(cs_vNodes);
     for (CNode* pnode : vCopy)
         pnode->Release();
 }

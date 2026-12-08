@@ -543,12 +543,15 @@ void HeadersFirstSendMessages(CNode* pto)
     //    timeout. Peers not yet in the fallback are chosen first, so each silent peer brings in two more honest ones.
     if (HeadersFirstEnabled() && pto->fSyncing && nNow - pto->nSyncRequestTime > HeaderSyncTimeout())
     {
+        // The other peers are pushed to outside cs_vNodes (a push takes the peer's cs_vSend, which is taken before cs_vNodes elsewhere), and
+        // cs_vNodes is only tried while this thread holds pto's cs_vSend: if it is busy this peer is dealt with on the next pass
+        std::vector<CNode*> vNodesCopy;
+        if (!TryCopyNodesAddRef(vNodesCopy))
+            return;
         LogPrintf("headers-first: %s did not answer getheaders in %d seconds, disconnecting; two other peers are synced the old way for %d minutes\n",
                   pto->addr.ToString().c_str(), (int)HeaderSyncTimeout(), (int)(HEADERS_FALLBACK_SECONDS / 60));
         pto->fSyncing = false;
         pto->fDisconnect = true;
-        // The other peers are pushed to outside cs_vNodes: a push takes the peer's cs_vSend, which is taken before cs_vNodes elsewhere
-        std::vector<CNode*> vNodesCopy = CopyNodesAddRef();
         int nAsked = 0;
         for (int nPass = 0; nPass < 2 && nAsked < 2; nPass++)
             for (CNode* pnode : vNodesCopy)
@@ -607,19 +610,21 @@ void HeadersFirstSendMessages(CNode* pto)
     static int64 nLastServedCheck = 0;
     if (nNow - nLastServedCheck >= 10)
     {
-        nLastServedCheck = nNow;
-        if (pindexBestHeader->bnChainWork > pindexBest->bnChainWork)
+        // cs_vNodes is only tried (this thread holds pto's cs_vSend); when it is busy the check is made on the next pass
+        std::vector<CNode*> vNodesServed;
+        if (TryCopyNodesAddRef(vNodesServed))
         {
-            bool fServed = false;
+            nLastServedCheck = nNow;
+            if (pindexBestHeader->bnChainWork > pindexBest->bnChainWork)
             {
-                std::vector<CNode*> vNodesCopy = CopyNodesAddRef();
-                for (CNode* pnode : vNodesCopy)
+                bool fServed = false;
+                for (CNode* pnode : vNodesServed)
                     if (!pnode->fDisconnect && pnode->pindexBestKnown && pnode->pindexBestKnown->bnChainWork >= pindexBestHeader->bnChainWork)
                         fServed = true;
-                ReleaseNodes(vNodesCopy);
+                if (!fServed)
+                    RepickBestHeader(nullptr);
             }
-            if (!fServed)
-                RepickBestHeader(nullptr);
+            ReleaseNodes(vNodesServed);
         }
     }
 
@@ -628,7 +633,9 @@ void HeadersFirstSendMessages(CNode* pto)
     {
         int nSyncing = 0;
         {
-            std::vector<CNode*> vNodesCopy = CopyNodesAddRef();
+            std::vector<CNode*> vNodesCopy;
+            if (!TryCopyNodesAddRef(vNodesCopy))
+                return;                 // asked again on the next pass
             for (CNode* pnode : vNodesCopy)
                 nSyncing += pnode->fSyncing;
             ReleaseNodes(vNodesCopy);
