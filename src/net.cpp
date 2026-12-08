@@ -73,7 +73,7 @@ static bool vfReachable[NET_MAX] = {};
 static bool vfLimited[NET_MAX] = {};
 static std::unique_ptr<CNode> pnodeLocalHost;
 uint64 nLocalHostNonce = 0;
-std::array<int, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
+std::array<std::atomic<int>, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
 static std::vector<SOCKET> vhListenSocket;
 CAddrMan addrman;
 
@@ -599,12 +599,12 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest, int64 nTimeout)
         else
             pnode->AddRef();
 
+        pnode->nTimeConnected = GetTime();      // before the node is visible to the other threads
         {
             LOCK(cs_vNodes);
             vNodes.push_back(pnode);
         }
 
-        pnode->nTimeConnected = GetTime();
         return pnode;
     }
     else
@@ -637,9 +637,9 @@ void CNode::PushVersion()
     CAddress addrYou = (addr.IsRoutable() && !IsProxy(addr) ? addr : CAddress(CService("0.0.0.0",0)));
     CAddress addrMe = GetLocalAddress(&addr);
     GetRandBytes(reinterpret_cast<unsigned char*>(&nLocalHostNonce), sizeof(nLocalHostNonce));
-    LogPrintf("send version message: version %d, blocks=%d, us=%s, them=%s, peer=%s\n", PROTOCOL_VERSION, nBestHeight, addrMe.ToString().c_str(), addrYou.ToString().c_str(), addr.ToString().c_str());
+    LogPrintf("send version message: version %d, blocks=%d, us=%s, them=%s, peer=%s\n", PROTOCOL_VERSION, nBestHeight.load(), addrMe.ToString().c_str(), addrYou.ToString().c_str(), addr.ToString().c_str());
     PushMessage("version", PROTOCOL_VERSION, nLocalServices, nTime, addrYou, addrMe,
-                nLocalHostNonce, FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, std::vector<string>()), nBestHeight);
+                nLocalHostNonce, FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, std::vector<string>()), nBestHeight.load());
 }
 
 
@@ -825,7 +825,7 @@ void ThreadSocketHandler2(void* parg)
             for (CNode* pnode : vNodesCopy)
             {
                 if (pnode->fDisconnect ||
-                    (pnode->GetRefCount() <= 0 && pnode->vRecv.empty() && pnode->vSend.empty()))
+                    (pnode->GetRefCount() <= 0 && pnode->vRecv.empty() && pnode->SendBufferBytes() == 0))
                 {
                     // remove from vNodes
                     vNodes.erase(remove(vNodes.begin(), vNodes.end(), pnode), vNodes.end());
@@ -1128,8 +1128,12 @@ void ThreadSocketHandler2(void* parg)
             //
             // Inactivity checking
             //
-            if (pnode->vSend.empty())
-                pnode->nLastSendEmpty = GetTime();
+            {
+                // vSend is filled by the message thread under cs_vSend; if it is busy the buffer is not idle anyway
+                TRY_LOCK(pnode->cs_vSend, lockSendIdle);
+                if (lockSendIdle && pnode->vSend.empty())
+                    pnode->nLastSendEmpty = GetTime();
+            }
             if (GetTime() - pnode->nTimeConnected > 60)
             {
                 if (pnode->nLastRecv == 0 || pnode->nLastSend == 0)
@@ -1596,7 +1600,7 @@ void ThreadOpenConnections2(void* parg)
         for (int64 nLoop = 0;; nLoop++)
         {
             ProcessOneShot();
-            for (string strAddr : mapMultiArgs["-connect"])
+            for (string strAddr : GetMultiArgs("-connect"))
             {
                 CAddress addr;
                 OpenNetworkConnection(addr, nullptr, strAddr.c_str());
@@ -2136,7 +2140,7 @@ void StartNode(void* parg)
     // Initiate outbound connections from -addnode (and later `addnode` RPC calls)
     {
         LOCK(cs_vAddedNodes);
-        vAddedNodes = mapMultiArgs["-addnode"];
+        vAddedNodes = GetMultiArgs("-addnode");
     }
     if (!CreateThread(ThreadOpenAddedConnections, nullptr))
         LogPrintf("Error: CreateThread(ThreadOpenAddedConnections) failed\n");

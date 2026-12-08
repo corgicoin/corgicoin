@@ -25,10 +25,14 @@
 #include "addrman.h"
 #include "logging.h"
 
+#if defined(__SANITIZE_THREAD__)
+#include <sanitizer/tsan_interface.h>
+#endif
+
 class CRequestTracker;
 class CNode;
 class CBlockIndex;
-extern int nBestHeight;
+extern std::atomic<int> nBestHeight;
 
 
 
@@ -136,7 +140,7 @@ extern bool fDiscover;
 extern bool fUseUPnP;
 extern uint64 nLocalServices;
 extern uint64 nLocalHostNonce;
-extern std::array<int, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
+extern std::array<std::atomic<int>, static_cast<int>(ThreadId::Max)> vnThreadsRunning;   // read by StopNode while the threads count themselves in and out
 extern CAddrMan addrman;
 
 extern std::vector<CNode*> vNodes;
@@ -245,8 +249,8 @@ public:
     CDataStream vRecv;
     CCriticalSection cs_vSend;
     CCriticalSection cs_vRecv;
-    int64 nLastSend;
-    int64 nLastRecv;
+    std::atomic<int64> nLastSend;   // written by the socket thread, read by getpeerinfo and the handlers
+    std::atomic<int64> nLastRecv;
     int64 nLastSendEmpty;
     int64 nTimeConnected;
     int nHeaderStart;
@@ -259,12 +263,12 @@ public:
     bool fOneShot;
     bool fClient;
     bool fInbound;
-    bool fNetworkNode;
+    std::atomic<bool> fNetworkNode;     // set by the connecting thread after the node is already visible to the others
     bool fSuccessfullyConnected;
-    bool fDisconnect;
+    std::atomic<bool> fDisconnect;
     CSemaphoreGrant grantOutbound;
 protected:
-    int nRefCount;
+    std::atomic<int> nRefCount;      // changed under cs_vNodes or, when a list of peers is given back, without it
 
     // Denial-of-service detection/prevention
     // Key is ip address, value is banned-until-time
@@ -301,14 +305,14 @@ public:
     std::deque<CInv> vRecvGetData;
 
     // traffic accounting
-    uint64 nSendBytes;
-    uint64 nRecvBytes;
+    std::atomic<uint64> nSendBytes;
+    std::atomic<uint64> nRecvBytes;
 
     // BIP31 ping/pong latency measurement
-    uint64 nPingNonceSent;     // nonce of the outstanding ping, 0 if none
-    int64 nPingUsecStart;      // when the outstanding ping was sent (micros)
+    std::atomic<uint64> nPingNonceSent;     // nonce of the outstanding ping, 0 if none
+    std::atomic<int64> nPingUsecStart;      // when the outstanding ping was sent (micros)
     int64 nPingUsecTime;       // last measured round trip (micros)
-    int64 nMinPingUsecTime;    // best round trip seen (micros); INT64_MAX if none
+    std::atomic<int64> nMinPingUsecTime;    // best round trip seen (micros); INT64_MAX if none
     int64 nMinFeeFilter;       // feefilter: this peer wants no transaction announced that pays less than this (satoshi per kB); 0: none
     // headers-first (-headersfirst): what this peer has told us of its chain, and which blocks we are waiting for from it
     CBlockIndex* pindexBestKnown;                   // the most-work header it has sent us (a header index entry or a block index one)
@@ -387,6 +391,13 @@ public:
             closesocket(hSocket);
             hSocket = INVALID_SOCKET;
         }
+
+#if defined(__SANITIZE_THREAD__)
+        // The per-peer mutexes are plain std::recursive_mutex, which never tells ThreadSanitizer that it is gone; a later peer
+        // allocated at the same address would inherit the lock order of this one and report an inversion that cannot happen
+        __tsan_mutex_destroy(&cs_vSend, 0);
+        __tsan_mutex_destroy(&cs_vRecv, 0);
+#endif
     }
 
 private:
@@ -397,7 +408,7 @@ public:
 
     int GetRefCount()
     {
-        return std::max(nRefCount, 0) + (GetTime() < nReleaseTime ? 1 : 0);
+        return std::max(nRefCount.load(), 0) + (GetTime() < nReleaseTime ? 1 : 0);
     }
 
     CNode* AddRef(int64 nTimeout=0)
@@ -471,6 +482,13 @@ public:
     }
 
 
+
+    // the size of the send buffer, read under its lock (the socket thread erases from it as it sends)
+    size_t SendBufferBytes()
+    {
+        LOCK(cs_vSend);
+        return vSend.size();
+    }
 
     void BeginMessage(const char* pszCommand)
     {
@@ -792,6 +810,26 @@ public:
 
 
 
+
+/** The peers, each with a reference taken, copied under cs_vNodes, for work that is done outside it (a push takes the peer's cs_vSend).
+ *  For the message handler, which holds a peer's cs_vSend in SendMessages: cs_vNodes is taken before a peer's cs_vSend elsewhere (RelayInventory,
+ *  AcceptBlock), so it is only tried here, and false means it was busy: do it on the next pass. Give the list back with ReleaseNodes. */
+inline bool TryCopyNodesAddRef(std::vector<CNode*>& vCopy)
+{
+    TRY_LOCK(cs_vNodes, lockNodes);
+    if (!lockNodes)
+        return false;
+    vCopy = vNodes;
+    for (CNode* pnode : vCopy)
+        pnode->AddRef();
+    return true;
+}
+
+inline void ReleaseNodes(const std::vector<CNode*>& vCopy)
+{
+    for (CNode* pnode : vCopy)
+        pnode->Release();
+}
 
 inline void RelayInventory(const CInv& inv)
 {

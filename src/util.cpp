@@ -61,11 +61,18 @@ using namespace std;
 
 map<string, string> mapArgs;
 map<string, vector<string> > mapMultiArgs;
+
+const std::vector<std::string>& GetMultiArgs(const std::string& strArg)
+{
+    static const std::vector<std::string> vEmpty;
+    std::map<std::string, std::vector<std::string> >::const_iterator it = mapMultiArgs.find(strArg);
+    return it == mapMultiArgs.end() ? vEmpty : it->second;
+}
 bool fDebug = false;
 bool fDebugNet = false;
 bool fPrintToConsole = false;
 bool fPrintToDebugger = false;
-bool fRequestShutdown = false;
+std::atomic<bool> fRequestShutdown(false);
 std::atomic<bool> fShutdown(false);
 bool fDaemon = false;
 bool fServer = false;
