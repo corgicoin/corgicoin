@@ -34,6 +34,7 @@ import requests
 from solana.rpc.api import Client as SolanaClient
 from solana.rpc.commitment import Finalized
 from solana.rpc.types import TxOpts
+from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
 from solders.pubkey import Pubkey
 from solders.transaction import Transaction
@@ -51,6 +52,8 @@ DEFAULT_CONFIRMATIONS = 50   # blocks to wait; at least the 30-block coinbase ma
 DEFAULT_POLL_SECONDS  = 30
 NOT_A_BURN_CODE       = -3   # decodeburn's JSON-RPC error for a script that is not a bridge burn payload
 DEFAULT_SOLANA_RPC    = "https://api.devnet.solana.com"
+MEMO_PROGRAM_ID       = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+DEFAULT_MIN_SOL       = Decimal("0.05")    # warn below this: every reward costs a fee, and a new recipient the rent of an account
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +138,8 @@ class Partner:
     # day's total over max_reward_per_day, is not paid: it is recorded as "over_limit" for the operator to look at.
     max_reward_per_burn: Decimal | None = None
     max_reward_per_day: Decimal | None = None
+    # a burn of less than this (in CORG) is not paid: a tiny one costs the treasury more in fees than it asks for
+    min_burn_corg: Decimal | None = None
 
     @classmethod
     def from_config(cls, tag: str, cfg: dict, keys_dir: Path) -> "Partner":
@@ -153,6 +158,7 @@ class Partner:
             treasury=Keypair.from_bytes(bytes(secret)),
             max_reward_per_burn=Decimal(str(cfg["max_reward_per_burn"])) if "max_reward_per_burn" in cfg else None,
             max_reward_per_day=Decimal(str(cfg["max_reward_per_day"])) if "max_reward_per_day" in cfg else None,
+            min_burn_corg=Decimal(str(cfg["min_burn_corg"])) if "min_burn_corg" in cfg else None,
         )
 
 
@@ -201,6 +207,29 @@ class State:
             f.flush()
             os.fsync(f.fileno())    # the file must be on disk before it replaces the old one
         tmp.replace(self._path)
+
+
+class StateLock:
+    """One process at a time may change state.json: two bridges on one file would each pay the burns the other had not yet
+    written down, and a --reset beside a running bridge would be overwritten by its next save. Held until the process ends."""
+
+    def __init__(self, state_path: Path):
+        path = state_path.with_suffix(state_path.suffix + ".lock")
+        self._file = open(path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._file.close()
+            raise SystemExit("%s is held by another process (a running bridge, or another --reset): stop it first" % path)
+
+    def release(self) -> None:
+        self._file.close()
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +296,7 @@ class SolanaDispatcher:
         self._client = client
         self._confirm_timeout = confirm_timeout
 
-    def send_reward(self, partner: Partner, dest: Pubkey, reward_tokens: Decimal) -> str:
+    def send_reward(self, partner: Partner, dest: Pubkey, reward_tokens: Decimal, memo: str | None = None) -> str:
         """Transfer `reward_tokens` of partner's SPL token from treasury to dest.
         Creates the destination's ATA if needed. Returns the Solana tx signature."""
         raw_amount = int(reward_tokens * (Decimal(10) ** partner.decimals))
@@ -293,6 +322,10 @@ class SolanaDispatcher:
             decimals=partner.decimals,
             signers=[],
         )))
+        if memo:
+            # which burn this pays, written on chain: what an operator (or a later check) looks for before paying again
+            instructions.append(Instruction(Pubkey.from_string(MEMO_PROGRAM_ID), memo.encode(),
+                                            [AccountMeta(treasury_pub, is_signer=True, is_writable=False)]))
 
         blockhash = self._client.get_latest_blockhash().value.blockhash
         tx = Transaction.new_signed_with_payer(
@@ -314,6 +347,14 @@ class SolanaDispatcher:
         if status.err is not None:
             raise RuntimeError(f"reward transaction {sol_sig} is final but failed on chain: {status.err}")
         return sol_sig
+
+    def sol_balance(self, partner: Partner) -> Decimal | None:
+        """The SOL the treasury key holds, which pays the fees; None if it cannot be found out."""
+        try:
+            return Decimal(self._client.get_balance(partner.treasury.pubkey()).value) / Decimal(10) ** 9
+        except Exception as e:
+            log.warning("could not read the SOL balance for %s: %s", partner.tag, e)
+            return None
 
     def treasury_balance(self, partner: Partner) -> Decimal | None:
         """The partner token the treasury holds, in whole tokens; None if it cannot be found out (then the payment is tried)."""
@@ -372,6 +413,22 @@ def tick(rpc: CorgiRPC, partners: dict[str, Partner], dispatcher: SolanaDispatch
         state.save()
 
 
+_low_on_sol: set[str] = set()       # partners already warned about, until their balance is back
+
+
+def warn_if_low_on_sol(dispatcher: SolanaDispatcher, partner: Partner) -> None:
+    balance = dispatcher.sol_balance(partner)
+    if not isinstance(balance, Decimal):
+        return
+    minimum = Decimal(os.environ.get("BRIDGE_MIN_SOL", str(DEFAULT_MIN_SOL)))
+    if balance >= minimum:
+        _low_on_sol.discard(partner.tag)
+    elif partner.tag not in _low_on_sol:
+        _low_on_sol.add(partner.tag)
+        log.error("the %s treasury has %s SOL left, under %s: rewards will fail when it runs out", partner.tag, balance, minimum)
+        alert("CorgiCoin bridge: the %s treasury is down to %s SOL (warning level %s). Fund it." % (partner.tag, balance, minimum))
+
+
 def process_burn(burn: Burn, partners: dict[str, Partner],
                  dispatcher: SolanaDispatcher, state: State) -> None:
     partner = partners.get(burn.partner)
@@ -394,6 +451,13 @@ def process_burn(burn: Burn, partners: dict[str, Partner],
         "reward": str(reward),
         "sol_dest": str(burn.sol_dest),
     }
+
+    if partner.min_burn_corg is not None and burn.amount_corg < partner.min_burn_corg:
+        msg = "burn of %s CORG is below min_burn_corg %s" % (burn.amount_corg, partner.min_burn_corg)
+        log.warning("NOT paying burn %s: %s", burn.key, msg)
+        state.record(burn.key, {**base_entry, "status": "below_minimum", "error": msg})
+        state.save()
+        return
 
     # Write 'pending' BEFORE the Solana RPC call. If we crash between
     # send_reward dispatching and recording the result, the next tick will see
@@ -427,7 +491,7 @@ def process_burn(burn: Burn, partners: dict[str, Partner],
     state.save()
 
     try:
-        sol_sig = dispatcher.send_reward(partner, burn.sol_dest, reward)
+        sol_sig = dispatcher.send_reward(partner, burn.sol_dest, reward, memo="corg-burn:" + burn.key)
     except DispatchUnconfirmed as e:
         log.error("reward for %s was submitted as %s but is not confirmed: marked unconfirmed, look the signature up before "
                   "paying again", burn.key, e.sol_sig)
@@ -449,13 +513,14 @@ def process_burn(burn: Burn, partners: dict[str, Partner],
     state.record(burn.key, {**base_entry, "status": "dispatched", "sol_sig": sol_sig})
     state.add_paid(partner.tag, today, reward)
     state.save()
+    warn_if_low_on_sol(dispatcher, partner)
 
 
 # ---------------------------------------------------------------------------
 # Reconciliation (operator actions on stuck entries)
 # ---------------------------------------------------------------------------
 
-RECONCILABLE_STATUSES = ("pending", "dispatch_error", "unconfirmed", "over_limit", "treasury_low")
+RECONCILABLE_STATUSES = ("pending", "dispatch_error", "unconfirmed", "over_limit", "treasury_low", "below_minimum")
 
 
 def reconcile_list_pending(state: "State") -> int:
@@ -560,6 +625,7 @@ def main() -> int:
     state_path = args.config_dir / "state.json"
     if args.list_pending:
         return reconcile_list_pending(State(state_path))
+    lock = StateLock(state_path)        # noqa: F841  (held while the process lives)
     if args.mark_dispatched:
         s = State(state_path)
         rc = reconcile_mark_dispatched(s, args.mark_dispatched[0], args.mark_dispatched[1])
