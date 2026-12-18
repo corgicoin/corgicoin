@@ -61,6 +61,9 @@ node's mempool).
   address) — consistent with the node once the indexer reaches the tip.
 - Search accepts a height, block hash, txid, or address (base58 or bech32
   `corg1…`; bech32 lookups resolve through the node's `validateaddress`).
+- `/richlist`, `/charts` and `/network` are rendered at most once a minute
+  (`/network`: every 10 seconds), and they and `/search` are limited to 60
+  requests a minute for each client.
 - This is operator tooling, not a hardened public service. If you expose
   it publicly, put it behind a reverse proxy and rate-limit.
 - Themed to match corgicoin.co (forest green, Bungee/Inter from Google

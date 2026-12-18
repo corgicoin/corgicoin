@@ -1,6 +1,7 @@
 """Tests for the explorer's public API: what a request may cost the node, and what a wallet may be told."""
 import hashlib
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -182,3 +183,32 @@ def test_only_the_genesis_transaction_gets_the_no_outputs_fallback(tmp_path):
     assert db.execute("SELECT COUNT(*) FROM txs").fetchone()[0] == 2
     with pytest.raises(explorer.RPCError):
         idx.index_block(db, 7)
+
+
+def test_expensive_pages_are_cached_and_limited(client):
+    client.rpc.call = lambda method, *p: (client.rpc.calls.append(method), [] if method != "getnetworkinfo" else {})[1]
+    first = client.get("/network")
+    assert first.status_code == 200
+    calls = len(client.rpc.calls)
+    assert client.get("/network").get_data() == first.get_data()
+    assert len(client.rpc.calls) == calls                       # shown again without asking the node
+
+    assert client.get("/richlist").status_code == 200
+    client.db.execute("DELETE FROM outputs")
+    client.db.commit()
+    assert ADDR in client.get("/richlist").get_data(as_text=True)     # the page of a moment ago, not another scan
+
+    codes = [client.get("/richlist").status_code for _ in range(explorer.RATE_LIMITS["page"])]
+    assert codes[-1] == 429
+    assert client.get("/").status_code != 429                   # the other pages are not counted
+
+
+def test_each_thread_has_its_own_rpc_session():
+    rpc = explorer.CorgiRPC("http://127.0.0.1:1", "u", "p")
+    mine = rpc.session
+    assert rpc.session is mine
+    other = []
+    t = threading.Thread(target=lambda: other.append(rpc.session))
+    t.start()
+    t.join()
+    assert other[0] is not mine and other[0].auth == ("u", "p")
