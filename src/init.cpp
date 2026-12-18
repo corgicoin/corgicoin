@@ -243,10 +243,7 @@ static bool WriteReindexPending(const std::filesystem::path& path, const std::st
     bool fOk = fprintf(file, "%s %s\n", strStage.c_str(), strFolder.c_str()) > 0 && fflush(file) == 0;
     FileCommit(file);
     fOk = fclose(file) == 0 && fOk;
-    std::error_code ec;
-    if (fOk)
-        std::filesystem::rename(pathNew, path, ec);
-    return fOk && !ec;
+    return fOk && RenameOver(pathNew, path);
 }
 
 // Core-specific options shared between UI and daemon
