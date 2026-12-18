@@ -144,6 +144,8 @@ public:
     bool fFileBacked = false;
 
     std::set<int64> setKeyPool;
+    bool fDeferKeySync = false;         // under cs_wallet: a refill of the key pool syncs once at its end, not for each key
+    void SyncKeys();                    // new keys on the disk before they are used
 
     /** Transactions given up with abandontransaction: while unconfirmed they are not tracked again if a peer relays
      *  them, and their inputs stay available. Persisted as "abandoned" records. */

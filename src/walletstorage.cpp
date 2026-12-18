@@ -15,6 +15,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
+#include <sstream>
 #include <vector>
 #ifndef WIN32
 #include <fcntl.h>
@@ -37,6 +39,8 @@ public:
     bool TxnBegin() override { return CDB::TxnBegin(); }
     bool TxnCommit() override { return CDB::TxnCommit(); }
     bool TxnAbort() override { return CDB::TxnAbort(); }
+    // the environment commits with DB_TXN_WRITE_NOSYNC, which a power cut can undo
+    bool Sync() override { return bitdb.dbenv.log_flush(nullptr) == 0; }
     void Close() override { CDB::Close(); }
 
     class BerkeleyCursor : public Cursor
@@ -198,6 +202,118 @@ bool RewriteWalletStorage(const std::string& strFile, const char* pszSkip)
     if (IsSqliteWalletFile(strFile))
         return RewriteSqliteWallet(strFile, pszSkip);
     return CDB::Rewrite(strFile, pszSkip);
+}
+
+bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
+{
+    if (!bitdb.Open(GetDataDir()))
+    {
+        strError = "cannot open the database environment";
+        return false;
+    }
+    const std::string strBackup = strprintf("%s.%" PRI64d ".bak", strFile.c_str(), GetTime());
+    if (bitdb.dbenv.dbrename(nullptr, strFile.c_str(), nullptr, strBackup.c_str(), DB_AUTO_COMMIT) != 0)
+    {
+        std::error_code ec;
+        std::filesystem::rename(GetDataDir() / strFile, GetDataDir() / strBackup, ec);    // too damaged for Berkeley DB to rename
+        if (ec)
+        {
+            strError = "cannot rename " + strFile + " to " + strBackup;
+            return false;
+        }
+    }
+    auto PutBack = [&]() {
+        std::error_code ec;
+        bitdb.dbenv.dbremove(nullptr, strFile.c_str(), nullptr, DB_AUTO_COMMIT);
+        std::filesystem::remove(GetDataDir() / strFile, ec);
+        if (bitdb.dbenv.dbrename(nullptr, strBackup.c_str(), nullptr, strFile.c_str(), DB_AUTO_COMMIT) != 0)
+            std::filesystem::rename(GetDataDir() / strBackup, GetDataDir() / strFile, ec);
+    };
+
+    std::stringstream strDump;
+    {
+        Db db(&bitdb.dbenv, 0);
+        const int ret = db.verify(strBackup.c_str(), nullptr, &strDump, DB_SALVAGE | DB_AGGRESSIVE);
+        if (ret != 0 && ret != DB_VERIFY_BAD)
+        {
+            PutBack();
+            strError = strprintf("Berkeley DB cannot read the file (error %d)", ret);
+            return false;
+        }
+    }
+
+    // the dump: a header up to "HEADER=END", then a line of hex for each key and each value, up to "DATA=END"
+    static const std::set<std::string> setKeep = {"key", "wkey", "ckey", "mkey", "keymeta", "hdmnemonic", "chdmnemonic", "hdseedid", "hdchain",
+                                                  "name", "cscript", "watchs", "defaultkey", "minversion"};
+    std::vector<std::pair<std::vector<unsigned char>, std::vector<unsigned char> > > vRecords;
+    unsigned int nKeys = 0;
+    std::string strLine, strKey;
+    bool fData = false, fHaveKey = false;
+    while (std::getline(strDump, strLine))
+    {
+        if (strLine == "HEADER=END" || strLine == "DATA=END")
+        {
+            fData = strLine == "HEADER=END";
+            fHaveKey = false;
+            continue;
+        }
+        if (!fData)
+            continue;
+        if (!fHaveKey)
+        {
+            strKey = strLine;
+            fHaveKey = true;
+            continue;
+        }
+        fHaveKey = false;
+        const std::vector<unsigned char> vchKey = ParseHex(strKey), vchValue = ParseHex(strLine);
+        std::string strType;
+        try {
+            CDataStream ssKey(vchKey, SER_DISK, CLIENT_VERSION);
+            ssKey >> strType;
+        }
+        catch (const std::exception&) {
+            continue;
+        }
+        if (!setKeep.count(strType))
+            continue;
+        if (strType == "key" || strType == "wkey" || strType == "ckey")
+            nKeys++;
+        vRecords.push_back(std::make_pair(vchKey, vchValue));
+    }
+    if (nKeys == 0)
+    {
+        PutBack();
+        strError = "no key could be read from the file";
+        return false;
+    }
+
+    bool fOk;
+    {
+        Db db(&bitdb.dbenv, 0);
+        fOk = db.open(nullptr, strFile.c_str(), "main", DB_BTREE, DB_CREATE, 0) == 0;
+        for (auto& record : vRecords)
+        {
+            if (!fOk)
+                break;
+            Dbt datKey(record.first.data(), record.first.size());
+            Dbt datValue(record.second.data(), record.second.size());
+            fOk = db.put(nullptr, &datKey, &datValue, 0) == 0;
+        }
+        fOk = db.close(0) == 0 && fOk;
+    }
+    for (auto& record : vRecords)
+        if (!record.second.empty())
+            OPENSSL_cleanse(record.second.data(), record.second.size());
+    if (!fOk)
+    {
+        PutBack();
+        strError = "cannot write the new wallet";
+        return false;
+    }
+    bitdb.CheckpointLSN(strFile);
+    LogPrintf("-salvagewallet: %u records (%u keys) recovered; the damaged file is %s\n", (unsigned)vRecords.size(), nKeys, strBackup.c_str());
+    return true;
 }
 
 bool IsPlainFileName(const std::string& str)
