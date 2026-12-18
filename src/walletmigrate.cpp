@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #ifndef WIN32
 #include <fcntl.h>
@@ -43,6 +44,23 @@ void StartShutdown(int) { exit(1); }    // only called on a failure (a write tha
 namespace fs = std::filesystem;
 
 namespace {
+
+/** Removes what earlier runs left: directories named as CScratchDir names them. */
+void RemoveStaleScratchDirs(const fs::path& dirParent)
+{
+    std::vector<fs::path> vStale;
+    std::error_code ec;
+    for (fs::directory_iterator it(dirParent, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename().string().rfind(".migrate-", 0) == 0 && it->symlink_status(ec).type() == fs::file_type::directory)
+            vStale.push_back(it->path());
+    for (const fs::path& dir : vStale)
+    {
+        fprintf(stdout, "Removing %s, left by a run that did not finish\n", dir.string().c_str());
+        fs::remove_all(dir, ec);
+        if (ec)
+            fprintf(stderr, "Warning: cannot remove %s (it holds a copy of the wallet): %s\n", dir.string().c_str(), ec.message().c_str());
+    }
+}
 
 /** The scratch directory, removed whichever way MigrateWallet is left. */
 class CScratchDir
@@ -196,6 +214,10 @@ int MigrateWallet()
                 pathFrom.string().c_str(), fReadable ? "has a log sequence number" : "cannot be read");
         return 1;
     }
+
+    // A run that was killed could not remove its scratch directory, which holds a copy of the wallet, keys and all. Under the
+    // lock no other run is using one.
+    RemoveStaleScratchDirs(dirReal);
 
     CScratchDir scratch;
     if (!scratch.Create(dirReal))
