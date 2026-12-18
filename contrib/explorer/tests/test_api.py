@@ -78,6 +78,7 @@ def test_utxos_do_not_ask_the_node_for_each_coin(client):
     assert j["count"] == 1
     assert j["utxos"][0]["scriptPubKey"] == "76a914" + HASH.hex() + "88ac"
     assert j["utxos"][0]["confirmations"] == 21
+    assert j["utxos"][0]["coinbase"] is False       # the web wallet holds back block rewards that have not matured
     assert "getrawtransaction" not in client.rpc.calls      # it used to make one node call per coin (up to 500)
 
 

@@ -24,7 +24,8 @@ including `/api/address/<addr>/utxos` and `/api/broadcast`.
 - **Send** — legacy P2PKH transaction building + signing in the browser,
   broadcast via `/api/broadcast`. Largest-first coin selection, change back to
   an unused wallet address, daemon-matched fee (1 CORG/kB + 1 CORG per
-  sub-1-CORG output).
+  sub-1-CORG output). Block rewards are held back until they
+  have 31 confirmations, and change too small to be its own output is shown as part of the fee.
 
 Verified end-to-end on an isolated testnet: transactions built and signed by
 this exact code (both single- and multi-input) are accepted by the daemon's
@@ -48,4 +49,4 @@ serialization, SIGHASH_ALL preimage, and ECDSA signatures all match the node.
 
 - Non-custodial by design: keys never leave the browser. Serve over HTTPS in
   production and treat the page's integrity as critical (it handles keys).
-- The vendored crypto is pinned; re-verify checksums if you update it.
+- The vendored crypto is pinned: `vendor/SHA256SUMS` lists what was checked, and the tests compare against it.

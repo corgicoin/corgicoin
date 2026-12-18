@@ -857,7 +857,7 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
         in satoshis. Capped to keep per-request RPC bounded."""
         d = db()
         rows = d.execute(
-            "SELECT o.txid, o.n, o.value, t.height FROM outputs o JOIN txs t ON t.txid=o.txid "
+            "SELECT o.txid, o.n, o.value, t.height, t.is_coinbase FROM outputs o JOIN txs t ON t.txid=o.txid "
             "WHERE o.address=? AND o.spent_txid IS NULL ORDER BY t.height ASC LIMIT 500",
             (addr,)).fetchall()
         try:
@@ -870,6 +870,7 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
             utxos.append({
                 "txid": r["txid"], "vout": r["n"], "value": r["value"],
                 "height": r["height"],
+                "coinbase": bool(r["is_coinbase"]),
                 "confirmations": (tip - r["height"] + 1) if (tip is not None and r["height"] is not None) else None,
                 "scriptPubKey": script_hex,
             })
