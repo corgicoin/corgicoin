@@ -145,3 +145,10 @@ def test_network_page_numbers_the_peers_instead_of_naming_them(tmp_path):
     shown = explorer.create_app(PeerRPC(), tmp_path / "e.db", show_peer_addresses=True)
     body = shown.test_client().get("/network").get_data(as_text=True)
     assert "203.0.113.7:62556" in body
+
+
+def test_wallet_page_loads_nothing_from_elsewhere(client):
+    r = client.get("/wallet/")
+    assert "//fonts." not in r.get_data(as_text=True) and "https://" not in r.headers["Content-Security-Policy"]
+    assert client.get("/wallet/fonts/fonts.css").status_code == 200
+    assert client.get("/wallet/fonts/bungee-400.ttf").data[:4] == b"\x00\x01\x00\x00"

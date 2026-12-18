@@ -17,6 +17,9 @@ Served by the explorer (`contrib/explorer`): start the explorer, then open
 `http://<host>:<port>/wallet/`. It uses the explorer's `/api/*` endpoints,
 including `/api/address/<addr>/utxos` and `/api/broadcast`.
 
+The scan stops after 20 unused addresses in a row. The desktop wallet looks further when it restores a phrase
+(`-hdrestoregap`, default 1000): if a balance is lower here than there, that is the first thing to suspect.
+
 ## Status
 
 - **Watch-only + receive** — open from a phrase, scan addresses, show
@@ -38,6 +41,8 @@ serialization, SIGHASH_ALL preimage, and ECDSA signatures all match the node.
 - `wallet.js` — BIP39/BIP32/44 derivation, CorgiCoin address encoding, API client
 - `tx.js` — legacy P2PKH transaction building, SIGHASH_ALL signing, coin selection
 - `wordlist.js` — the official 2048-word BIP39 English list
+- `fonts/` — Bungee and Inter, served from here so that opening the wallet tells no third party (SIL Open Font License,
+  texts beside them)
 - `vendor/` — audited third-party crypto, vendored for a self-contained page:
   - `noble-secp256k1.js` — @noble/secp256k1 1.7.1 (MIT, Paul Miller); the one
     Node `crypto` import is stubbed for the browser (it uses `self.crypto`)

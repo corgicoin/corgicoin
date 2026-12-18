@@ -576,11 +576,11 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         if request.path.startswith("/wallet"):
-            # The wallet page takes a recovery phrase: no inline script, nothing loaded from elsewhere (but the fonts), not
+            # The wallet page takes a recovery phrase: no inline script, nothing loaded from elsewhere, not
             # framed, never cached
             resp.headers["Content-Security-Policy"] = (
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
             resp.headers["Cache-Control"] = "no-store"
         return resp
