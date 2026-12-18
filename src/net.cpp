@@ -1926,7 +1926,7 @@ void ThreadMessageHandler2(void* parg)
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]--;
         Sleep(100);
         if (fRequestShutdown)
-            StartShutdown();
+            StartShutdown(1);
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]++;
         if (fShutdown)
             return;
