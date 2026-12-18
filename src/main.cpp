@@ -2480,7 +2480,7 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
 
     // Resurrect memory transactions that were in the disconnected branch
     for (CTransaction& tx : vResurrect)
-        tx.AcceptToMemoryPool(txdb, false);
+        tx.AcceptToMemoryPool(txdb, true);
 
     // Delete redundant memory transactions that are in the connected branch
     for (CTransaction& tx : vDelete)
