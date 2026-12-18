@@ -645,7 +645,7 @@ bool CWallet::SetMaxVersion(int nVersion)
     return true;
 }
 
-bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
+bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bool* pfRewritten)
 {
     if (IsCrypted())
         return false;
@@ -770,7 +770,11 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
         // Need to completely rewrite the wallet file; if we don't, bdb might keep
         // bits of the unencrypted private key in slack space in the database file.
-        RewriteWalletStorage(strWalletFile);
+        const bool fRewritten = RewriteWalletStorage(strWalletFile);
+        if (!fRewritten)
+            LogPrintf("EncryptWallet() : the wallet is encrypted, but %s could not be rewritten: the old file may still hold unencrypted keys in free space\n", strWalletFile.c_str());
+        if (pfRewritten)
+            *pfRewritten = fRewritten;
 
     }
     NotifyStatusChanged(this);

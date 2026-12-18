@@ -34,8 +34,11 @@ class RewriteSafetyTest(CorgiTestFramework):
             node.generate(3)
             addr = node.getnewaddress()
             key = node.dumpprivkey(addr)
-            node.encryptwallet(PASSPHRASE)
+            reply = node.encryptwallet(PASSPHRASE)
+            # the encryption itself is committed, so the call succeeds, but it must say the old file could not be rewritten
+            assert "WARNING" in reply and "could not be rewritten" in reply, reply
             node.process.wait(timeout=60)
+            assert "could not be rewritten" in open(node.debug_log, errors="replace").read()
             assert os.path.getsize(self.wallet_path(node)) > 4096, "wallet.dat was replaced by a near-empty file"
             assert not os.path.exists(self.wallet_path(node, ".rewrite-orig")), ".rewrite-orig left behind"
             assert not os.path.exists(self.wallet_path(node, ".rewrite")), ".rewrite left behind"
@@ -55,7 +58,8 @@ class RewriteSafetyTest(CorgiTestFramework):
         with open(self.wallet_path(node, ".bak"), "rb") as f:
             user_backup = f.read()
         node.start()
-        node.encryptwallet(PASSPHRASE)
+        reply = node.encryptwallet(PASSPHRASE)
+        assert "WARNING" not in reply, reply
         node.process.wait(timeout=60)
         with open(self.wallet_path(node, ".bak"), "rb") as f:
             assert f.read() == user_backup, "the user's wallet.dat.bak was changed"
