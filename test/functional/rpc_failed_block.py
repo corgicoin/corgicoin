@@ -9,7 +9,7 @@ import struct
 
 from auxpow_builder import compact_to_target, dsha256, scrypt_pow
 import hashlib
-from test_framework import CorgiTestFramework, assert_equal
+from test_framework import CorgiTestFramework, JSONRPCException, assert_equal
 
 MSG = "coinbase pays too much"
 
@@ -75,6 +75,17 @@ class FailedBlockTest(CorgiTestFramework):
         node.submitblock(raw5)
         assert_equal(node.getblockcount(), 3)
         assert_equal(self.count(node), 1)
+        try:
+            node.getblock(hash5[::-1].hex())
+            raise AssertionError("the block built on the failed one was stored")
+        except JSONRPCException:
+            pass
+        raw6, hash6 = self.block_on(node, hash5, tip_time + 180, 0x66, False)
+        node.submitblock(raw6)
+        with open(node.debug_log, errors="replace") as f:
+            log = f.read()
+        assert "is built on a block that failed validation" in log, "the grandchild was not refused outright"
+        assert "ORPHAN BLOCK" not in log, "the grandchild was taken for an orphan"
 
         self.log("honest blocks still extend the real tip")
         node.generate(1)

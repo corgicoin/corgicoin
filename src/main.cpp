@@ -2231,7 +2231,11 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex)
     fConnectFailureMaybeLocal = false;
     // Check it again in case a previous version let a bad block in
     if (!CheckBlock())
+    {
+        // a time in the future is this node's clock (moved back since the block was taken in) as much as the block's: not marked failed
+        fConnectFailureMaybeLocal = GetBlockTime() > GetAdjustedTime() + 2 * 60 * 60;
         return false;
+    }
 
     // Do not allow blocks that contain transactions which 'overwrite' older transactions,
     // unless those are already completely spent.
@@ -2671,10 +2675,33 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
 }
 
 
+// Blocks refused because they are built on a failed one. They are not in the index, so without this their children would be taken for
+// orphans and the branch asked for again and again. Bounded; forgotten when the failed flags are worked out anew.
+static set<uint256> setRefusedBlocks;
+
+static void RememberRefusedBlock(const uint256& hash)
+{
+    if (setRefusedBlocks.size() >= 10000)
+        setRefusedBlocks.clear();
+    setRefusedBlocks.insert(hash);
+}
+
+// Whether the block is, or is built on, a block the operator invalidated
+static bool OnInvalidatedChain(const CBlockIndex* pindex)
+{
+    if (setInvalidatedBlocks.empty())
+        return false;
+    for (; pindex; pindex = pindex->pprev)
+        if (setInvalidatedBlocks.count(pindex->GetBlockHash()))
+            return true;
+    return false;
+}
+
 // Recompute fFailedChain for the whole block index: a block is failed if the operator
 // invalidated it or its parent is failed. Walks in height order so parents come first.
 void UpdateFailedChainFlags()
 {
+    setRefusedBlocks.clear();
     vector<pair<int, CBlockIndex*> > vSortedByHeight;
     vSortedByHeight.reserve(mapBlockIndex.size());
     for (const auto& item : mapBlockIndex)
@@ -2995,6 +3022,14 @@ bool CBlock::AcceptBlock()
     if (nBits != GetNextWorkRequired(pindexPrev, this))
         return DoS(100, LogError("AcceptBlock() : incorrect proof of work"));
 
+    // Nothing built on a block that failed validation is written to disk: it can never be connected. (A chain the operator
+    // invalidated is still stored, so that reconsiderblock can go back to it.) No DoS score: the peer may run older rules.
+    if (pindexPrev->fFailedChain && !OnInvalidatedChain(pindexPrev))
+    {
+        RememberRefusedBlock(hash);
+        return LogError("AcceptBlock() : the block is built on a block that failed validation");
+    }
+
     // AuxPoW hard fork: enforce the chain-ID / merged-mining rules by height
     // (doc/auxpow-spec.md). The PoW itself is already verified in CheckBlock.
     if (nHeight >= GetAuxPowForkHeight())
@@ -3069,6 +3104,12 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     // Preliminary checks
     if (!pblock->CheckBlock())
         return LogError("ProcessBlock() : CheckBlock FAILED");
+
+    if (setRefusedBlocks.count(hash) || setRefusedBlocks.count(pblock->hashPrevBlock))
+    {
+        RememberRefusedBlock(hash);
+        return LogError("ProcessBlock() : block %s is built on a block that failed validation", hash.ToString().substr(0,20).c_str());
+    }
 
     CBlockIndex* pcheckpoint = Checkpoints::GetLastCheckpoint(mapBlockIndex);
     if (pcheckpoint && pblock->hashPrevBlock != hashBestChain)
@@ -3591,6 +3632,7 @@ bool static AlreadyHave(CTxDB& txdb, const CInv& inv)
 
     case static_cast<int>(MsgType::Block):
         return mapBlockIndex.count(inv.hash) ||
+               setRefusedBlocks.count(inv.hash) ||
                mapOrphanBlocks.count(inv.hash);
     }
     // Don't know what it is, just say we already got one
