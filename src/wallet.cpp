@@ -2018,6 +2018,11 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64> >& vecSend, CW
                     {
                         // Reserve a new key pair from key pool
                         CPubKey vchPubKey = reservekey.GetReservedKey();
+                        if (!vchPubKey.IsValid())
+                        {
+                            LogPrintf("CreateTransaction(): no key for the change: the key pool is empty and the wallet has no default key\n");
+                            return false;
+                        }
                         scriptChange.SetDestination(vchPubKey.GetID());
                     }
 
@@ -2604,7 +2609,7 @@ CPubKey CReserveKey::GetReservedKey()
             vchPubKey = pwallet->vchDefaultKey;
         }
     }
-    assert(vchPubKey.IsValid());
+    // may be invalid: no key in the pool, nor a default key; the callers say so
     return vchPubKey;
 }
 

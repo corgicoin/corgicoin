@@ -4886,7 +4886,13 @@ CBlock* CreateNewBlock(CReserveKey& reservekey)
                       strMinerAddr.c_str());
             fWarnedBadMinerAddr = true;
         }
-        txNew.vout[0].scriptPubKey << reservekey.GetReservedKey() << OP_CHECKSIG;
+        const CPubKey pubkeyMiner = reservekey.GetReservedKey();
+        if (!pubkeyMiner.IsValid())
+        {
+            LogPrintf("CreateNewBlock(): no key for the coinbase: the key pool is empty (keypoolrefill) and the wallet has no default key\n");
+            return nullptr;
+        }
+        txNew.vout[0].scriptPubKey << pubkeyMiner << OP_CHECKSIG;
     }
 
     // Add our coinbase tx as first transaction
