@@ -10,6 +10,7 @@ from test_framework import CorgiTestFramework, assert_equal, assert_raises_rpc_e
 
 class PoolFeaturesTest(CorgiTestFramework):
     num_nodes = 1
+    extra_args = [["-paytxfee=0.001"]]                  # so that the wallet's transaction has a fee to report
 
     def long_poll(self, longpollid):
         """getblocktemplate with that id, on a thread of its own: returns (thread, list that gets the answer)."""
@@ -20,7 +21,7 @@ class PoolFeaturesTest(CorgiTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
-        node.generate(110)
+        node.generate(200)                          # merged mining starts at block 200
 
         self.log("long poll: waits while the template is current, answers when a block arrives")
         first = node.getblocktemplate()
@@ -35,7 +36,7 @@ class PoolFeaturesTest(CorgiTestFramework):
         self.log("an id of an earlier block is answered at once, a malformed one refused")
         t, answer = self.long_poll(first["longpollid"])
         t.join(30)
-        assert_equal(answer[0]["height"], 112)
+        assert_equal(answer[0]["height"], 202)
         assert_raises_rpc_error(-8, "longpollid", node.getblocktemplate, {"longpollid": "x"})
 
         self.log("why a block is refused")
