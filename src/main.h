@@ -118,6 +118,8 @@ bool HeadersFirstWith(const CNode* pnode);
  *  that same entry becomes its block index entry, so every block is held once, not once as a header and once as a block, and every
  *  pointer to the header (the header chain, a peer's best known block, the entries above it) is still the block's. */
 CBlockIndex* HeadersTakeIndexFor(const uint256& hash);
+// Puts back an entry that HeadersTakeIndexFor gave out, when the block could not be stored after all
+void HeadersGiveBackIndex(CBlockIndex* pindex, const uint256& hash);
 /** How many headers are held that are not (yet) blocks. */
 size_t HeaderOnlyCount();
 bool HaveHeaderFor(const uint256& hash);
@@ -1087,9 +1089,12 @@ public:
         fileout << *this;
 
         // Flush stdio buffers and commit to disk before returning
-        fflush(fileout);
+        // (a full disk shows here, not in the writes above, which only fill the stdio buffer)
+        if (fflush(fileout) != 0 || ferror(fileout))
+            return LogError("CBlock::WriteToDisk() : the block could not be written to blk%04u.dat", nFileRet);
         if (!IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0)
-            FileCommit(fileout);
+            if (!FileCommit(fileout))
+                return LogError("CBlock::WriteToDisk() : the block file blk%04u.dat could not be synced to disk", nFileRet);
 
         return true;
     }

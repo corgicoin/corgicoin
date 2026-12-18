@@ -1352,18 +1352,18 @@ bool RenameOver(std::filesystem::path src, std::filesystem::path dest)
 #endif /* WIN32 */
 }
 
-void FileCommit(FILE *fileout)
+bool FileCommit(FILE *fileout)
 {
-    fflush(fileout);                // harmless if redundantly called
+    bool fOk = fflush(fileout) == 0;    // harmless if redundantly called
 #ifdef WIN32
-    _commit(_fileno(fileout));
+    fOk = _commit(_fileno(fileout)) == 0 && fOk;
 #elif defined(__APPLE__)
     // on macOS fsync leaves the data in the drive's cache
-    if (fcntl(fileno(fileout), F_FULLFSYNC, 0) != 0)
-        fsync(fileno(fileout));
+    fOk = (fcntl(fileno(fileout), F_FULLFSYNC, 0) == 0 || fsync(fileno(fileout)) == 0) && fOk;
 #else
-    fsync(fileno(fileout));
+    fOk = fsync(fileno(fileout)) == 0 && fOk;
 #endif
+    return fOk && !ferror(fileout);
 }
 
 int GetFilesize(FILE* file)
