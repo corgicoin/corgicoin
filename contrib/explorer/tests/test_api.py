@@ -144,3 +144,41 @@ def test_network_page_numbers_the_peers_instead_of_naming_them(tmp_path):
     shown = explorer.create_app(PeerRPC(), tmp_path / "e.db", show_peer_addresses=True)
     body = shown.test_client().get("/network").get_data(as_text=True)
     assert "203.0.113.7:62556" in body
+
+
+def _block_rpc(fail_with=None):
+    class R:
+        def call(self, method, *params):
+            if method == "getblockhash":
+                return "h%d" % params[0]
+            if method == "getblock":
+                return {"hash": params[0], "time": 1, "bits": "1e0ffff0", "difficulty": 1.0, "size": 100, "tx": ["a" * 64, "b" * 64]}
+            if method == "getrawtransaction":
+                if params[0] == "b" * 64 and fail_with is not None:
+                    raise fail_with
+                return {"vin": [{"coinbase": "00"}], "vout": [{"n": 0, "value": 1.0, "scriptPubKey": {"hex": "51", "addresses": ["x"]}}]}
+            raise AssertionError(method)
+    return R()
+
+
+def test_a_transient_node_error_is_not_stored_as_a_transaction_without_outputs(tmp_path):
+    db = explorer.open_db(tmp_path / "e.db")
+    idx = explorer.Indexer(_block_rpc(explorer.RPCError("RPC getrawtransaction: busy", -28)), tmp_path / "e.db")
+    with pytest.raises(explorer.RPCError):
+        idx.index_block(db, 5)
+    # nothing of the block was kept, not even the transaction before the failing one
+    assert db.execute("SELECT COUNT(*) FROM txs").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0] == 0
+    # and indexing it again once the node answers gives the whole block
+    explorer.Indexer(_block_rpc(), tmp_path / "e.db").index_block(db, 5)
+    assert db.execute("SELECT COUNT(*) FROM outputs").fetchone()[0] == 2
+
+
+def test_only_the_genesis_transaction_gets_the_no_outputs_fallback(tmp_path):
+    db = explorer.open_db(tmp_path / "e.db")
+    missing = explorer.RPCError("RPC getrawtransaction: No information available about transaction", -5)
+    idx = explorer.Indexer(_block_rpc(missing), tmp_path / "e.db")
+    idx.index_block(db, 0)
+    assert db.execute("SELECT COUNT(*) FROM txs").fetchone()[0] == 2
+    with pytest.raises(explorer.RPCError):
+        idx.index_block(db, 7)
