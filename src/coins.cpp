@@ -44,11 +44,19 @@ std::string Key(char chType, const uint256& hash)
     return strKey;
 }
 
+// Reads that decide what is spent verify the block they come from
+static leveldb::ReadOptions CheckedRead()
+{
+    leveldb::ReadOptions options;
+    options.verify_checksums = true;
+    return options;
+}
+
 template<typename T>
 bool Get(char chType, const uint256& hash, T& value)
 {
     std::string strValue;
-    if (!pdb->Get(leveldb::ReadOptions(), Key(chType, hash), &strValue).ok())
+    if (!pdb->Get(CheckedRead(), Key(chType, hash), &strValue).ok())
         return false;
     try {
         CDataStream ss(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
@@ -250,6 +258,7 @@ bool OpenDb(bool fWipe)
     options.create_if_missing = true;
     options.compression = leveldb::kNoCompression;
     options.max_open_files = 64;        // the node's select() budget refuses sockets at or above FD_SETSIZE: LevelDB must not take it all
+    options.paranoid_checks = true;     // damage is an error when it is met, not a wrong coin
     leveldb::Status status = leveldb::DB::Open(options, path.string(), &pdb);
     if (!status.ok())
     {
@@ -263,7 +272,7 @@ bool OpenDb(bool fWipe)
 bool ReadBest(uint256& hashBest)
 {
     std::string str;
-    if (!pdb->Get(leveldb::ReadOptions(), std::string(1, 'B'), &str).ok() || str.size() != 32)
+    if (!pdb->Get(CheckedRead(), std::string(1, 'B'), &str).ok() || str.size() != 32)
         return false;
     memcpy(&hashBest, str.data(), 32);
     return true;
@@ -504,7 +513,14 @@ bool CoinsInit()
     fDistrust = false;
     ClearPending();
     if (!OpenDb(false))
-        return false;
+    {
+        // all of it can be made again from the blocks: a set that cannot be opened is thrown away, not a reason to stop
+        LogPrintf("COINS: the unspent set cannot be opened: deleting it and rebuilding from the blocks\n");
+        std::error_code ec;
+        std::filesystem::remove_all(GetDataDir() / "chainstate", ec);
+        if (!OpenDb(true))
+            return false;
+    }
     uint256 hashBest;
     const bool fHave = ReadBest(hashBest);
     const uint256 hashChain = pindexBest ? pindexBest->GetBlockHash() : uint256(0);

@@ -205,6 +205,8 @@ std::filesystem::path GetSpecialFolderPath(int nFolder, bool fCreate = true);
 #endif
 /** Cut debug.log down to its last 200 kB if it is over nMaxBytes. */
 void ShrinkDebugFile(uint64_t nMaxBytes = 10 * 1000000);
+/** -debuglogmaxkb: debug.log past this size becomes debug.log.old and a new one is begun. 0 (the default): never. */
+extern uint64_t nDebugLogMaxBytes;
 int GetRandInt(int nMax);
 uint64 GetRand(uint64 nMax);
 // Fill buf with num cryptographically strong random bytes. RAND_bytes can fail (OS entropy unavailable,
