@@ -21,6 +21,7 @@ class DiskIntegrityTest(CorgiTestFramework):
 
     def run_test(self):
         node, other = self.nodes
+        self.connect_nodes(0, 1)
         node.generate(130)
         self.sync_blocks()
         block_hash = node.getblockhash(5)

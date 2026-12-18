@@ -3235,7 +3235,7 @@ Value verifychain(const Array& params, bool fHelp)
         CBlock block;
         if (!block.ReadFromDisk(pindex))
         {
-            LogPrintf("verifychain: *** cannot read block %d (%s) from disk\n", pindex->nHeight, pindex->GetBlockHash().ToString().c_str());
+            LogPrintf("verifychain: *** block %d (%s) cannot be read from disk\n", pindex->nHeight, pindex->GetBlockHash().ToString().c_str());
             fOk = false;
             continue;
         }
