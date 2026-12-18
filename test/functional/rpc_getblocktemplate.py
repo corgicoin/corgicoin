@@ -42,7 +42,7 @@ class GetBlockTemplateTest(CorgiTestFramework):
         assert_raises_rpc_error(-22, None, node.getblocktemplate, {"mode": "submit", "data": "00"})
         assert_raises_rpc_error(-22, None, node.getblocktemplate, {"mode": "submit"})
         corrupt = raw[1][:-8] + ("00000000" if raw[1][-8:] != "00000000" else "ffffffff")
-        assert_equal(node.getblocktemplate({"mode": "submit", "data": corrupt}), "rejected")
+        assert_equal(node.getblocktemplate({"mode": "submit", "data": corrupt}), "bad-txnmrklroot")
 
 
 if __name__ == "__main__":

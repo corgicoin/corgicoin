@@ -41,7 +41,7 @@ class SubmitBlockTest(CorgiTestFramework):
         miner.generate(1)
         bad = self.raw_block(miner, miner.getbestblockhash())
         corrupt = bad[:-8] + ("00000000" if bad[-8:] != "00000000" else "ffffffff")   # last transaction's lock time
-        assert_equal(node.submitblock(corrupt), "rejected")
+        assert_equal(node.submitblock(corrupt), "bad-txnmrklroot")
         assert_equal(node.getblockcount(), 3)
 
         self.log("the second argument is accepted and ignored")
