@@ -56,6 +56,7 @@ static uint64 nOrphanBlockBytes = 0;  // serialized size of everything in mapOrp
 
 map<uint256, std::shared_ptr<CDataStream>> mapOrphanTransactions;
 map<uint256, map<uint256, std::shared_ptr<CDataStream>>> mapOrphanTransactionsByPrev;
+static map<uint256, CService> mapOrphanSender;         // which connection sent each orphan, under cs_main like the two above
 
 // Constant stuff for coinbase transactions we create:
 CScript COINBASE_FLAGS;
@@ -220,6 +221,16 @@ void static EraseOrphanTx(uint256 hash)
             mapOrphanTransactionsByPrev.erase(txin.prevout.hash);
     }
     mapOrphanTransactions.erase(hash);  // shared_ptr automatically deletes
+    mapOrphanSender.erase(hash);
+}
+
+static unsigned int CountOrphansFrom(const CService& addr)
+{
+    unsigned int n = 0;
+    for (const auto& item : mapOrphanSender)
+        if (item.second == addr)
+            n++;
+    return n;
 }
 
 unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans)
@@ -4335,6 +4346,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             vWorkQueue.push_back(inv.hash);
             vEraseQueue.push_back(inv.hash);
 
+            std::set<CService> setBadSenders;       // sent an orphan that proved invalid: the rest of theirs is not checked
             // Recursively process any orphan transactions that depended on this one
             for (unsigned int i = 0; i < vWorkQueue.size(); i++)
             {
@@ -4344,12 +4356,21 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 auto itByPrev = mapOrphanTransactionsByPrev.find(hashPrev);
                 if (itByPrev == mapOrphanTransactionsByPrev.end())
                     continue;
+                unsigned int nChecked = 0;
                 for (const auto& orphanItem : itByPrev->second)
                 {
                     const CDataStream& vMsg = *orphanItem.second;
                     CTransaction tx;
                     CDataStream(vMsg) >> tx;
                     CInv inv(static_cast<int>(MsgType::Tx), tx.GetHash());
+                    const auto itSender = mapOrphanSender.find(inv.hash);
+                    const CService addrSender = itSender == mapOrphanSender.end() ? CService() : itSender->second;
+                    // each check can cost a signature verification per input: not as many of them as a sender cares to queue up
+                    if (++nChecked > MAX_ORPHAN_CHILDREN_CHECKED || setBadSenders.count(addrSender))
+                    {
+                        vEraseQueue.push_back(inv.hash);
+                        continue;
+                    }
                     bool fMissingInputs2 = false;
 
                     if (tx.AcceptToMemoryPool(txdb, true, &fMissingInputs2))
@@ -4366,6 +4387,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                         // invalid orphan
                         vEraseQueue.push_back(inv.hash);
                         LogPrintf("   removed invalid orphan tx %s\n", inv.hash.ToString().substr(0,10).c_str());
+                        if (tx.nDoS > 0 && itSender != mapOrphanSender.end())
+                        {
+                            setBadSenders.insert(addrSender);
+                            LOCK(cs_vNodes);
+                            for (CNode* pnode : vNodes)
+                                if ((CService)pnode->addr == addrSender)
+                                    pnode->Misbehaving(tx.nDoS);
+                        }
                     }
                 }
             }
@@ -4375,7 +4404,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         }
         else if (fMissingInputs)
         {
-            AddOrphanTx(vMsg);
+            if (CountOrphansFrom(pfrom->addr) < MAX_ORPHANS_PER_PEER && AddOrphanTx(vMsg))
+                mapOrphanSender[inv.hash] = pfrom->addr;
 
             // DoS prevention: do not allow mapOrphanTransactions to grow unbounded
             unsigned int nEvicted = LimitOrphanTxSize(MAX_ORPHAN_TRANSACTIONS);
