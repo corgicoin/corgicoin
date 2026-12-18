@@ -38,7 +38,7 @@
 CClientUIInterface uiInterface;
 std::unique_ptr<CWallet> pwalletMain;
 void Shutdown(void* parg) { exit(0); }
-void StartShutdown() { exit(0); }
+void StartShutdown(int) { exit(1); }    // only called on a failure (a write that failed): not a migration that succeeded
 
 namespace fs = std::filesystem;
 
