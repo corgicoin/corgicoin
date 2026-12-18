@@ -221,8 +221,22 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
         strError = "cannot open the database environment";
         return false;
     }
-    const std::string strBackup = strprintf("%s.%" PRI64d ".bak", strFile.c_str(), GetTime());
-    if (bitdb.dbenv.dbrename(nullptr, strFile.c_str(), nullptr, strBackup.c_str(), DB_AUTO_COMMIT) != 0)
+    // a name no earlier salvage has used, even one in the same second
+    const int64 nNow = GetTime();
+    std::string strBackup = strprintf("%s.%" PRI64d ".bak", strFile.c_str(), nNow);
+    for (int i = 2; std::filesystem::exists(GetDataDir() / strBackup); i++)
+        strBackup = strprintf("%s.%" PRI64d ".%d.bak", strFile.c_str(), nNow, i);
+
+    // Berkeley DB reports by exception here: caught, so that the file system can be tried instead
+    auto DbRename = [&](const std::string& strFrom, const std::string& strTo) {
+        try {
+            return bitdb.dbenv.dbrename(nullptr, strFrom.c_str(), nullptr, strTo.c_str(), DB_AUTO_COMMIT) == 0;
+        }
+        catch (const DbException&) {
+            return false;
+        }
+    };
+    if (!DbRename(strFile, strBackup))
     {
         std::error_code ec;
         std::filesystem::rename(GetDataDir() / strFile, GetDataDir() / strBackup, ec);    // too damaged for Berkeley DB to rename
@@ -234,9 +248,14 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
     }
     auto PutBack = [&]() {
         std::error_code ec;
-        bitdb.dbenv.dbremove(nullptr, strFile.c_str(), nullptr, DB_AUTO_COMMIT);
+        try {
+            bitdb.dbenv.dbremove(nullptr, strFile.c_str(), nullptr, DB_AUTO_COMMIT);
+        }
+        catch (const DbException&) {
+            // there is no new file to remove
+        }
         std::filesystem::remove(GetDataDir() / strFile, ec);
-        if (bitdb.dbenv.dbrename(nullptr, strBackup.c_str(), nullptr, strFile.c_str(), DB_AUTO_COMMIT) != 0)
+        if (!DbRename(strBackup, strFile))
             std::filesystem::rename(GetDataDir() / strBackup, GetDataDir() / strFile, ec);
     };
 
