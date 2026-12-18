@@ -1383,8 +1383,10 @@ void ShrinkDebugFile(uint64_t nMaxBytes)
     std::filesystem::path pathLog = GetDataDir() / "debug.log";
     std::error_code ecSize;
     const uintmax_t nSize = std::filesystem::file_size(pathLog, ecSize);
-    FILE* file = ecSize ? nullptr : fopen(pathLog.string().c_str(), "r");
-    if (file && nSize > nMaxBytes)
+    // opened only when it is to be shrunk: a small log used to be left open for the life of the node, and Windows does not
+    // let a file that is open like that be renamed (-debuglogmaxkb, or an operator moving it aside)
+    FILE* file = ecSize || nSize <= nMaxBytes ? nullptr : fopen(pathLog.string().c_str(), "r");
+    if (file)
     {
         // Restart the file with some of the end
         char pch[200000];
