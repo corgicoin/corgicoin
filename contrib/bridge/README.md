@@ -174,6 +174,8 @@ the burn's block on next tick.
 
 ## Operations
 
+What to do about each burn state, alerts and a stolen key: [the operator runbook](../../doc/bridge-runbook.md).
+
 **Minimum burn.** `"min_burn_corg"` in a partner's entry: a smaller burn is recorded as `below_minimum` and not paid.
 
 **SOL for fees.** After a reward, a treasury with less than `BRIDGE_MIN_SOL` (default 0.05) SOL raises an alert.
