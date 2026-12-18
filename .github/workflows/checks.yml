@@ -1,0 +1,167 @@
+name: Extra checks
+
+# Slower or noisier checks, kept apart from build.yml. The ones marked continue-on-error only report.
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  lock-order:
+    # -DDEBUG_LOCKORDER records the order locks are taken in and reports the first pair seen both ways round
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+      - name: Build LevelDB (the pinned release)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+      - name: Build with lock order checks
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-DDEBUG_LOCKORDER" -DBUILD_QT_GUI=OFF -DBUILD_TESTS=ON -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc)
+      - name: Unit tests
+        run: cd build && ./test_corgicoin
+      - name: Functional tests (a report on stderr fails the test)
+        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind -j 2
+
+  fuzz-smoke:
+    # one minute of libFuzzer per target on every change; a crash fails the job and its input is uploaded
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y build-essential clang cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+      - name: Build LevelDB (the pinned release)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+      - name: Build the fuzz targets
+        run: |
+          mkdir build-fuzz && cd build-fuzz
+          CC=clang CXX=clang++ cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=address" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address" \
+            -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DBUILD_FUZZ=ON -DFUZZ_LIBFUZZER=ON -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc) fuzz_corgicoin
+      - name: Run each target
+        run: |
+          mkdir -p crashes
+          for t in block tx auxpow script json base58 bech32 burn rpcauth; do
+            echo "== $t"
+            mkdir -p corpus/$t
+            FUZZ_TARGET=$t ASAN_OPTIONS=detect_leaks=0 build-fuzz/fuzz_corgicoin -max_total_time=60 -timeout=20 -rss_limit_mb=4096 -artifact_prefix=crashes/$t- corpus/$t
+          done
+      - name: Upload the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crashes
+          path: crashes/
+
+  warnings:
+    # the warnings build.yml does not ask for, counted by kind: a baseline to work down, not a gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+      - name: Build LevelDB (the pinned release)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+      - name: Build with extra warnings
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wshadow -Wimplicit-fallthrough -Wnull-dereference" -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc) 2>&1 | tee ../warnings.log
+      - name: Count them
+        run: |
+          {
+            echo "### Warnings by kind (each place once)"
+            echo '```'
+            grep -E "warning:" warnings.log | sort -u | grep -oE "\[-W[^]]+\]" | sort | uniq -c | sort -rn
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+      - name: Build LevelDB (the pinned release)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+      - name: Build
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=ON -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc)
+      - name: Unit tests
+        run: cd build && ./test_corgicoin
+      - name: Functional tests
+        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind
+
+  previous-release:
+    # build.yml runs the cross-binary test against an old release; this one against the last: a data directory and wallet either can open
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+      - name: Build LevelDB (the pinned release)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+      - name: Build daemon
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc) corgicoind
+      - name: Fetch the last release
+        run: |
+          # update the version and the checksum (SHA256SUMS of the release) with each release
+          curl -fsSL -o prev.tar.gz https://github.com/corgicoin/corgicoin/releases/download/v4.15.0.0/corgicoin-v4.15.0.0-linux-x64.tar.gz
+          echo "daa0cc121d74cb87283ef6af39ee9e1e12b235a042f29ca0aa245a5da2cd359c  prev.tar.gz" | sha256sum -c -
+          mkdir prev && tar xzf prev.tar.gz -C prev
+      - name: Cross-binary and upgrade tests
+        run: CORGICOIND_ALT="$PWD/prev/corgicoin-v4.15.0.0-linux-x64/corgicoind" python3 test/functional/test_runner.py --corgicoind build/corgicoind feature_cross_binary.py
+
+  headers-first-everywhere:
+    # plan 7.2: the whole functional suite with -headersfirst=1 on every node, to see what still depends on the old way of syncing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+      - name: Build LevelDB (the pinned release)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+      - name: Build daemon
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc) corgicoind
+      - name: Functional tests with headers-first on
+        run: CORGI_TEST_NODE_ARGS="-headersfirst=1" python3 test/functional/test_runner.py --corgicoind build/corgicoind

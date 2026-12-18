@@ -10,7 +10,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-linux:
@@ -362,6 +362,11 @@ jobs:
     needs: [build-linux, build-linux-ubuntu2604, build-macos, build-macos-qt, build-windows, build-windows-qt]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # only this job writes: the release itself, and a signed record that these files came out of this workflow run
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -407,6 +412,11 @@ jobs:
 
           (cd out && sha256sum * > SHA256SUMS)
           ls -la out/
+
+      - name: Attest where the files were built (gh attestation verify <file> --repo corgicoin/corgicoin)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: out/*
 
       - name: Create GitHub Release
         env:
