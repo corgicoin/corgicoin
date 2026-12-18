@@ -3209,7 +3209,11 @@ void SyncBlockFile()
         nBlockFileUnsynced = nFile;
         return;
     }
-    FileCommit(file);
+    if (!FileCommit(file))
+    {
+        LogError("SyncBlockFile() : the block file blk%04u.dat could not be synced to disk", nFile);
+        nBlockFileUnsynced = nFile;     // not synced: tried again before the next checkpoint
+    }
     fclose(file);
 }
 
