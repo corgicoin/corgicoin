@@ -335,7 +335,8 @@ std::string HelpMessage()
         "  -walletkdf=scrypt      " + _("Derive the wallet passphrase key with scrypt (memory hard) when encrypting or changing the passphrase. Releases before 4.11 cannot open such a wallet; a wallet that has it keeps it (default: the older iterated hash)") + "\n" +
         "  -maxtxfee=<amt>        " + _("Refuse to make a transaction that pays more than <amt> in fees (default: 10000)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
-        "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
+                "  -checkwallet           " + _("Check the wallet's keys at start-up, as verifywallet does, and warn of problems (default: 0)") + "\n" +
+"  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-6, default: 1)") + "\n" +
         "  -loadblock=<file>      " + _("Imports blocks from external blk000?.dat file") + "\n" +
         "  -?                     " + _("This help message") + "\n";
@@ -802,6 +803,21 @@ bool AppInit2()
         }
         else
             strErrors << _("Error loading wallet.dat") << "\n";
+    }
+
+    // -checkwallet: the check of the verifywallet RPC, at every start. It reports and does not stop the node: a damaged
+    // wallet is better open, so that what can be spent or dumped still can.
+    if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK)
+    {
+        int nKeys = 0, nHDKeys = 0;
+        std::vector<std::string> vProblems;
+        if (!pwalletMain->VerifyKeys(nKeys, nHDKeys, vProblems))
+            vProblems.push_back("the check could not be run");
+        for (const std::string& strProblem : vProblems)
+            LogPrintf("-checkwallet: %s\n", strProblem.c_str());
+        LogPrintf("-checkwallet: %d keys and %d HD keys checked, %u problems\n", nKeys, nHDKeys, (unsigned)vProblems.size());
+        if (!vProblems.empty())
+            InitWarning(_("The wallet check found problems: see debug.log, and back up wallet.dat before doing anything else"));
     }
 
     if (GetBoolArg("-upgradewallet", fFirstRun))

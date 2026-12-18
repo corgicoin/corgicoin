@@ -141,6 +141,7 @@ TESTS = [
     "rpc_metrics.py",
     "wallet_watchonly.py",
     "wallet_verify.py",
+    "wallet_check_startup.py",
     "wallet_backup_encrypted.py",
     "wallet_key_metadata.py",
     "wallet_fundraw.py",
