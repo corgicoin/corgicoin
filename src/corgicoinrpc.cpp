@@ -5819,7 +5819,8 @@ static void WaitForNewWork(const json_spirit::Array& params)
 {
     if (params.size() != 1 || params[0].type() != obj_type)
         return;
-    const Value& val = find_value(params[0].get_obj(), "longpollid");
+    const Object oparam = params[0].get_obj();       // a copy: a reference into what get_obj() returns may not live on
+    const Value val = find_value(oparam, "longpollid");
     if (val.type() == null_type)
         return;
     if (val.type() != str_type || val.get_str().size() <= 64)

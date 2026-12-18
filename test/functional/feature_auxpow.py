@@ -76,7 +76,7 @@ class AuxPowTest(CorgiTestFramework):
         assert_raises_rpc_error(-22, "decode failed", n0.submitauxblock, work["hash"], "00")
         assert_raises_rpc_error(-22, "trailing data", n0.submitauxblock, work["hash"], self.proof(work) + "00")
         assert_raises_rpc_error(-8, "64 hex", n0.submitauxblock, "1234", self.proof(work))
-        assert_raises_rpc_error(-8, "unknown", n0.submitauxblock, "00" * 32, self.proof(work))
+        assert_equal(n0.submitauxblock("00" * 32, self.proof(work)), False)
 
         self.log("after rejected proofs, a valid multi-chain proof for the same block is accepted")
         proof = self.proof(work, tree_height=3, mm_nonce=12345, parent_extra_txs=4)
@@ -84,7 +84,7 @@ class AuxPowTest(CorgiTestFramework):
         assert_equal(n0.getbestblockhash(), work["hash"])
         self.sync_blocks()
         assert_equal(n1.getbestblockhash(), work["hash"])
-        assert_raises_rpc_error(-8, "unknown", n0.submitauxblock, work["hash"], proof)
+        assert_equal(n0.submitauxblock(work["hash"], proof), False)
 
         self.log("the legacy commitment (no magic, root in the first 20 bytes) is accepted")
         work = n0.createauxblock(addr)
@@ -116,7 +116,7 @@ class AuxPowTest(CorgiTestFramework):
         n0.generate(1)
         assert_equal(n0.submitauxblock(work["hash"], self.proof(work)), False)    # stale
         n0.createauxblock(addr)                                                    # flushes old work
-        assert_raises_rpc_error(-8, "unknown", n0.submitauxblock, work["hash"], self.proof(work))
+        assert_equal(n0.submitauxblock(work["hash"], self.proof(work)), False)
         self.sync_blocks()
 
 

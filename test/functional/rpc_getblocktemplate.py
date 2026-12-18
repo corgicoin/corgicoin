@@ -25,9 +25,7 @@ class GetBlockTemplateTest(CorgiTestFramework):
         assert_equal(node.getblocktemplate({})["height"], 1)
         assert_raises_rpc_error(-8, None, node.getblocktemplate, "template")
 
-        # no longpollid: under BIP 22 a client that sees one sends it back and expects the call to wait, and this one
-        # cannot (it would hold cs_main for the whole poll), so those clients would busy-loop on it
-        assert "longpollid" not in t
+        assert t["longpollid"].startswith(t["previousblockhash"])        # what a long poll waits for: rpc_pool_features.py
 
         self.log("submit: duplicate, undecodable data, rejected")
         raw = []
