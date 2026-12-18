@@ -1325,14 +1325,15 @@ bool RenameOver(std::filesystem::path src, std::filesystem::path dest)
 #endif /* WIN32 */
 }
 
-void FileCommit(FILE *fileout)
+bool FileCommit(FILE *fileout)
 {
-    fflush(fileout);                // harmless if redundantly called
+    bool fOk = fflush(fileout) == 0;    // harmless if redundantly called
 #ifdef WIN32
-    _commit(_fileno(fileout));
+    fOk = _commit(_fileno(fileout)) == 0 && fOk;
 #else
-    fsync(fileno(fileout));
+    fOk = fsync(fileno(fileout)) == 0 && fOk;
 #endif
+    return fOk && !ferror(fileout);
 }
 
 int GetFilesize(FILE* file)

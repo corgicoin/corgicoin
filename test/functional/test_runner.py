@@ -70,6 +70,7 @@ TESTS = [
     "rpc_createauxblock.py",
     "rpc_createauxblock_cache.py",
     "feature_auxpow.py",
+    "feature_index_write_failure.py",
     "rpc_mempool_verify.py",
     "rpc_gettxout.py",
     "rpc_getblock_verbose.py",
