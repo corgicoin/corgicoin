@@ -9,6 +9,9 @@ The **Burns** page decodes every OP_RETURN burn via the `decodeburn` RPC —
 partner tag, Solana destination, amount — making the cross-chain bridge
 publicly auditable (every Solana-side reward links back to a CORG burn tx).
 
+`GET /api/health` is for monitoring: 200 when the node answers and the index is at most 5 blocks behind it, 503 with the
+reason otherwise.
+
 ## Run
 
 ```bash

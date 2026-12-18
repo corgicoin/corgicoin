@@ -94,6 +94,21 @@ def test_address_totals_cover_every_output_but_the_list_is_capped(client):
     assert j["balance"] == 500000000 + unspent_small * 1000
 
 
+def test_health_says_how_far_the_index_is_behind(client):
+    r = client.get("/api/health")                        # the node says 120, the index has 100
+    assert r.status_code == 503 and r.get_json()["lag"] == 20
+    client.db.execute("INSERT INTO blocks VALUES (118, 'h118', 1700000000, '1d00ffff', 1.0, 300, 1)")
+    client.db.commit()
+    r = client.get("/api/health")
+    assert r.status_code == 200 and r.get_json() == {"ok": True, "node_height": 120, "index_height": 118, "lag": 2}
+
+    def down(method, *params):
+        raise RuntimeError("refused")
+    client.rpc.call = down
+    r = client.get("/api/health")
+    assert r.status_code == 503 and r.get_json()["ok"] is False
+
+
 def test_rawtx(client):
     assert client.get(f"/api/rawtx/{TXID}").get_json()["hex"] == "0100000000"
     assert client.get("/api/rawtx/nothex").status_code == 400

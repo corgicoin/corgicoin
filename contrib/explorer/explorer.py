@@ -571,6 +571,9 @@ def svg_line_chart(values, color="#4caf50", w=920, h=220, pad=34, fmt="{:.4g}"):
     )
 
 
+HEALTH_MAX_LAG = 5      # blocks the index may trail the node before /api/health says so
+
+
 def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, trust_proxy: bool = False) -> Flask:
     app = Flask(__name__)
     if trust_proxy:
@@ -842,6 +845,22 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
         except Exception:
             out["softforks"] = None
         return jsonify(out)
+
+    # For monitoring: 200 when the node answers and the index is close behind it, 503 otherwise. No addresses or peers.
+    @app.route("/api/health")
+    def api_health():
+        row = db().execute("SELECT MAX(height) h FROM blocks").fetchone()
+        indexed = row["h"]
+        try:
+            node = int(rpc.call("getblockcount"))
+        except Exception:
+            return jsonify({"ok": False, "problem": "the node does not answer", "node_height": None, "index_height": indexed}), 503
+        lag = node - indexed if indexed is not None else node + 1
+        ok = lag <= HEALTH_MAX_LAG
+        body = {"ok": ok, "node_height": node, "index_height": indexed, "lag": lag}
+        if not ok:
+            body["problem"] = "the index is %d blocks behind the node" % lag
+        return jsonify(body), 200 if ok else 503
 
     @app.route("/api/block/<ref>")
     def api_block(ref):
