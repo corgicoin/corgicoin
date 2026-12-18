@@ -60,6 +60,7 @@ class SalvageTest(CorgiTestFramework):
                             "-listen=0", "-port=%d" % node.p2p_port, "-rpcport=%d" % node.rpc_port],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         assert r.returncode != 0, r
+        assert b"EXCEPTION" not in r.stderr, r       # it says why, it does not crash
         assert_equal(digest(wallet), sha)
 
 

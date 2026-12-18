@@ -5,6 +5,7 @@
 #include "walletstorage.h"
 
 #include "db.h"
+#include "key.h"
 #include "logging.h"
 #include "util.h"
 
@@ -214,6 +215,37 @@ static std::string RecordType(const std::vector<unsigned char>& vchKey)
     return strType;
 }
 
+// whether a "key" record holds the private key of the public key it is filed under, as the wallet's load requires
+static bool IsKeyPair(const std::vector<unsigned char>& vchKey, const std::vector<unsigned char>& vchValue)
+{
+    try {
+        CDataStream ssKey(vchKey, SER_DISK, CLIENT_VERSION);
+        CDataStream ssValue(vchValue, SER_DISK, CLIENT_VERSION);
+        std::string strType;
+        std::vector<unsigned char> vchPubKey;
+        CPrivKey pkey;
+        ssKey >> strType >> vchPubKey;
+        ssValue >> pkey;
+        CKey key;
+        key.SetPubKey(vchPubKey);
+        return key.SetPrivKey(pkey) && key.GetPubKey() == vchPubKey && key.IsValid();
+    }
+    catch (const std::exception&) {
+        return false;
+    }
+}
+
+static bool HasKey(const std::map<std::vector<unsigned char>, std::vector<unsigned char> >& mapRecords)
+{
+    for (const auto& record : mapRecords)
+    {
+        const std::string strType = RecordType(record.first);
+        if (strType == "key" || strType == "wkey" || strType == "ckey")
+            return true;
+    }
+    return false;
+}
+
 bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
 {
     if (!bitdb.Open(GetDataDir()))
@@ -259,9 +291,9 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
             std::filesystem::rename(GetDataDir() / strBackup, GetDataDir() / strFile, ec);
     };
 
-    // Two passes. A plain salvage returns the records the file holds now. An aggressive one also digs out what is on damaged
-    // or freed pages: old copies of records, and "UNKNOWN_KEY"/"UNKNOWN_DATA" where it found only half of one. So the plain
-    // pass goes first and the aggressive one only adds records under keys the first did not return.
+    // A plain salvage returns the records the file holds now. An aggressive one also digs out what is on damaged or freed
+    // pages: old copies of records, halves of them, and "UNKNOWN_KEY"/"UNKNOWN_DATA". So it runs only when the plain pass
+    // finds damage or no key, and then adds nothing but keys, under names the plain pass did not return.
     static const std::set<std::string> setKeep = {"key", "wkey", "ckey", "mkey", "keymeta", "hdmnemonic", "chdmnemonic", "hdseedid", "hdchain",
                                                   "name", "cscript", "watchs", "defaultkey", "minversion"};
     static const std::string strLostKey = "UNKNOWN_KEY", strLostValue = "UNKNOWN_DATA";
@@ -269,10 +301,19 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
     int ret = 0;
     for (const u_int32_t nFlags : {static_cast<u_int32_t>(DB_SALVAGE), static_cast<u_int32_t>(DB_SALVAGE | DB_AGGRESSIVE)})
     {
+        const bool fAggressive = (nFlags & DB_AGGRESSIVE) != 0;
+        if (fAggressive && ret == 0 && HasKey(mapRecords))
+            break;
         std::stringstream strDump;
         {
             Db db(&bitdb.dbenv, 0);
-            const int retPass = db.verify(strBackup.c_str(), nullptr, &strDump, nFlags);
+            int retPass = 0;
+            try {
+                retPass = db.verify(strBackup.c_str(), nullptr, &strDump, nFlags);
+            }
+            catch (const DbException& e) {
+                retPass = e.get_errno();        // thrown past here, the file would stay under its backup name
+            }
             if (retPass != 0 && retPass != DB_VERIFY_BAD)
                 ret = retPass;
         }
@@ -308,7 +349,10 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
             catch (const std::exception&) {
                 continue;
             }
-            if (setKeep.count(strType))
+            const bool fKeyRecord = strType == "key" || strType == "wkey" || strType == "ckey" || strType == "mkey";
+            if (strType == "key" && !IsKeyPair(vchKey, vchValue))
+                continue;                       // the load would call the whole wallet corrupt for it
+            if (setKeep.count(strType) && (fKeyRecord || !fAggressive))
                 mapRecords.insert(std::make_pair(vchKey, vchValue));     // an earlier record under the same key stays
         }
     }
@@ -337,8 +381,8 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
         return false;
     }
 
-    bool fOk;
-    {
+    bool fOk = false;
+    try {
         Db db(&bitdb.dbenv, 0);
         fOk = db.open(nullptr, strFile.c_str(), "main", DB_BTREE, DB_CREATE, 0) == 0;
         for (auto& record : mapRecords)
@@ -350,6 +394,9 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
             fOk = db.put(nullptr, &datKey, &datValue, 0) == 0;
         }
         fOk = db.close(0) == 0 && fOk;
+    }
+    catch (const DbException&) {
+        fOk = false;
     }
     for (auto& record : mapRecords)
         if (!record.second.empty())
