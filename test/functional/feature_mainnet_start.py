@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A node with mainnet parameters (everything else here runs regtest): it starts on an empty data directory, has the genesis
 block it should and the minimum chain work set, and stops cleanly. It connects to nothing and listens to nobody."""
+import json
 import os
 import subprocess
 
@@ -31,8 +32,8 @@ class MainnetStartTest(CorgiTestFramework):
             wait_until(lambda: rpc("getblockcount") is not None, timeout=120, what="the mainnet node's RPC")
             assert_equal(rpc("getblockcount"), "0")
             assert_equal(rpc("getblockhash", "0"), GENESIS)
-            chain = rpc("getblockchaininfo")
-            assert '"minimumchainwork" : "' in chain and '"minimumchainwork" : "0"' not in chain, chain
+            work = json.loads(rpc("getblockchaininfo"))["minimumchainwork"]
+            assert int(work, 16) > 0, work
             rpc("stop")
             assert_equal(p.wait(timeout=60), 0)
         finally:
