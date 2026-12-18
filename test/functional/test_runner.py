@@ -146,6 +146,7 @@ TESTS = [
     "feature_bootstrap_export.py",
     "feature_loadblock_missing.py",
     "feature_blockfile_sync.py",
+    "feature_index_write_failure.py",
     "rpc_minimum_chain_work.py",
     "rpc_reorg_postponed.py",
     "feature_maxreorgdepth.py",

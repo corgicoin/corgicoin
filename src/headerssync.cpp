@@ -396,6 +396,14 @@ CBlockIndex* HeadersTakeIndexFor(const uint256& hash)
     return pindex;
 }
 
+void HeadersGiveBackIndex(CBlockIndex* pindex, const uint256& hash)
+{
+    pindex->nFile = 0;                  // a header has no data
+    pindex->nBlockPos = 0;
+    auto mh = mapHeaderIndex.insert({hash, pindex}).first;
+    pindex->phashBlock = &mh->first;
+}
+
 bool HaveHeaderFor(const uint256& hash)
 {
     return mapHeaderIndex.count(hash) != 0;
