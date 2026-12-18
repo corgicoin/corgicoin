@@ -182,7 +182,6 @@ def unlisted_tests():
     return found
 
 
-def run(name, binary):
 def run(name, binary, retries=0, skip_code=None):
     """Run one test. A failure is run again up to `retries` times; the result says how many runs it took (1 = first time)."""
     start = time.time()
