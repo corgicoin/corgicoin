@@ -20,6 +20,31 @@ set, and download with `EXPECT_VERSION=<the version you meant>` set for `verify-
 Keep the signing key off the build machine and off the machines that run CI. A release built by a compromised build machine and
 signed by a good key on that machine is still a bad release.
 
+## A signed bootstrap file
+
+A new node can be started from a file of blocks instead of fetching them from peers.
+
+Whoever publishes it, on a synced node (the node is busy while the export runs):
+
+```
+corgicoind exportblocks /path/to/release/bootstrap.dat
+RELEASE_VERSION=bootstrap-<height> contrib/release/make-manifest.sh /path/to/release <key-id>
+```
+
+and publishes the three files of that directory, `bootstrap.dat`, `SHA256SUMS` and `SHA256SUMS.asc`.
+
+Whoever uses it:
+
+```
+EXPECT_VERSION=bootstrap-<height> contrib/release/verify-release.sh <dir> <fingerprint> <public-key-file>
+corgicoind -loadblock=<dir>/bootstrap.dat
+```
+
+The node checks every block of the file as it would check a block from a peer, so a bad file cannot make it accept an
+invalid chain. What the signature saves you from is loading a file that someone has altered: wasted time, or a valid but
+stale or side chain that the node then has to reorganize away from once it hears from the network. It is **not** a snapshot
+of the coin set that could be taken on trust, and it does not skip any validation.
+
 ## What this does not give you yet
 
 - **Reproducible builds.** Nothing here shows that the published binaries are what the source produces. For that, two people build
