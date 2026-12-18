@@ -782,6 +782,7 @@ public:
     // between nodes running old code and nodes running
     // new code.
     static void ClearBanned(); // needed for unit testing
+    static const unsigned int MAX_BANNED = 10000;     // entries of the ban list: past it the one that ends soonest makes room
     static bool IsBanned(CNetAddr ip);
     // Ban an address until nBanUntil (unix time). Keeps the later of an
     // existing and the new expiry unless fOverwrite.

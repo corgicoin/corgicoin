@@ -4402,6 +4402,9 @@ bool ProcessMessages(CNode* pfrom)
 
     while(true)
     {
+        // a peer that is to be disconnected (banned, or a protocol violation) is not listened to any further
+        if (pfrom->fDisconnect)
+            break;
         // Don't bother if send buffer is too full to respond anyway
         if (pfrom->vSend.size() >= SendBufferSize())
             break;
@@ -4482,11 +4485,13 @@ bool ProcessMessages(CNode* pfrom)
             {
                 // Allow exceptions from underlength message on vRecv
                 LogPrintf("ProcessMessages(%s, %u bytes) : Exception '%s' caught, normally caused by a message being shorter than its stated length\n", strCommand.c_str(), nMessageSize, e.what());
+                pfrom->Misbehaving(1);       // small: an honest peer of another version must not reach the ban score by it
             }
             else if (strstr(e.what(), "size too large"))
             {
                 // Allow exceptions from overlong size
                 LogPrintf("ProcessMessages(%s, %u bytes) : Exception '%s' caught\n", strCommand.c_str(), nMessageSize, e.what());
+                pfrom->Misbehaving(10);
             }
             else
             {

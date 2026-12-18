@@ -660,6 +660,14 @@ void CNode::ClearBanned()
 void CNode::Ban(const CNetAddr& ip, int64 nBanUntil, bool fOverwrite)
 {
     LOCK(cs_setBanned);
+    if (setBanned.size() >= MAX_BANNED && !setBanned.count(ip))
+    {
+        auto itSoonest = setBanned.begin();
+        for (auto it = setBanned.begin(); it != setBanned.end(); ++it)
+            if (it->second < itSoonest->second)
+                itSoonest = it;
+        setBanned.erase(itSoonest);
+    }
     int64& t = setBanned[ip];
     if (fOverwrite || t < nBanUntil)
         t = nBanUntil;
@@ -713,11 +721,11 @@ bool CNode::IsBanned(CNetAddr ip)
     bool fResult = false;
     {
         LOCK(cs_setBanned);
-        auto i = setBanned.find(ip);
-        if (i != setBanned.end())
+        // the address itself (setban), or the prefix a misbehaving peer of it was banned by
+        for (const CNetAddr& key : {ip, ip.BanPrefix()})
         {
-            int64 t = (*i).second;
-            if (GetTime() < t)
+            auto i = setBanned.find(key);
+            if (i != setBanned.end() && GetTime() < i->second)
                 fResult = true;
         }
     }
@@ -736,7 +744,7 @@ bool CNode::Misbehaving(int howmuch)
     if (nMisbehavior >= GetArg("-banscore", 100))
     {
         int64 banTime = GetTime()+GetArg("-bantime", 60*60*24);  // Default 24-hour ban
-        Ban(addr, banTime);
+        Ban(addr.BanPrefix(), banTime);
         CloseSocketDisconnect();
         LogPrintf("Disconnected %s for misbehavior (score=%d)\n", addrName.c_str(), nMisbehavior);
         return true;

@@ -626,6 +626,15 @@ bool CNetAddr::IsIPv6() const
     return (!IsIPv4() && !IsTor() && !IsI2P());
 }
 
+// A host with IPv6 usually has a whole /64 to itself: banning one address of it would ban nothing
+CNetAddr CNetAddr::BanPrefix() const
+{
+    CNetAddr prefix(*this);
+    if (IsIPv6())
+        memset(prefix.ip + 8, 0, 8);
+    return prefix;
+}
+
 bool CNetAddr::IsRFC1918() const
 {
     return IsIPv4() && (
