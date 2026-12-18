@@ -2436,7 +2436,7 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
     {
         CBlock block;
         if (!block.ReadFromDisk(pindex))
-            return LogError("Reorganize() : ReadFromDisk for disconnect failed");
+            return LogError("Reorganize() : DisconnectBlock %s failed: the block cannot be read", pindex->GetBlockHash().ToString().substr(0,20).c_str());
         if (!block.DisconnectBlock(txdb, pindex))
             return LogError("Reorganize() : DisconnectBlock %s failed", pindex->GetBlockHash().ToString().substr(0,20).c_str());
 
