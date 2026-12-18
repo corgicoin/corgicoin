@@ -44,6 +44,14 @@ std::string Key(char chType, const uint256& hash)
     return strKey;
 }
 
+// Reads that decide what is spent verify the block they come from
+static leveldb::ReadOptions CheckedRead()
+{
+    leveldb::ReadOptions options;
+    options.verify_checksums = true;
+    return options;
+}
+
 template<typename T>
 bool Get(char chType, const uint256& hash, T& value)
 {
@@ -236,14 +244,6 @@ void CloseDb()
 {
     delete pdb;
     pdb = nullptr;
-}
-
-// Reads that decide what is spent verify the block they come from
-static leveldb::ReadOptions CheckedRead()
-{
-    leveldb::ReadOptions options;
-    options.verify_checksums = true;
-    return options;
 }
 
 bool OpenDb(bool fWipe)
