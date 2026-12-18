@@ -37,6 +37,9 @@ constexpr unsigned int MAX_BLOCK_SIZE = 1000000;
 constexpr unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
 constexpr unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
 /** Relay policy, not consensus: the largest transaction and the most signature operations one transaction may have. */
+/** Unconfirmed transactions in one chain, the transaction itself included; enforced with -mempoolreplacement */
+constexpr unsigned int DEFAULT_ANCESTOR_LIMIT = 25;
+constexpr unsigned int DEFAULT_DESCENDANT_LIMIT = 25;
 constexpr unsigned int MAX_STANDARD_TX_SIZE = 100000;
 constexpr unsigned int MAX_STANDARD_TX_SIGOPS = MAX_BLOCK_SIGOPS/5;
 constexpr unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;

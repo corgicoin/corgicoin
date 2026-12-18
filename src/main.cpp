@@ -512,6 +512,52 @@ static CCriticalSection csFreeRelay;
 static double dFreeRelayCount = 0;
 static int64 nFreeRelayLast = 0;
 
+// True if tx keeps within -limitancestorcount and -limitdescendantcount, both counted with the transaction itself. What a
+// replacement evicts (setEvict) does not count. Both walks stop at their limit. The caller holds pool.cs.
+static bool ChainWithinLimits(const CTxMemPool& pool, const CTransaction& tx, const std::set<uint256>& setEvict)
+{
+    const size_t nAncestorLimit = GetArg("-limitancestorcount", DEFAULT_ANCESTOR_LIMIT);
+    const size_t nDescendantLimit = GetArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT);
+
+    std::set<uint256> setAncestors;
+    std::vector<const CTransaction*> vWork(1, &tx);
+    while (!vWork.empty())
+    {
+        const CTransaction* ptx = vWork.back();
+        vWork.pop_back();
+        for (const CTxIn& txin : ptx->vin)
+        {
+            auto it = pool.mapTx.find(txin.prevout.hash);
+            if (it == pool.mapTx.end() || !setAncestors.insert(it->first).second)
+                continue;
+            if (setAncestors.size() + 1 > nAncestorLimit)
+                return false;
+            vWork.push_back(&it->second);
+        }
+    }
+
+    for (const uint256& hashAncestor : setAncestors)
+    {
+        std::set<uint256> setDescendants;
+        std::vector<uint256> vNext(1, hashAncestor);
+        while (!vNext.empty())
+        {
+            const uint256 h = vNext.back();
+            vNext.pop_back();
+            for (auto itSpend = pool.mapNextTx.lower_bound(COutPoint(h, 0)); itSpend != pool.mapNextTx.end() && itSpend->first.hash == h; ++itSpend)
+            {
+                const uint256 hashSpender = itSpend->second.ptx->GetHash();
+                if (setEvict.count(hashSpender) || !setDescendants.insert(hashSpender).second)
+                    continue;
+                if (setDescendants.size() + 2 > nDescendantLimit)      // the ancestor itself, and tx
+                    return false;
+                vNext.push_back(hashSpender);
+            }
+        }
+    }
+    return true;
+}
+
 bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
                         bool* pfMissingInputs, CTxAcceptCheck* pcheck)
 {
@@ -697,6 +743,15 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
                         return RejectTx(pcheck, "replacement-feerate-too-low");
                 }
             }
+        }
+
+        // With replacement on, how much may hang on one unconfirmed transaction is bounded, so that a replacement of it stays
+        // possible: without this, enough cheap children push it past what a replacement may evict
+        if (GetBoolArg("-mempoolreplacement", false))
+        {
+            LOCK(cs);
+            if (!ChainWithinLimits(*this, tx, setEvict))
+                return RejectTx(pcheck, "too-long-mempool-chain", LogError("CTxMemPool::accept() : %s makes too long a chain of unconfirmed transactions", hash.ToString().substr(0,10).c_str()));
         }
 
         // Continuously rate-limit free transactions
