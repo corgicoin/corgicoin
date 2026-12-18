@@ -109,6 +109,42 @@ jobs:
       - name: Run the signature functional tests (regtest)
         run: python3 test/functional/test_runner.py --corgicoind build/corgicoind rpc_standard_signatures.py rpc_sighash_single.py rpc_multisig_limits.py wallet_send.py feature_regtest_basics.py
 
+  build-linux-sqlite:
+    # SQLite wallets (-DUSE_SQLITE=ON, off by default): the daemon is built with them and the wallet tests run, including wallet_sqlite.py,
+    # which skips itself in a build without SQLite.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y \
+            build-essential \
+            cmake \
+            libboost-all-dev \
+            libssl-dev \
+            libdb++-dev \
+            libminiupnpc-dev \
+            libsqlite3-dev
+
+      - name: Build LevelDB (the pinned release, static, the same on every platform)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+
+      - name: Build daemon
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=ON -DUSE_SQLITE=ON \
+            -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc)
+
+      - name: Run tests
+        run: cd build && ./test_corgicoin
+
+      - name: Run the wallet functional tests (regtest)
+        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind wallet_sqlite.py wallet_encryption.py wallet_backup.py wallet_rewrite_safety.py wallet_send.py
+
   sanitizers:
     # Unit tests under AddressSanitizer (memory errors, leaks), UBSan (undefined behaviour) and the
     # standard library's assertions (-D_GLIBCXX_ASSERTIONS), which stop on out-of-range vector access

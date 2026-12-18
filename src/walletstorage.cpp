@@ -5,6 +5,16 @@
 #include "walletstorage.h"
 
 #include "db.h"
+#include "logging.h"
+#include "util.h"
+
+#include <openssl/crypto.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <filesystem>
+#include <vector>
 
 namespace {
 
@@ -65,12 +75,267 @@ public:
 
 } // namespace
 
+namespace {
+
+/** What a wallet that could not be opened is: every call fails (as an unopened CDB always did), so that the caller's error handling is the one it has. */
+class CUnavailableWalletStorage : public CWalletStorage
+{
+public:
+    bool Read(CDataStream&, CDataStream&) override { return false; }
+    bool Write(CDataStream&, CDataStream&, bool) override { return false; }
+    bool Erase(CDataStream&) override { return false; }
+    bool Exists(CDataStream&) override { return false; }
+    std::unique_ptr<Cursor> OpenCursor() override { return nullptr; }
+    bool TxnBegin() override { return false; }
+    bool TxnCommit() override { return false; }
+    bool TxnAbort() override { return false; }
+    void Close() override {}
+};
+
+bool BackupBerkeleyWallet(const std::string& strFile, const std::string& strDest)
+{
+    while (!fShutdown)
+    {
+        {
+            LOCK(bitdb.cs_db);
+            if (!bitdb.mapFileUseCount.count(strFile) || bitdb.mapFileUseCount[strFile] == 0)
+            {
+                // Flush log data to the dat file
+                bitdb.CloseDb(strFile);
+                bitdb.CheckpointLSN(strFile);
+                bitdb.mapFileUseCount.erase(strFile);
+
+                // Copy wallet.dat
+                std::filesystem::path pathSrc = GetDataDir() / strFile;
+                std::filesystem::path pathDest(strDest);
+                if (std::filesystem::is_directory(pathDest))
+                    pathDest /= strFile;
+
+                // Copy beside the destination and move it into place when complete and the same size as the
+                // source: a failure part way (disk full, a network share) must not destroy the previous backup
+                const std::filesystem::path pathTmp = pathDest.string() + ".tmp";
+                try {
+                    std::filesystem::copy_file(pathSrc, pathTmp, std::filesystem::copy_options::overwrite_existing);
+                    if (std::filesystem::file_size(pathTmp) != std::filesystem::file_size(pathSrc))
+                        throw std::filesystem::filesystem_error("copy is not the size of the original",
+                                                                pathTmp, std::make_error_code(std::errc::io_error));
+                    std::filesystem::rename(pathTmp, pathDest);
+                    LogPrintf("copied %s to %s\n", strFile.c_str(), pathDest.string().c_str());
+                    return true;
+                } catch(const std::filesystem::filesystem_error &e) {
+                    std::error_code ecRemove;
+                    std::filesystem::remove(pathTmp, ecRemove);
+                    LogPrintf("error copying %s to %s - %s\n", strFile.c_str(), pathDest.string().c_str(), e.what());
+                    return false;
+                }
+            }
+        }
+        Sleep(100);
+    }
+    return false;
+}
+
+} // namespace
+
+bool IsSqliteWalletFile(const std::string& strFile)
+{
+    static const std::string strSuffix = ".sqlite";
+    return strFile.size() > strSuffix.size() && strFile.compare(strFile.size() - strSuffix.size(), strSuffix.size(), strSuffix) == 0;
+}
+
+bool WalletStorageAvailable(const std::string& strFile)
+{
+    return !IsSqliteWalletFile(strFile) || SqliteWalletAvailable();
+}
+
 bool RewriteWalletStorage(const std::string& strFile, const char* pszSkip)
 {
+    if (IsSqliteWalletFile(strFile))
+        return RewriteSqliteWallet(strFile, pszSkip);
     return CDB::Rewrite(strFile, pszSkip);
+}
+
+bool IsPlainFileName(const std::string& str)
+{
+    return !str.empty() && str != "." && str != ".." && str.find_first_of("/\\:") == std::string::npos;
+}
+
+bool IsReservedWalletFileName(const std::string& str)
+{
+    std::string s(str);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    // (what else lives in the data directory, and what SQLite and Berkeley DB make beside a wallet)
+    static const char* const vReserved[] = {"blkindex.dat", "peers.dat", "debug.log", ".lock", "corgicoin.conf", "corgicoind.pid", "addr.dat"};
+    for (const char* p : vReserved)
+        if (s == p)
+            return true;
+    for (const char* suffix : {"-wal", "-shm", "-journal", ".tmp", ".rewrite", ".rewrite-orig"})
+    {
+        const size_t n = strlen(suffix);
+        if (s.size() > n && s.compare(s.size() - n, n, suffix) == 0)
+            return true;
+    }
+    return s.compare(0, 3, "blk") == 0 && s.size() > 4 && s.compare(s.size() - 4, 4, ".dat") == 0;
+}
+
+bool BackupWalletStorage(const std::string& strFile, const std::string& strDest)
+{
+    // A backup onto the wallet itself (the data directory as the destination, or its file) would copy the file onto its own pages
+    {
+        std::filesystem::path pathDest(strDest);
+        std::error_code ec;
+        if (std::filesystem::is_directory(pathDest, ec))
+            pathDest /= strFile;
+        const std::filesystem::path pathWallet = GetDataDir() / strFile;
+        if (std::filesystem::exists(pathDest, ec) && std::filesystem::equivalent(pathDest, pathWallet, ec))
+        {
+            LogPrintf("backupwallet: %s is the wallet itself, not a backup of it\n", pathDest.string().c_str());
+            return false;
+        }
+    }
+    if (IsSqliteWalletFile(strFile))
+        return BackupSqliteWallet(strFile, strDest);
+    return BackupBerkeleyWallet(strFile, strDest);
 }
 
 std::unique_ptr<CWalletStorage> OpenWalletStorage(const std::string& strFile, const char* pszMode)
 {
+    if (IsSqliteWalletFile(strFile))
+    {
+        std::unique_ptr<CWalletStorage> storage = OpenSqliteWalletStorage(strFile, pszMode);
+        if (!storage)
+            storage = std::make_unique<CUnavailableWalletStorage>();
+        return storage;
+    }
     return std::make_unique<CBerkeleyWalletStorage>(strFile, pszMode);
+}
+
+namespace {
+
+void RemoveSqliteFiles(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"})
+        std::filesystem::remove(path.string() + suffix, ec);
+}
+
+/** The records of a wallet in key order, whole: [(key, value)], bytes as stored. */
+bool ReadAllRecords(CWalletStorage& storage, std::vector<std::pair<std::vector<char>, std::vector<char>>>& vRecords)
+{
+    std::unique_ptr<CWalletStorage::Cursor> pcursor = storage.OpenCursor();
+    if (!pcursor)
+        return false;
+    while (true)
+    {
+        CDataStream ssKey(SER_DISK, CLIENT_VERSION);
+        CDataStream ssValue(SER_DISK, CLIENT_VERSION);
+        CWalletStorage::Cursor::Result ret = pcursor->Next(ssKey, ssValue);
+        if (ret == CWalletStorage::Cursor::END)
+            return true;
+        if (ret != CWalletStorage::Cursor::OK)
+            return false;
+        vRecords.emplace_back(std::vector<char>(ssKey.begin(), ssKey.end()), std::vector<char>(ssValue.begin(), ssValue.end()));
+    }
+}
+
+void Wipe(std::vector<std::pair<std::vector<char>, std::vector<char>>>& vRecords)
+{
+    for (auto& r : vRecords)
+    {
+        OPENSSL_cleanse(r.first.data(), r.first.size());
+        OPENSSL_cleanse(r.second.data(), r.second.size());
+    }
+}
+
+} // namespace
+
+bool MigrateWalletStorage(const std::string& strFrom, const std::string& strTo, std::string& strError)
+{
+    if (IsSqliteWalletFile(strFrom) || !IsSqliteWalletFile(strTo))
+    {
+        strError = "the wallet to read must be a Berkeley DB file (wallet.dat) and the new one a name that ends in .sqlite";
+        return false;
+    }
+    if (!SqliteWalletAvailable())
+    {
+        strError = "this build has no SQLite support (build with -DUSE_SQLITE=ON)";
+        return false;
+    }
+    const std::filesystem::path pathTo = GetDataDir() / strTo;
+    if (std::filesystem::exists(pathTo))
+    {
+        strError = pathTo.string() + " exists already; it is never overwritten";
+        return false;
+    }
+
+    typedef std::vector<std::pair<std::vector<char>, std::vector<char>>> Records;
+    Records vFrom, vBack;
+    bool fOk = false;
+    {
+        std::unique_ptr<CWalletStorage> from = OpenWalletStorage(strFrom, "r+");
+        if (!ReadAllRecords(*from, vFrom))
+            strError = "could not read " + strFrom;
+        else if (vFrom.empty())
+            strError = strFrom + " has no records";
+        else
+        {
+            std::unique_ptr<CWalletStorage> to = OpenWalletStorage(strTo, "cr+");
+            // everything in one transaction: the new file has all the records or it is removed
+            if (!to->TxnBegin())
+                strError = "could not start a transaction in " + strTo;
+            else
+            {
+                fOk = true;
+                for (auto& r : vFrom)
+                {
+                    CDataStream ssKey(r.first.data(), r.first.data() + r.first.size(), SER_DISK, CLIENT_VERSION);
+                    CDataStream ssValue(r.second.data(), r.second.data() + r.second.size(), SER_DISK, CLIENT_VERSION);
+                    if (!to->Write(ssKey, ssValue, false))
+                    {
+                        strError = "could not write a record to " + strTo;
+                        fOk = false;
+                        break;
+                    }
+                }
+                if (fOk && !to->TxnCommit())
+                {
+                    strError = "could not commit " + strTo;
+                    fOk = false;
+                }
+                if (!fOk)
+                    to->TxnAbort();
+            }
+            to->Close();
+        }
+    }
+    if (fOk && !CheckpointSqliteWallet(strTo))
+    {
+        // (the log holds pages of the wallet that are not in its file yet, and that the copy of the file alone would not have)
+        strError = "could not move the log of " + strTo + " into the file";
+        fOk = false;
+    }
+    if (fOk)
+    {
+        // Read the new file back, as a node would, and compare it with what was read from the old one
+        std::unique_ptr<CWalletStorage> back = OpenWalletStorage(strTo, "r");
+        fOk = ReadAllRecords(*back, vBack) && vBack == vFrom;
+        if (!fOk)
+            strError = "the new wallet read back is not the old one";
+    }
+    if (fOk)
+    {
+        // One file: nothing of the wallet is left in a log beside it
+        std::error_code ecLog;
+        const std::filesystem::path pathWal = pathTo.string() + "-wal";
+        if (std::filesystem::exists(pathWal, ecLog) && std::filesystem::file_size(pathWal, ecLog) != 0)
+        {
+            strError = pathWal.string() + " still holds data";
+            fOk = false;
+        }
+    }
+    Wipe(vFrom);
+    Wipe(vBack);
+    if (!fOk)
+        RemoveSqliteFiles(pathTo);
+    return fOk;
 }
