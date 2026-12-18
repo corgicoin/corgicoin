@@ -2508,16 +2508,16 @@ bool CWallet::TopUpKeyPool()
         {
             {
                 CDeferKeySync defer(fDeferKeySync);
-        while (setKeyPool.size() < (nTargetSize + 1))
-        {
-            int64 nEnd = 1;
-            if (!setKeyPool.empty())
-                nEnd = *(--setKeyPool.end()) + 1;
-            if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
-                throw runtime_error("TopUpKeyPool() : writing generated key failed");
-            setKeyPool.insert(nEnd);
-            LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, (int)setKeyPool.size());
-        }
+                while (setKeyPool.size() < (nTargetSize + 1))
+                {
+                    int64 nEnd = 1;
+                    if (!setKeyPool.empty())
+                        nEnd = *(--setKeyPool.end()) + 1;
+                    if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
+                        throw runtime_error("TopUpKeyPool() : writing generated key failed");
+                    setKeyPool.insert(nEnd);
+                    LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, (int)setKeyPool.size());
+                }
             }
             SyncKeys();
         }
