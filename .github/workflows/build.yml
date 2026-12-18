@@ -77,6 +77,42 @@ jobs:
           name: corgicoind-linux-x64
           path: build/corgicoind
 
+  build-linux-sqlite:
+    # SQLite wallets (-DUSE_SQLITE=ON, off by default): the daemon is built with them and the wallet tests run, including wallet_sqlite.py,
+    # which skips itself in a build without SQLite.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y \
+            build-essential \
+            cmake \
+            libboost-all-dev \
+            libssl-dev \
+            libdb++-dev \
+            libminiupnpc-dev \
+            libsqlite3-dev
+
+      - name: Build LevelDB (the pinned release, static, the same on every platform)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+
+      - name: Build daemon
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=ON -DUSE_SQLITE=ON \
+            -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc)
+
+      - name: Run tests
+        run: cd build && ./test_corgicoin
+
+      - name: Run the wallet functional tests (regtest)
+        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind wallet_sqlite.py wallet_encryption.py wallet_backup.py wallet_rewrite_safety.py wallet_send.py
+
   build-linux-secp256k1:
     # Signature verification with libsecp256k1 (-DUSE_LIBSECP256K1=ON, off by default): the pinned release is built, the unit tests and the
     # signature functional tests run with it, and secp_diff checks it against OpenSSL's ECDSA_verify (what master uses) on two runs of a million cases.
@@ -119,42 +155,6 @@ jobs:
 
       - name: Run the signature functional tests (regtest)
         run: python3 test/functional/test_runner.py --corgicoind build/corgicoind rpc_standard_signatures.py rpc_sighash_single.py rpc_multisig_limits.py wallet_send.py feature_regtest_basics.py
-
-  build-linux-sqlite:
-    # SQLite wallets (-DUSE_SQLITE=ON, off by default): the daemon is built with them and the wallet tests run, including wallet_sqlite.py,
-    # which skips itself in a build without SQLite.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y \
-            build-essential \
-            cmake \
-            libboost-all-dev \
-            libssl-dev \
-            libdb++-dev \
-            libminiupnpc-dev \
-            libsqlite3-dev
-
-      - name: Build LevelDB (the pinned release, static, the same on every platform)
-        run: contrib/build-leveldb.sh "$HOME/leveldb"
-
-      - name: Build daemon
-        run: |
-          mkdir build && cd build
-          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=ON -DUSE_SQLITE=ON \
-            -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
-          make -j$(nproc)
-
-      - name: Run tests
-        run: cd build && ./test_corgicoin
-
-      - name: Run the wallet functional tests (regtest)
-        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind wallet_sqlite.py wallet_encryption.py wallet_backup.py wallet_rewrite_safety.py wallet_send.py
 
   contrib-tests:
     # The bridge, the explorer and the web wallet have tests of their own; nothing ran them before. They need no daemon.
@@ -221,47 +221,6 @@ jobs:
         with:
           name: test-failures-1
           path: test-failures
-
-  tsan:
-    # The functional tests against a ThreadSanitizer build of the daemon (gcc, -O1). REPORT ONLY for now: the job is allowed to
-    # fail (continue-on-error) because the daemon still has data races that this job found (see contrib/tsan/README.md for the
-    # list); make it required once that list is empty. The test framework fails a test whose node prints a ThreadSanitizer report.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
-
-      - name: Build LevelDB (the pinned release, static, the same on every platform)
-        run: contrib/build-leveldb.sh "$HOME/leveldb"
-
-      - name: Build the daemon with ThreadSanitizer
-        run: |
-          mkdir build-tsan && cd build-tsan
-          SAN="-fsanitize=thread -O1 -g -fno-omit-frame-pointer"
-          cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="$SAN" -DCMAKE_C_FLAGS="$SAN" -DCMAKE_EXE_LINKER_FLAGS="$SAN" -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
-          make -j$(nproc) corgicoind
-
-      - name: Run the functional tests under ThreadSanitizer
-        run: |
-          # ThreadSanitizer cannot start with the kernel's default address randomisation on the runner image
-          sudo sysctl -w vm.mmap_rnd_bits=28
-          export TSAN_OPTIONS="halt_on_error=0:second_deadlock_stack=1:history_size=4:suppressions=$GITHUB_WORKSPACE/contrib/tsan/tsan.supp"
-          python3 test/functional/test_runner.py --corgicoind build-tsan/corgicoind -j 3
-
-      - name: Keep the node logs of the failed tests (the full ThreadSanitizer reports are in the stderr files)
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tsan-datadirs
-          path: |
-            /tmp/corgi_func_*/node*/stderr.log
-            /tmp/corgi_func_*/node*/regtest/debug.log
           if-no-files-found: ignore
           retention-days: 14
 
@@ -607,3 +566,46 @@ jobs:
         with:
           name: corgicoind-msys2-windows-x64
           path: build/corgicoind.exe
+
+  tsan:
+    # The functional tests against a ThreadSanitizer build of the daemon (gcc, -O1). REPORT ONLY for now: the job is allowed to
+    # fail (continue-on-error) because the daemon still has data races that this job found (see contrib/tsan/README.md for the
+    # list); make it required once that list is empty. The test framework fails a test whose node prints a ThreadSanitizer report.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+
+      - name: Build LevelDB (the pinned release, static, the same on every platform)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+
+      - name: Build the daemon with ThreadSanitizer
+        run: |
+          mkdir build-tsan && cd build-tsan
+          SAN="-fsanitize=thread -O1 -g -fno-omit-frame-pointer"
+          cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="$SAN" -DCMAKE_C_FLAGS="$SAN" -DCMAKE_EXE_LINKER_FLAGS="$SAN" -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc) corgicoind
+
+      - name: Run the functional tests under ThreadSanitizer
+        run: |
+          # ThreadSanitizer cannot start with the kernel's default address randomisation on the runner image
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          export TSAN_OPTIONS="halt_on_error=0:second_deadlock_stack=1:history_size=4:suppressions=$GITHUB_WORKSPACE/contrib/tsan/tsan.supp"
+          python3 test/functional/test_runner.py --corgicoind build-tsan/corgicoind -j 3
+
+      - name: Keep the node logs of the failed tests (the full ThreadSanitizer reports are in the stderr files)
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tsan-datadirs
+          path: |
+            /tmp/corgi_func_*/node*/stderr.log
+            /tmp/corgi_func_*/node*/regtest/debug.log
+          if-no-files-found: ignore
+          retention-days: 14

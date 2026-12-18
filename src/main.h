@@ -63,13 +63,13 @@ extern CScript COINBASE_FLAGS;
 
 static const uint256 hashGenesisBlockOfficial("0x9c470b340cab2862451303837e1d3ddfeea9ed2eba2c04d206551654cab0b82d");
 
+extern std::atomic<int> nBlockFileUnsynced;   // the block file with data not yet fsynced during initial download, or -1
+void SyncBlockFile();                         // fsync that file: called before the block index is checkpointed, so the index never gets ahead of the data
 extern CCriticalSection cs_main;
 extern std::map<uint256, CBlockIndex*> mapBlockIndex;
 extern uint256 hashGenesisBlock;
 extern CBlockIndex* pindexGenesisBlock;
 extern std::atomic<int> nBestHeight;   // written under cs_main, read by other threads too
-extern std::atomic<int> nBlockFileUnsynced;   // the block file with data not yet fsynced during initial download, or -1
-void SyncBlockFile();                         // fsync that file: called before the block index is checkpointed, so the index never gets ahead of the data
 extern CBigNum bnBestChainWork;
 /** -minimumchainwork: a chain with less total work than this is never taken for the real, finished one (0: no floor). */
 extern CBigNum bnMinimumChainWork;

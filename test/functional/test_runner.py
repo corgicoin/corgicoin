@@ -25,6 +25,7 @@ TESTS = [
     "wallet_send.py",
     "wallet_send_many_young_inputs.py",
     "wallet_listtransactions.py",
+    "wallet_notify_bounded.py",
     "wallet_sendmany_total.py",
     "wallet_change_position.py",
     "rpc_sighash_single.py",
@@ -43,6 +44,7 @@ TESTS = [
     "wallet_unlock_timeout.py",
     "wallet_upgrade_fixtures.py",
     "feature_block_sync.py",
+    "feature_loadblock_missing.py",
     "p2p_network_rpcs.py",
     "p2p_ping_timeout.py",
     "p2p_getheaders_auxpow.py",
@@ -52,11 +54,11 @@ TESTS = [
     "p2p_maxconnections.py",
     "p2p_resource_limits.py",
     "p2p_socks5_hostile.py",
-    "p2p_getblocks_flood.py",
     "p2p_message_fuzz.py",
     "p2p_local_address.py",
     "p2p_log_injection.py",
     "p2p_upload_target.py",
+    "p2p_getblocks_flood.py",
     "feature_chainstate_catchup.py",
     "feature_chainstate_random.py",
     "feature_chainstate_recover.py",
@@ -77,6 +79,7 @@ TESTS = [
     "rpc_createauxblock.py",
     "rpc_createauxblock_cache.py",
     "feature_auxpow.py",
+    "feature_index_write_failure.py",
     "rpc_mempool_verify.py",
     "rpc_gettxout.py",
     "rpc_getblock_verbose.py",
@@ -115,16 +118,16 @@ TESTS = [
     "rpc_http_refused_body.py",
     "rpc_http_limits.py",
     "rpc_batch_limit.py",
-    "rpc_slow_request.py",
-    "mining_builtin.py",
     "rpc_shutdown_keepalive.py",
     "feature_shutdown_exit.py",
     "rpc_cookie_auth.py",
     "rpc_config_hardening.py",
+    "rpc_slow_request.py",
     "rpc_failed_block.py",
     "rpc_mempool_cap.py",
     "rpc_mempool_conflict_block.py",
     "rpc_sendrawtransaction_reason.py",
+    "mining_builtin.py",
     "p2p_free_relay_limit.py",
     "p2p_locator_limit.py",
     "p2p_getheaders_rate.py",
@@ -136,7 +139,6 @@ TESTS = [
     "wallet_maxtxfee.py",
     "wallet_notify.py",
     "wallet_startup_blocks_arriving.py",
-    "wallet_notify_bounded.py",
     "tool_makeseeds.py",
     "feature_init_error.py",
     "feature_blockfile_damage.py",
@@ -145,9 +147,7 @@ TESTS = [
     "p2p_foreign_peer.py",
     "p2p_alerts_retired.py",
     "feature_bootstrap_export.py",
-    "feature_loadblock_missing.py",
     "feature_blockfile_sync.py",
-    "feature_index_write_failure.py",
     "rpc_minimum_chain_work.py",
     "rpc_reorg_postponed.py",
     "feature_maxreorgdepth.py",
@@ -171,17 +171,6 @@ TESTS = [
 ]
 
 
-def unlisted_tests():
-    """Scripts that can be run (they have a __main__ guard) but are not in TESTS, so would never run in CI."""
-    found = []
-    for f in sorted(os.listdir(HERE)):
-        if f.endswith(".py") and f != os.path.basename(__file__) and f not in TESTS:
-            with open(os.path.join(HERE, f), encoding="utf-8") as fh:
-                if "__main__" in fh.read():
-                    found.append(f)
-    return found
-
-
 def run(name, binary, retries=0, skip_code=None):
     """Run one test. A failure is run again up to `retries` times; the result says how many runs it took (1 = first time)."""
     start = time.time()
@@ -191,6 +180,17 @@ def run(name, binary, retries=0, skip_code=None):
         if proc.returncode in (0, skip_code):
             break
     return name, proc.returncode, time.time() - start, proc.stdout, attempt
+
+
+def unlisted_tests():
+    """Scripts that can be run (they have a __main__ guard) but are not in TESTS, so would never run in CI."""
+    found = []
+    for f in sorted(os.listdir(HERE)):
+        if f.endswith(".py") and f != os.path.basename(__file__) and f not in TESTS:
+            with open(os.path.join(HERE, f), encoding="utf-8") as fh:
+                if "__main__" in fh.read():
+                    found.append(f)
+    return found
 
 
 def main():
