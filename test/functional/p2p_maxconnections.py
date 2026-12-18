@@ -19,11 +19,8 @@ class MaxConnectionsTest(CorgiTestFramework):
         node.getblockcount()
         with open(node.debug_log, errors="replace") as f:
             log = f.read()
-        if os.name == "nt":
-            # Winsock's select() takes socket handles, not small descriptor numbers, and has no such ceiling: left alone
-            assert "-maxconnections reduced" not in log, "-maxconnections was reduced on Windows"
-        else:
-            assert "-maxconnections reduced from 2000 to " in log, "the node did not reduce -maxconnections=2000"
+        # On Windows too: an fd_set holds FD_SETSIZE sockets (1024 here, see compat.h), so more peers than that would not be polled
+        assert "-maxconnections reduced from 2000 to " in log, "the node did not reduce -maxconnections=2000"
 
 
 if __name__ == "__main__":
