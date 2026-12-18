@@ -111,11 +111,13 @@ inline void Sleep(int64 n)
 
 extern std::map<std::string, std::string> mapArgs;
 extern std::map<std::string, std::vector<std::string> > mapMultiArgs;
+// The values of a repeatable option. Unlike mapMultiArgs[...] this never inserts, so threads can read it while others do.
+const std::vector<std::string>& GetMultiArgs(const std::string& strArg);
 extern bool fDebug;
 extern bool fDebugNet;
 extern bool fPrintToConsole;
 extern bool fPrintToDebugger;
-extern bool fRequestShutdown;
+extern std::atomic<bool> fRequestShutdown;
 extern std::atomic<bool> fShutdown;   // set by the shutdown thread, read by every worker thread
 extern bool fDaemon;
 extern bool fServer;
@@ -345,7 +347,13 @@ inline int64 GetTimeMicros()
 inline std::string DateTimeStrFormat(const char* pszFormat, int64 nTime)
 {
     time_t n = nTime;
-    struct tm* ptmTime = gmtime(&n);
+    struct tm tmTime;      // gmtime() hands out a buffer shared by every thread
+#ifdef WIN32
+    gmtime_s(&tmTime, &n);
+#else
+    gmtime_r(&n, &tmTime);
+#endif
+    struct tm* ptmTime = &tmTime;
     char pszTime[200];
     strftime(pszTime, sizeof(pszTime), pszFormat, ptmTime);
     return pszTime;
@@ -423,7 +431,7 @@ bool SoftSetBoolArg(const std::string& strArg, bool fValue);
 // Randomize the stack to help protect against buffer overrun exploits
 #define IMPLEMENT_RANDOMIZE_STACK(ThreadFn)     \
     {                                           \
-        static char nLoops;                     \
+        static std::atomic<int> nLoops;               \
         if (nLoops <= 0)                        \
             nLoops = GetRand(20) + 1;           \
         if (nLoops-- > 1)                       \
