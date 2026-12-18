@@ -174,6 +174,15 @@ the burn's block on next tick.
 
 ## Operations
 
+**Minimum burn.** `"min_burn_corg"` in a partner's entry: a smaller burn is recorded as `below_minimum` and not paid.
+
+**SOL for fees.** After a reward, a treasury with less than `BRIDGE_MIN_SOL` (default 0.05) SOL raises an alert.
+
+**Which burn a reward paid.** Each reward carries the memo `corg-burn:<txid>:<vout>`. Before paying a `pending`,
+`unconfirmed` or `dispatch_error` burn again, search the treasury's transactions for it.
+
+**One process.** The bridge, `--mark-dispatched` and `--reset` lock `state.json.lock`; stop the bridge before reconciling.
+
 **Alerts.** Set `BRIDGE_ALERT_CMD` to a command; it is run with a message as its last argument whenever something needs a person:
 a burn over a payout limit, a treasury that cannot cover a reward (`treasury_low`), a payment that failed or is unconfirmed, a
 reorganisation deeper than the wait, and five failed scans in a row. For example `BRIDGE_ALERT_CMD="/usr/local/bin/notify-me"`.

@@ -203,3 +203,36 @@ def test_no_status_after_confirming_is_unconfirmed():
     dispatcher = _dispatcher_with(Mock(value=[None]))
     with pytest.raises(bridge.DispatchUnconfirmed):
         dispatcher.send_reward(_make_partner(), _make_burn().sol_dest, Decimal("1"))
+
+
+def test_a_burn_below_the_minimum_is_not_paid(tmp_path):
+    partner = bridge.Partner(**{**_make_partner().__dict__, "min_burn_corg": Decimal("5")})
+    dispatcher = Mock()
+    state = bridge.State(tmp_path / "state.json")
+    burn = _make_burn(amount="4.9")
+    bridge.process_burn(burn, {"CORG": partner}, dispatcher, state)
+    dispatcher.send_reward.assert_not_called()
+    assert state.processed[burn.key]["status"] == "below_minimum"
+
+
+def test_the_reward_names_its_burn_and_low_sol_is_alerted_once(tmp_path, monkeypatch):
+    alerts = []
+    monkeypatch.setattr(bridge, "alert", alerts.append)
+    bridge._low_on_sol.clear()
+    dispatcher = Mock()
+    dispatcher.send_reward.return_value = "sig"
+    dispatcher.sol_balance.return_value = Decimal("0.01")
+    state = bridge.State(tmp_path / "state.json")
+    for amount in ("1", "2"):
+        burn = bridge.Burn(**{**_make_burn(amount=amount).__dict__, "vout": int(amount)})
+        bridge.process_burn(burn, {"CORG": _make_partner()}, dispatcher, state)
+        assert dispatcher.send_reward.call_args.kwargs["memo"] == "corg-burn:" + burn.key
+    assert len(alerts) == 1 and "SOL" in alerts[0]
+
+
+def test_only_one_process_holds_the_state(tmp_path):
+    first = bridge.StateLock(tmp_path / "state.json")
+    with pytest.raises(SystemExit, match="held by another"):
+        bridge.StateLock(tmp_path / "state.json")
+    first.release()
+    bridge.StateLock(tmp_path / "state.json").release()
