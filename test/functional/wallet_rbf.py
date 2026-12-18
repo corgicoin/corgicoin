@@ -170,8 +170,12 @@ class RBFTest(CorgiTestFramework):
         sent = a.sendtoaddress(b.getnewaddress(), 5)
         old_fee = -a.gettransaction(sent)["fee"]
         assert_raises_rpc_error(-8, "more than the old one", a.bumpfee, sent, old_fee)
-        again = a.bumpfee(sent, old_fee + Decimal(7))
-        assert_equal(again["fee"], old_fee + Decimal(7))
+        # The raise comes out of the change, whose size depends on the coin the wallet chose: ask for no more than half of it
+        change = sum(Decimal(str(o["value"])) for o in a.decoderawtransaction(a.getrawtransaction(sent))["vout"]) - 5
+        raise_by = min(Decimal(7), (change / 2).quantize(Decimal("0.01")))
+        assert raise_by > 0, "the send has no change to bump out of"
+        again = a.bumpfee(sent, old_fee + raise_by)
+        assert_equal(again["fee"], old_fee + raise_by)
         a.generate(1)
         assert_raises_rpc_error(-8, "mined", a.bumpfee, again["txid"])
 
