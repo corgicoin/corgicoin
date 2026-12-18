@@ -1,0 +1,22 @@
+name: Seed health
+
+# Weekly, and on request: do the DNS seeds resolve and does anything answer? It looks at the live network, so it is not
+# part of the checks on a change.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seeds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Tests of the checker
+        run: python3 contrib/seeds/test_seedcheck.py
+      - name: Check the seeds
+        run: python3 contrib/seeds/seedcheck.py --crawl
