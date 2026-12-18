@@ -27,7 +27,7 @@ A new node can be started from a file of blocks instead of fetching them from pe
 Whoever publishes it, on a synced node (the node is busy while the export runs):
 
 ```
-corgicoin-cli exportblocks /path/to/release/bootstrap.dat
+corgicoind exportblocks /path/to/release/bootstrap.dat
 RELEASE_VERSION=bootstrap-<height> contrib/release/make-manifest.sh /path/to/release <key-id>
 ```
 
