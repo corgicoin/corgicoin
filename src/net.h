@@ -265,7 +265,7 @@ public:
     bool fInbound;
     std::atomic<bool> fNetworkNode;     // set by the connecting thread after the node is already visible to the others
     bool fSuccessfullyConnected;
-    std::atomic<bool> fDisconnect;
+    std::atomic<bool> fDisconnect;   // set from any thread (Misbehaving, the message handler, RPC); only the socket thread closes the socket
     CSemaphoreGrant grantOutbound;
 protected:
     std::atomic<int> nRefCount;      // changed under cs_vNodes or, when a list of peers is given back, without it
