@@ -240,6 +240,7 @@ extern Value clearbanned(const Array& params, bool fHelp);
 extern Value addnode(const Array& params, bool fHelp);
 extern Value getaddednodeinfo(const Array& params, bool fHelp);
 extern Value getnodeaddresses(const Array& params, bool fHelp);
+extern Value getmempoolentry(const Array& params, bool fHelp);
 extern Value getmempoolinfo(const Array& params, bool fHelp);
 extern Value verifychain(const Array& params, bool fHelp);
 extern Value invalidateblock(const Array& params, bool fHelp);
@@ -745,6 +746,9 @@ Value getinfo(const Array& params, bool fHelp)
 }
 
 
+// Merged-mining work since start-up, for getmininginfo (under cs_main, as the calls that change them are)
+static uint64_t nAuxWorkBuilt = 0, nAuxWorkReused = 0, nAuxSubmitted = 0, nAuxAccepted = 0, nAuxStale = 0;
+
 Value getmininginfo(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() != 0)
@@ -764,6 +768,13 @@ Value getmininginfo(const Array& params, bool fHelp)
     obj.emplace_back("hashespersec",  gethashespersec(params, false));
     obj.emplace_back("networkhashps", getnetworkhashps(params, false));
     obj.emplace_back("pooledtx",      (uint64_t)mempool.size());
+    Object aux;
+    aux.emplace_back("built", nAuxWorkBuilt);          // blocks made for createauxblock/getauxblock
+    aux.emplace_back("reused", nAuxWorkReused);        // calls answered with work already made
+    aux.emplace_back("submitted", nAuxSubmitted);
+    aux.emplace_back("accepted", nAuxAccepted);
+    aux.emplace_back("stale", nAuxStale);              // submissions for work no longer held
+    obj.emplace_back("auxwork", aux);
     obj.emplace_back("testnet",       fTestNet);
     return obj;
 }
@@ -2721,6 +2732,30 @@ Value getwork(const Array& params, bool fHelp)
 }
 
 
+// Why ProcessBlock refused a block, in BIP 22's words. It only says yes or no, so the common faults are looked for again;
+// anything else is "rejected".
+static std::string BlockRejectReason(CBlock& block)
+{
+    if (!CheckAuxProofOfWork(block, block.nBits))
+        return "high-hash";
+    if (block.vtx.empty() || !block.vtx[0].IsCoinBase())
+        return "bad-cb-missing";
+    if (block.hashMerkleRoot != block.BuildMerkleTree())
+        return "bad-txnmrklroot";
+    auto mi = mapBlockIndex.find(block.hashPrevBlock);
+    if (mi != mapBlockIndex.end())
+    {
+        const CBlockIndex* pindexPrev = mi->second;
+        if (block.nBits != GetNextWorkRequiredForHeader(pindexPrev, &block))
+            return "bad-diffbits";
+        if (block.GetBlockTime() <= pindexPrev->GetMedianTimePast())
+            return "time-too-old";
+    }
+    if (block.GetBlockTime() > GetAdjustedTime() + 2 * 60 * 60)
+        return "time-too-new";
+    return "rejected";
+}
+
 Value getblocktemplate(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() > 1)
@@ -2742,7 +2777,9 @@ Value getblocktemplate(const Array& params, bool fHelp)
             "  \"sizelimit\" : limit of block size\n"
             "  \"bits\" : compressed target of next block\n"
             "  \"height\" : height of the next block\n"
-            "If [params] does contain a \"data\" key, tries to solve the block and returns null if it was successful (and \"rejected\" if not)\n"
+            "If [params] does contain a \"data\" key, tries to solve the block and returns null if it was successful (and why not otherwise)\n"
+            "Long poll (BIP 22): with {\"longpollid\": <the one of the last template>} the call returns once there is a new best block,\n"
+            "or after a minute when the memory pool has changed, or after ten minutes.\n"
             "See https://en.bitcoin.it/wiki/BIP_0022 for full specification.");
 
     Object oparam;
@@ -2884,6 +2921,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
         result.emplace_back("curtime", (int64_t)pblock->nTime);
         result.emplace_back("bits", HexBits(pblock->nBits));
         result.emplace_back("height", (int64_t)(pindexPrev->nHeight+1));
+        result.emplace_back("longpollid", pindexPrev->GetBlockHash().GetHex() + strprintf("%u", nTransactionsUpdatedLast));
 
         return result;
     }
@@ -2908,9 +2946,9 @@ Value getblocktemplate(const Array& params, bool fHelp)
         if (mapBlockIndex.count(pblock.GetHash()))
             return "duplicate";
 
-        bool fAccepted = ProcessBlock(nullptr, &pblock);
-
-        return fAccepted ? Value::null : "rejected";
+        if (ProcessBlock(nullptr, &pblock))
+            return Value::null;
+        return BlockRejectReason(pblock);
     }
 
     throw JSONRPCError(-8, "Invalid mode");
@@ -2924,7 +2962,8 @@ Value submitblock(const Array& params, bool fHelp)
             "Attempts to submit a new block to the network. <hexdata> is the serialized block, hex-encoded\n"
             "(with its AuxPoW proof after the header, for a merged-mined block). The second argument is\n"
             "accepted and ignored, for compatibility with BIP 22 callers.\n"
-            "Returns null if the block was accepted, \"duplicate\" if it is already known, or \"rejected\".");
+            "Returns null if the block was accepted, \"duplicate\" if it is already known, or why it was not (BIP 22:\n"
+            "\"high-hash\", \"bad-txnmrklroot\", \"bad-diffbits\", \"time-too-old\", \"time-too-new\", ... or \"rejected\").");
 
     RPCTypeCheck(params, {str_type, obj_type});
 
@@ -2945,7 +2984,9 @@ Value submitblock(const Array& params, bool fHelp)
     if (mapBlockIndex.count(block.GetHash()))
         return "duplicate";
 
-    return ProcessBlock(nullptr, &block) ? Value::null : Value("rejected");
+    if (ProcessBlock(nullptr, &block))
+        return Value::null;
+    return BlockRejectReason(block);
 }
 
 // Pending aux blocks handed out by createauxblock/getauxblock, keyed by block
@@ -3003,7 +3044,10 @@ static Object AuxMiningCreateBlock(const CScript& scriptPubKey)
         auto itBlock = mapAuxBlocks.find(cached.hash);
         if (itBlock != mapAuxBlocks.end() && cached.nTransactionsUpdated == nTransactionsUpdated &&
             GetTime() - cached.nTime < AUX_TEMPLATE_SECONDS)
-            return AuxWorkObject(itBlock->second);
+        {
+            ++nAuxWorkReused;
+                return AuxWorkObject(itBlock->second);
+        }
         mapAuxTemplates.erase(itCached);
     }
 
@@ -3039,6 +3083,7 @@ static Object AuxMiningCreateBlock(const CScript& scriptPubKey)
     uint256 hash = pblock->GetHash();
     mapAuxBlocks[hash] = pblock;
     mapAuxTemplates[scriptPubKey] = CAuxTemplate{hash, nTransactionsUpdated, GetTime()};
+    ++nAuxWorkBuilt;
 
     return AuxWorkObject(pblock);
 }
@@ -3075,9 +3120,15 @@ static bool AuxMiningSubmitBlock(const string& strHash, const string& strAuxPow,
     uint256 hash;
     hash.SetHex(strHash);
 
+    ++nAuxSubmitted;
     auto it = mapAuxBlocks.find(hash);
     if (it == mapAuxBlocks.end())
-        throw JSONRPCError(-8, "block hash unknown (expired or never created)");
+    {
+        // false, not an error: work goes stale in normal operation, and a pool takes an error for a fault of its own
+        ++nAuxStale;
+        LogPrintf("submitauxblock : %s unknown (expired or never created)\n", hash.ToString().substr(0,20).c_str());
+        return false;
+    }
     CBlock* pblock = it->second;
 
     if (!IsHex(strAuxPow))
@@ -3097,6 +3148,7 @@ static bool AuxMiningSubmitBlock(const string& strHash, const string& strAuxPow,
     bool fAccepted = CheckWork(pblock, *pwalletMain, reservekey);
     if (fAccepted)
     {
+        ++nAuxAccepted;
         // Block was consumed by the chain; drop it from the pending set
         mapAuxBlocks.erase(it);
         vAuxBlocks.erase(std::remove(vAuxBlocks.begin(), vAuxBlocks.end(), pblock), vAuxBlocks.end());
@@ -3210,6 +3262,57 @@ Value getrawmempool(const Array& params, bool fHelp)
         a.push_back(hash.ToString());
 
     return a;
+}
+
+Value getmempoolentry(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() != 1)
+        throw runtime_error(
+            "getmempoolentry <txid>\n"
+            "Returns what the memory pool holds about one of its transactions: size, fee, modifiedfee (with\n"
+            "prioritisetransaction), time, height when it arrived, and the pool transactions it spends (depends)\n"
+            "and that spend it (spentby).");
+
+    RPCTypeCheck(params, {str_type});
+    const std::string strHash = params[0].get_str();
+    if (!IsHex(strHash) || strHash.size() != 64)
+        throw JSONRPCError(-8, "txid must be 64 hex characters");
+    uint256 hash;
+    hash.SetHex(strHash);
+
+    LOCK(mempool.cs);
+    auto itTx = mempool.mapTx.find(hash);
+    auto itEntry = mempool.mapEntry.find(hash);
+    if (itTx == mempool.mapTx.end() || itEntry == mempool.mapEntry.end())
+        throw JSONRPCError(-5, "Transaction not in the memory pool");
+
+    Object obj;
+    obj.emplace_back("size", (uint64_t)itEntry->second.nSize);
+    if (itEntry->second.fFeeKnown)
+    {
+        double dPriorityDelta = 0;
+        int64 nFeeDelta = 0;
+        mempool.ApplyDeltas(hash, dPriorityDelta, nFeeDelta);
+        obj.emplace_back("fee", ValueFromAmount(itEntry->second.nFee));
+        obj.emplace_back("modifiedfee", ValueFromAmount(itEntry->second.nFee + nFeeDelta));
+    }
+    obj.emplace_back("time", (int64_t)itEntry->second.nTime);
+    obj.emplace_back("height", (int64_t)itEntry->second.nHeight);
+
+    std::set<uint256> setDepends, setSpentBy;
+    for (const CTxIn& txin : itTx->second.vin)
+        if (mempool.mapTx.count(txin.prevout.hash))
+            setDepends.insert(txin.prevout.hash);
+    for (auto it = mempool.mapNextTx.lower_bound(COutPoint(hash, 0)); it != mempool.mapNextTx.end() && it->first.hash == hash; ++it)
+        setSpentBy.insert(it->second.ptx->GetHash());
+    Array depends, spentby;
+    for (const uint256& h : setDepends)
+        depends.push_back(h.GetHex());
+    for (const uint256& h : setSpentBy)
+        spentby.push_back(h.GetHex());
+    obj.emplace_back("depends", depends);
+    obj.emplace_back("spentby", spentby);
+    return obj;
 }
 
 Value getmempoolinfo(const Array& params, bool fHelp)
@@ -3843,6 +3946,7 @@ static const CRPCCommand vRPCCommands[] =
     { "addnode",                &addnode,                true },
     { "getaddednodeinfo",       &getaddednodeinfo,       true },
     { "getnodeaddresses",       &getnodeaddresses,       true },
+    { "getmempoolentry",        &getmempoolentry,        true },
     { "getmempoolinfo",         &getmempoolinfo,         true },
     { "verifychain",            &verifychain,            true },
     { "invalidateblock",        &invalidateblock,        true },
@@ -5808,6 +5912,35 @@ Value fundrawtransaction(const Array& params, bool fHelp)
     return r;
 }
 
+// getblocktemplate with a longpollid: waits, holding no lock between looks, until the template it names is out of date
+static void WaitForNewWork(const json_spirit::Array& params)
+{
+    if (params.size() != 1 || params[0].type() != obj_type)
+        return;
+    const Object oparam = params[0].get_obj();       // a copy: a reference into what get_obj() returns may not live on
+    const Value val = find_value(oparam, "longpollid");
+    if (val.type() == null_type)
+        return;
+    if (val.type() != str_type || val.get_str().size() <= 64)
+        throw JSONRPCError(-8, "longpollid must be the one of an earlier template");
+    const std::string strPrev = val.get_str().substr(0, 64);
+    const unsigned int nUpdated = strtoul(val.get_str().c_str() + 64, nullptr, 10);
+    const int64 nStart = GetTime();
+    while (!fShutdown)
+    {
+        {
+            LOCK(cs_main);
+            if (!pindexBest || pindexBest->GetBlockHash().GetHex() != strPrev)
+                return;
+            const int64 nWaited = GetTime() - nStart;
+            if (nWaited >= 600 || (nWaited >= 60 && nTransactionsUpdated != nUpdated))
+                return;
+        }
+        Sleep(100);
+    }
+    throw JSONRPCError(-1, "Shutting down");
+}
+
 json_spirit::Value CRPCTable::execute(const std::string &strMethod, const json_spirit::Array &params) const
 {
     ActiveRPC active(strMethod);
@@ -5825,6 +5958,9 @@ json_spirit::Value CRPCTable::execute(const std::string &strMethod, const json_s
 
     try
     {
+        if (strMethod == "getblocktemplate")
+            WaitForNewWork(params);
+
         // Execute
         Value result;
         {
