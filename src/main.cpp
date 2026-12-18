@@ -3372,6 +3372,75 @@ void PrintBlockTree()
     }
 }
 
+static bool fMempoolLoaded = false;     // a shutdown before the pool was read must not write an empty one over the file
+
+void LoadMempool()
+{
+    if (!GetBoolArg("-persistmempool", false))
+        return;
+    CMempoolDB::Contents contents;
+    if (std::filesystem::exists(GetDataDir() / "mempool.dat") && !CMempoolDB().Read(contents))
+        LogPrintf("mempool.dat is damaged or of another network: starting with an empty pool\n");
+    else
+    {
+        LOCK(cs_main);
+        for (const auto& delta : contents.second)
+            mempool.PrioritiseTransaction(delta.first, delta.second.first, delta.second.second);
+
+        const int64 nExpired = GetTime() - GetArg("-mempoolexpiry", 72) * 60 * 60;
+        std::vector<std::pair<CTransaction, int64> > vWaiting = contents.first;
+        unsigned int nLoaded = 0;
+        CTxDB txdb("r");
+        // the file is in no order: go round until a pass takes nothing, so that a child follows its parent
+        for (bool fProgress = true; fProgress && !fRequestShutdown; )
+        {
+            fProgress = false;
+            std::vector<std::pair<CTransaction, int64> > vLater;
+            for (auto& item : vWaiting)
+            {
+                bool fMissingInputs = false;
+                if (item.second < nExpired)
+                    continue;
+                if (item.first.AcceptToMemoryPool(txdb, true, &fMissingInputs))
+                {
+                    {
+                        LOCK(mempool.cs);
+                        auto it = mempool.mapEntry.find(item.first.GetHash());
+                        if (it != mempool.mapEntry.end())
+                            it->second.nTime = item.second;
+                    }
+                    SyncWithWallets(item.first, nullptr, true);
+                    nLoaded++;
+                    fProgress = true;
+                }
+                else if (fMissingInputs)
+                    vLater.push_back(item);
+            }
+            vWaiting.swap(vLater);
+        }
+        LogPrintf("Loaded %u of %u transactions from mempool.dat\n", nLoaded, (unsigned)contents.first.size());
+    }
+    fMempoolLoaded = !fRequestShutdown;
+}
+
+void DumpMempool()
+{
+    if (!fMempoolLoaded)
+        return;
+    CMempoolDB::Contents contents;
+    {
+        LOCK2(cs_main, mempool.cs);
+        for (const auto& item : mempool.mapTx)
+        {
+            auto it = mempool.mapEntry.find(item.first);
+            contents.first.push_back(std::make_pair(item.second, it == mempool.mapEntry.end() ? GetTime() : it->second.nTime));
+        }
+        contents.second = mempool.mapDeltas;
+    }
+    if (CMempoolDB().Write(contents))
+        LogPrintf("Wrote %u transactions to mempool.dat\n", (unsigned)contents.first.size());
+}
+
 bool LoadExternalBlockFile(FILE* fileIn)
 {
     int nLoaded = 0;

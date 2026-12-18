@@ -18,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS = [
     "feature_regtest_basics.py",
     "rpc_logging.py",
+    "feature_persist_mempool.py",
     "feature_zmq.py",
     "wallet_send.py",
     "wallet_send_many_young_inputs.py",
