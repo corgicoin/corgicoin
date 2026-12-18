@@ -34,6 +34,23 @@ class BadSubverTest(CorgiTestFramework):
         assert_equal(len(node.getpeerinfo()), len(cases))
         for p in peers:
             p.close()
+        wait_until(lambda: node.getconnectioncount() == 0, what="the peers to be gone")
+
+        # What a version message may carry is checked before it is read: a user agent over 4096 bytes is turned away
+        # (it used to be read whole, up to 32 MB, and then cut to 256 characters).
+        for size, kept in ((4096, True), (4097, False), (1000000, False)):
+            self.log("a user agent of %d bytes is %s" % (size, "kept (cut to 256)" if kept else "refused"))
+            p = P2PConnection(node.p2p_port, subver=b"/" + b"a" * (size - 1))
+            if kept:
+                wait_until(lambda: p.got_verack, what="verack")
+                assert any(len(i["subver"]) == 256 for i in node.getpeerinfo())
+                p.close()
+                wait_until(lambda: node.getconnectioncount() == 0, what="the peer to be gone")
+            else:
+                wait_until(lambda: p.closed, what="the node to hang up")
+                assert not p.got_verack
+                assert_equal(node.getconnectioncount(), 0)
+        assert "oversize user agent" in open(node.debug_log, errors="replace").read()
 
 
 if __name__ == "__main__":

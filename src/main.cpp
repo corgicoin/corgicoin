@@ -3681,6 +3681,9 @@ static void ProcessGetData(CNode* pfrom)
     }
 }
 
+// The longest user agent (in bytes) a version message may carry before the peer is turned away; what is kept is cut to 256 by SanitizeString.
+static const unsigned int MAX_SUBVER_READ = 4096;
+
 bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 {
     static map<CService, CPubKey> mapReuseKey;
@@ -3729,7 +3732,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             vRecv >> addrFrom >> nNonce;
         if (!vRecv.empty())
         {
-            vRecv >> pfrom->strSubVer;
+            // The length is checked before anything is allocated or read: any length the stream could carry (up to 32 MB) used to be
+            // allocated and filled first, and then cut to 256 characters below. A real user agent is a few dozen bytes.
+            const uint64 nSubVerLen = ReadCompactSize(vRecv);
+            if (nSubVerLen > MAX_SUBVER_READ)
+                throw std::ios_base::failure("user agent too long");
+            pfrom->strSubVer.resize(nSubVerLen);
+            if (nSubVerLen != 0)
+                vRecv.read(&pfrom->strSubVer[0], nSubVerLen);
             // from an unauthenticated peer: it goes into getpeerinfo and the log, and a byte that is not valid
             // UTF-8 used to make every getpeerinfo fail for as long as the peer stayed connected
             pfrom->strSubVer = SanitizeString(pfrom->strSubVer);
@@ -3739,7 +3749,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         }
         catch (const std::exception&)
         {
-            LogPrintf("partner %s sent a version message that is cut short; disconnecting\n", pfrom->addr.ToString().c_str());
+            LogPrintf("partner %s sent a version message that is cut short or has an oversize user agent; disconnecting\n", pfrom->addr.ToString().c_str());
             pfrom->nVersion = 0;
             pfrom->fDisconnect = true;
             return false;
