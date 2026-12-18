@@ -143,6 +143,7 @@ TESTS = [
     "p2p_alerts_retired.py",
     "feature_bootstrap_export.py",
     "feature_loadblock_missing.py",
+    "feature_blockfile_sync.py",
     "rpc_minimum_chain_work.py",
     "rpc_reorg_postponed.py",
     "feature_maxreorgdepth.py",
