@@ -1019,6 +1019,25 @@ bool CBanDB::Read(std::map<CNetAddr, int64>& banMap)
 }
 
 //
+// CMempoolDB
+//
+
+CMempoolDB::CMempoolDB()
+{
+    pathMempool = GetDataDir() / "mempool.dat";
+}
+
+bool CMempoolDB::Write(const Contents& contents)
+{
+    return WriteChecksummedFile(pathMempool, "mempool.dat", contents);
+}
+
+bool CMempoolDB::Read(Contents& contents)
+{
+    return ReadChecksummedFile(pathMempool, "mempool.dat", contents);
+}
+
+//
 // CAnchorDB
 //
 

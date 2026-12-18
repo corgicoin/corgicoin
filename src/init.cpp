@@ -95,6 +95,7 @@ void Shutdown(void* parg)
         nTransactionsUpdated++;
         bitdb.Flush(false);
         StopNode();
+        DumpMempool();
         ZMQShutdown();
         // the wallet threads that StopNode does not count (flush, key pool top-up, relock timer) must be gone before the
         // wallet is freed and exit() destroys the mutexes they lock
@@ -323,6 +324,7 @@ std::string HelpMessage()
         "  -printtodebugger       " + _("Send trace/debug info to debugger") + "\n" +
 #endif
         "  -anchors=<0|1>         " + _("Keep up to two outbound peers across a restart (anchors.dat) and connect to them first (default: 1, 0 on regtest)") + "\n" +
+        "  -persistmempool        " + _("Keep the memory pool across a restart (mempool.dat) (default: 0)") + "\n" +
         "  -rpcuser=<user>        " + _("Username for JSON-RPC connections") + "\n" +
         "  -rpcpassword=<pw>      " + _("Password for JSON-RPC connections") + "\n" +
         "  -rpcauth=<u>:<salt>$<hash> " + _("A login for JSON-RPC that holds no password: <hash> is the hex of HMAC-SHA256 of the password with <salt> as key (contrib/rpcauth.py makes the line). May be given more than once") + "\n" +
@@ -1051,6 +1053,7 @@ bool AppInit2()
 
     LoadBanlist();
     LoadAnchors();
+    LoadMempool();
 
     // ********************************************************* Step 10: start node
 

@@ -21,6 +21,7 @@ TESTS = [
     "wallet_backup_untrusted.py",
     "wallet_importwallet_invalid.py",
     "rpc_logging.py",
+    "feature_persist_mempool.py",
     "feature_zmq.py",
     "wallet_send.py",
     "wallet_send_many_young_inputs.py",
