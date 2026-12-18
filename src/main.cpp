@@ -3707,12 +3707,21 @@ static void ProcessGetData(CNode* pfrom)
         else if (inv.IsKnownType())
         {
             // Send stream from relay memory
+            // pushed outside cs_mapRelay: a push takes the peer's cs_vSend, and cs_mapRelay is taken (relaying a wallet transaction) under cs_wallet,
+            // which the message handler takes while it holds a peer's cs_vSend
+            CDataStream ssRelay(SER_NETWORK, PROTOCOL_VERSION);
+            bool fRelay = false;
             {
                 LOCK(cs_mapRelay);
                 auto mi = mapRelay.find(inv);
                 if (mi != mapRelay.end())
-                    pfrom->PushMessage(inv.GetCommand(), (*mi).second);
+                {
+                    ssRelay = (*mi).second;
+                    fRelay = true;
+                }
             }
+            if (fRelay)
+                pfrom->PushMessage(inv.GetCommand(), ssRelay);
         }
 
         // Track requests for our stuff
@@ -4670,6 +4679,33 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         //
         vector<CInv> vInv;
         vector<CInv> vInvWait;
+        // 1/4 of tx invs blast to all immediately, except our own, which always trickle. The wallet is asked before cs_inventory is taken:
+        // it is held by callers that relay (cs_wallet, then a peer's cs_inventory). One queued after this look waits for the next pass.
+        static uint256 hashSalt;
+        if (hashSalt == 0)
+            hashSalt = GetRandHash();
+        const auto fBlast = [](const uint256& hash) {
+            uint256 hashRand = hash ^ hashSalt;
+            hashRand = Hash(BEGIN(hashRand), END(hashRand));
+            return (hashRand & 3) == 0;
+        };
+        std::set<uint256> setOtherBlast;        // to be announced at once: they blast, and are not ours
+        if (!fSendTrickle)
+        {
+            std::vector<uint256> vAsk;
+            {
+                LOCK(pto->cs_inventory);
+                for (const CInv& inv : pto->vInventoryToSend)
+                    if (inv.type == static_cast<int>(MsgType::Tx) && !pto->setInventoryKnown.count(inv) && fBlast(inv.hash))
+                        vAsk.push_back(inv.hash);
+            }
+            for (const uint256& hash : vAsk)
+            {
+                CWalletTx wtx;
+                if (!GetTransaction(hash, wtx) || !wtx.fFromMe)
+                    setOtherBlast.insert(hash);
+            }
+        }
         {
             LOCK(pto->cs_inventory);
             vInv.reserve(pto->vInventoryToSend.size());
@@ -4682,24 +4718,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                 // trickle out tx inv to protect privacy
                 if (inv.type == static_cast<int>(MsgType::Tx) && !fSendTrickle)
                 {
-                    // 1/4 of tx invs blast to all immediately
-                    static uint256 hashSalt;
-                    if (hashSalt == 0)
-                        hashSalt = GetRandHash();
-                    uint256 hashRand = inv.hash ^ hashSalt;
-                    hashRand = Hash(BEGIN(hashRand), END(hashRand));
-                    bool fTrickleWait = ((hashRand & 3) != 0);
-
-                    // always trickle our own transactions
-                    if (!fTrickleWait)
-                    {
-                        CWalletTx wtx;
-                        if (GetTransaction(inv.hash, wtx))
-                            if (wtx.fFromMe)
-                                fTrickleWait = true;
-                    }
-
-                    if (fTrickleWait)
+                    if (!setOtherBlast.count(inv.hash))
                     {
                         vInvWait.push_back(inv);
                         continue;
