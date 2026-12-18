@@ -20,6 +20,7 @@ class PersistMempoolTest(CorgiTestFramework):
     def run_test(self):
         node = self.nodes[0]
         keeper = self.nodes[1]
+        self.connect_nodes(0, 1)
         node.generate(110)
         self.sync_blocks()
         coin = [c for c in node.listunspent() if c["amount"] > 100][0]
