@@ -72,6 +72,7 @@ TESTS = [
     "feature_auxpow.py",
     "rpc_mempool_verify.py",
     "rpc_gettxout.py",
+    "feature_disk_integrity.py",
     "rpc_getblock_verbose.py",
     "rpc_rawtransaction.py",
     "rpc_small_fixes.py",
