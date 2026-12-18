@@ -2160,55 +2160,31 @@ void ThreadCleanWalletPassphrase(void* parg)
     // Make this thread recognisable as the wallet relocking thread
     RenameThread("corgicoin-lock-wa");
 
-    std::unique_ptr<int64> pnSleepTime(static_cast<int64*>(parg));
-    // Large timeouts must not overflow the millisecond arithmetic (walletpassphrase also clamps them)
-    int64 nMyWakeTime = GetTimeMillis() + *pnSleepTime * 1000;
-    bool fLockWallet = false;
-
-    ENTER_CRITICAL_SECTION(cs_nWalletUnlockTime);
-
-    if (nWalletUnlockTime == 0)
+    // The unlock time is set by walletpassphrase itself, under cs_wallet; this thread only waits for it to pass
+    for (;;)
     {
-        nWalletUnlockTime = nMyWakeTime;
-
-        do
+        int64 nToSleep;
         {
-            if (nWalletUnlockTime==0)
-                break;
-            int64 nToSleep = nWalletUnlockTime - GetTimeMillis();
-            if (nToSleep <= 0)
-                break;
-
-            LEAVE_CRITICAL_SECTION(cs_nWalletUnlockTime);
+            LOCK(cs_nWalletUnlockTime);
+            if (nWalletUnlockTime == 0)
+                return;                 // walletlock was called
+            nToSleep = nWalletUnlockTime - GetTimeMillis();
+        }
+        if (fShutdown)
+            return;                     // the wallet is about to be freed: nothing to lock
+        if (nToSleep > 0)
+        {
             // in short steps, so that a shutdown is not held up for the rest of the unlock time
             Sleep(std::min<int64>(nToSleep, 250));
-            ENTER_CRITICAL_SECTION(cs_nWalletUnlockTime);
-            if (fShutdown)
-            {
-                LEAVE_CRITICAL_SECTION(cs_nWalletUnlockTime);
-                return;     // the wallet is about to be freed: nothing to lock
-            }
-
-        } while(1);
-
-        if (nWalletUnlockTime)
-        {
-            nWalletUnlockTime = 0;
-            fLockWallet = true;
+            continue;
         }
-    }
-    else
-    {
-        if (nWalletUnlockTime < nMyWakeTime)
-            nWalletUnlockTime = nMyWakeTime;
-    }
 
-    LEAVE_CRITICAL_SECTION(cs_nWalletUnlockTime);
-
-    // Lock outside cs_nWalletUnlockTime: Lock() waits for cs_wallet, and the RPC dispatcher takes cs_wallet before it
-    // takes cs_nWalletUnlockTime (walletlock, walletpassphrase), so the other order could deadlock
-    if (fLockWallet)
-    {
+        // The time is up. Take cs_wallet first (the order the RPC dispatcher takes them in: Lock() waits for it too) and
+        // look at the time again under it: a walletpassphrase that ran since has extended it, and must not be locked at once
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+        if (nWalletUnlockTime == 0 || nWalletUnlockTime > GetTimeMillis())
+            continue;
+        nWalletUnlockTime = 0;
         try
         {
             pwalletMain->Lock();
@@ -2217,6 +2193,7 @@ void ThreadCleanWalletPassphrase(void* parg)
         {
             LogPrintf("ThreadCleanWalletPassphrase() : %s\n", e.what());
         }
+        return;
     }
 }
 
@@ -2225,7 +2202,8 @@ Value walletpassphrase(const Array& params, bool fHelp)
     if (pwalletMain->IsCrypted() && (fHelp || params.size() != 2))
         throw runtime_error(
             "walletpassphrase <passphrase> <timeout>\n"
-            "Stores the wallet decryption key in memory for <timeout> seconds.");
+            "Stores the wallet decryption key in memory for <timeout> seconds.\n"
+            "A call on an unlocked wallet extends the time and never shortens it; walletlock locks at once.");
     if (fHelp)
         return true;
     if (!pwalletMain->IsCrypted())
@@ -2248,10 +2226,22 @@ Value walletpassphrase(const Array& params, bool fHelp)
     // Alternately, find a way to make params[0] mlock()'d to begin with.
     strWalletPass = params[0].get_str().c_str();
 
+    // The unlock and the new end time are set together under cs_wallet, which the relock thread takes before it looks at the
+    // time: a relock that was just due cannot slip in between and lock the wallet that this call has unlocked
+    bool fStartWaiter = false;
     if (strWalletPass.length() > 0)
     {
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         if (!pwalletMain->Unlock(strWalletPass))
             throw JSONRPCError(-14, "Error: The wallet passphrase entered was incorrect.");
+        const int64 nWakeTime = GetTimeMillis() + nSleepSeconds * 1000;
+        if (nWalletUnlockTime == 0)
+        {
+            nWalletUnlockTime = nWakeTime;
+            fStartWaiter = true;
+        }
+        else if (nWalletUnlockTime < nWakeTime)
+            nWalletUnlockTime = nWakeTime;      // a later call only ever extends the unlock; walletlock ends it
     }
     else
         throw runtime_error(
@@ -2261,12 +2251,18 @@ Value walletpassphrase(const Array& params, bool fHelp)
     nWalletThreadsRunning++;
     if (!CreateThread(ThreadTopUpKeyPool, nullptr))
         nWalletThreadsRunning--;
-    int64* pnSleepTime = new int64(nSleepSeconds);
-    nWalletThreadsRunning++;
-    if (!CreateThread(ThreadCleanWalletPassphrase, pnSleepTime))
+    if (fStartWaiter)
     {
-        nWalletThreadsRunning--;
-        delete pnSleepTime;
+        nWalletThreadsRunning++;
+        if (!CreateThread(ThreadCleanWalletPassphrase, nullptr))
+        {
+            // nothing would ever relock it
+            nWalletThreadsRunning--;
+            LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+            nWalletUnlockTime = 0;
+            pwalletMain->Lock();
+            throw JSONRPCError(-4, "Error: could not start the thread that relocks the wallet; the wallet was locked again");
+        }
     }
 
     return Value::null;
