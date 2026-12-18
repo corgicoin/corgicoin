@@ -34,6 +34,13 @@ check "a spaced, lower case fingerprint works"  0 "^OK: " bash "$HERE/verify-rel
 check "another key's fingerprint is refused"    1 "signed by .* not by the fingerprint" bash "$HERE/verify-release.sh" "$REL" "$OTHER" "$WORK/pub.asc"
 check "no public key to check against fails"    1 "no valid signature" bash "$HERE/verify-release.sh" "$REL" "$FPR"
 
+SP=$WORK/spaced; mkdir "$SP"; echo "a" > "$SP/corgicoin qt installer.exe"; echo "b" > "$SP/plain"
+check "a file name with spaces is listed whole"   0 "signed:" bash "$HERE/make-manifest.sh" "$SP" "$FPR"
+check "and it verifies"                           0 "^OK: " bash "$HERE/verify-release.sh" "$SP" "$FPR" "$WORK/pub.asc"
+echo "tamper" >> "$SP/corgicoin qt installer.exe"
+check "a changed spaced file is refused"          1 "a file does not match" bash "$HERE/verify-release.sh" "$SP" "$FPR" "$WORK/pub.asc"
+BS=$WORK/bs; mkdir "$BS"; echo "a" > "$BS/back\\slash"
+check "a backslash in a name is refused"          1 "refusing a file name" bash "$HERE/make-manifest.sh" "$BS"
 cp -r "$REL" "$WORK/tampered-file";   echo "evil" >> "$WORK/tampered-file/corgicoind-linux"
 check "a changed file is refused"               1 "a file does not match" bash "$HERE/verify-release.sh" "$WORK/tampered-file" "$FPR" "$WORK/pub.asc"
 cp -r "$REL" "$WORK/tampered-sums";   sed -i 's/^./0/' "$WORK/tampered-sums/SHA256SUMS"
