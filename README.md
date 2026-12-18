@@ -63,6 +63,10 @@ Modernizing another 2014-era Scrypt coin? CorgiCoin's whole 2026 overhaul is
 written up as a reusable playbook:
 **[doc/modernizing-scrypt-coins.md](doc/modernizing-scrypt-coins.md)**.
 
+### Rebuilding the block index
+
+If the node stops with a damaged block or `blkindex.dat`, start it once with `-reindex`. The block files and the old index are moved into a `reindex-<time>` folder in the data directory and replayed from there; a damaged block is left out and fetched again from peers. A rebuild that is stopped carries on at the next start. Delete the folder once the node is running well.
+
 ## Building
 
 ### Requirements

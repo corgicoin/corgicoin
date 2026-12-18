@@ -21,6 +21,7 @@
 #include "zmqnotify.h"
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <boost/interprocess/sync/file_lock.hpp>
 
 #ifndef WIN32
@@ -245,6 +246,19 @@ bool static Bind(const CService &addr, bool fError = true) {
         return false;
     }
     return true;
+}
+
+// Written beside, synced and renamed into place: a half-written one would stop the node from starting
+static bool WriteReindexPending(const std::filesystem::path& path, const std::string& strStage, const std::string& strFolder)
+{
+    const std::filesystem::path pathNew = path.string() + ".new";
+    FILE* file = fopen(pathNew.string().c_str(), "wb");
+    if (!file)
+        return false;
+    bool fOk = fprintf(file, "%s %s\n", strStage.c_str(), strFolder.c_str()) > 0 && fflush(file) == 0;
+    FileCommit(file);
+    fOk = fclose(file) == 0 && fOk;
+    return fOk && RenameOver(pathNew, path);
 }
 
 // Core-specific options shared between UI and daemon
@@ -735,50 +749,79 @@ bool AppInit2()
         return false;
     }
 
+    // -reindex rebuilds from the block files. They are moved into a folder of their own and read from there, so nothing is ever
+    // appended to a file that is being read. reindex.pending names that folder until the rebuild has finished, so that one that
+    // was stopped carries on at the next start, with or without -reindex.
     std::vector<std::filesystem::path> vReindexFiles;
-    if (GetBoolArg("-reindex"))
+    const std::filesystem::path pathPending = GetDataDir() / "reindex.pending";
+    std::string strStage, strFolder;
     {
-        // Rebuild from the block files. They are moved into a folder of their own and read from there, so nothing is ever
-        // appended to a file that is being read, and the old files stay as they were if the rebuild is stopped
-        std::filesystem::path pathOld = GetDataDir() / strprintf("reindex-%" PRI64d, GetTime());
+        std::ifstream filePending(pathPending);
+        filePending >> strStage >> strFolder;
+    }
+    if (std::filesystem::exists(pathPending) && ((strStage != "moving" && strStage != "replaying") || strFolder.rfind("reindex-", 0) != 0))
+        return InitError(strprintf(_("%s is damaged. Remove it, then start with -reindex"), pathPending.string().c_str()));
+    if (strStage.empty() && GetBoolArg("-reindex"))
+    {
+        if (!std::filesystem::exists(GetDataDir() / "blk0001.dat"))
+            return InitError(_("-reindex: there are no block files (blk0001.dat) in the data directory"));
+        strStage = "moving";
+        strFolder = strprintf("reindex-%" PRI64d, GetTime());
+        if (!WriteReindexPending(pathPending, strStage, strFolder))
+            return InitError(strprintf(_("-reindex: cannot write %s"), pathPending.string().c_str()));
+    }
+    if (!strStage.empty())
+    {
+        const std::filesystem::path pathOld = GetDataDir() / strFolder;
         std::error_code ec;
         std::filesystem::create_directory(pathOld, ec);
         if (ec)
             return InitError(strprintf(_("Cannot create %s for -reindex: %s"), pathOld.string().c_str(), ec.message().c_str()));
         for (unsigned int n = 1; n < 100000; n++)
         {
-            std::filesystem::path from = GetDataDir() / strprintf("blk%04d.dat", n);
-            if (!std::filesystem::exists(from))
+            const std::string strName = strprintf("blk%04d.dat", n);
+            const std::filesystem::path from = GetDataDir() / strName;
+            const std::filesystem::path to = pathOld / strName;
+            if (strStage == "moving" && !std::filesystem::exists(to) && std::filesystem::exists(from))
+            {
+                std::filesystem::rename(from, to, ec);
+                if (ec)
+                    return InitError(strprintf(_("Cannot move %s for -reindex: %s"), from.string().c_str(), ec.message().c_str()));
+            }
+            if (!std::filesystem::exists(to))
                 break;
-            std::filesystem::path to = pathOld / from.filename();
-            std::filesystem::rename(from, to, ec);
-            if (ec)
-                return InitError(strprintf(_("Cannot move %s for -reindex: %s"), from.string().c_str(), ec.message().c_str()));
             vReindexFiles.push_back(to);
         }
         if (vReindexFiles.empty())
-            return InitError(_("-reindex: there are no block files (blk0001.dat) in the data directory"));
-        if (!bitdb.Open(GetDataDir()))
-            return InitError(_("-reindex: cannot open the database environment"));
-        // keep a copy of the old index beside the old block files, then drop it so that it is built again
+            return InitError(strprintf(_("-reindex: there are no block files in %s. Remove %s to start without it"), pathOld.string().c_str(), pathPending.string().c_str()));
+        if (strStage == "moving")
         {
-            LOCK(bitdb.cs_db);
-            bitdb.CloseDb("blkindex.dat");
-            bitdb.mapFileUseCount.erase("blkindex.dat");
+            if (!bitdb.Open(GetDataDir()))
+                return InitError(_("-reindex: cannot open the database environment"));
+            // keep a copy of the old index beside the old block files, then drop it so that it is built again
+            {
+                LOCK(bitdb.cs_db);
+                bitdb.CloseDb("blkindex.dat");
+                bitdb.mapFileUseCount.erase("blkindex.dat");
+            }
+            bitdb.Flush(false);
+            std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
+            int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
+            if (ret != 0 && ret != ENOENT)
+                return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
+            if (!WriteReindexPending(pathPending, "replaying", strFolder))
+                return InitError(strprintf(_("-reindex: cannot write %s"), pathPending.string().c_str()));
+            LogPrintf("-reindex: %u block file(s) moved to %s, block index removed\n", (unsigned)vReindexFiles.size(), pathOld.string().c_str());
         }
-        bitdb.Flush(false);
-        std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
-        int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
-        if (ret != 0 && ret != ENOENT)
-            return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
-        LogPrintf("-reindex: %u block file(s) moved to %s, block index removed\n", (unsigned)vReindexFiles.size(), pathOld.string().c_str());
+        else
+            LogPrintf("-reindex: carrying on with the rebuild from %s\n", pathOld.string().c_str());
     }
 
     uiInterface.InitMessage(_("Loading block index..."));
     LogPrintf("Loading block index...\n");
     nStart = GetTimeMillis();
     if (!LoadBlockIndex())
-        strErrors << _("Error loading blkindex.dat") << "\n";
+        strErrors << _("Error loading blkindex.dat. Start with -reindex to rebuild it from the block files") << "\n";
     else
     {
         LOCK(cs_main);
@@ -963,6 +1006,10 @@ bool AppInit2()
             uiInterface.InitMessage(_("Rescanning..."));
             LogPrintf("-reindex: rebuilt to block %d, rescanning the wallet\n", pindexBest->nHeight);
             pwalletMain->ScanForWalletTransactions(pindexGenesisBlock, true);
+            std::error_code ec;
+            std::filesystem::remove(GetDataDir() / "reindex.pending", ec);
+            if (ec)
+                LogPrintf("-reindex: cannot remove reindex.pending: %s\n", ec.message().c_str());
         }
     }
 
