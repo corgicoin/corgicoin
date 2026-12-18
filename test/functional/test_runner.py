@@ -101,6 +101,7 @@ TESTS = [
     "rpc_mempool_policy.py",
     "rpc_rpcauth.py",
     "p2p_anchors.py",
+    "p2p_addr_limits.py",
     "rpc_argument_fuzz.py",
     "rpc_standard_signatures.py",
     "rpc_invalidateblock.py",

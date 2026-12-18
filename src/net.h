@@ -143,6 +143,8 @@ extern uint64 nLocalHostNonce;
 extern std::array<std::atomic<int>, static_cast<int>(ThreadId::Max)> vnThreadsRunning;   // read by StopNode while the threads count themselves in and out
 extern CAddrMan addrman;
 
+/** The most addresses taken from one peer at once, and queued for one peer */
+static const unsigned int MAX_ADDR_BURST = 1000;
 extern std::vector<CNode*> vNodes;
 extern CCriticalSection cs_vNodes;
 extern std::map<CInv, CDataStream> mapRelay;
@@ -297,6 +299,9 @@ public:
     // address cost about 100 bytes, an addr message of 1000 of them carried no penalty, and the set was cleared once a day.
     mruset<CAddress> setAddrKnown;
     bool fGetAddr;
+    bool fSentAddr;             // our answer to its getaddr was made: once a connection
+    double dAddrTokens;         // how many more of its addresses are taken now (see "addr" in main.cpp)
+    int64 nAddrTokensLast;
     std::set<uint256> setKnown;
 
     // inventory based relay
@@ -384,6 +389,9 @@ public:
         nHeadersFallbackUntil = 0;
         setInventoryKnown.max_size(SendBufferSize() / 1000);
         setAddrKnown.max_size(5000);
+        fSentAddr = false;
+        dAddrTokens = MAX_ADDR_BURST;
+        nAddrTokensLast = GetTime();
 
         // Be shy and don't send version until we hear
         if (!fInbound)
@@ -444,7 +452,12 @@ public:
         // SendMessages will filter it again for knowns that were added
         // after addresses were pushed.
         if (addr.IsValid() && !setAddrKnown.count(addr))
-            vAddrToSend.push_back(addr);
+        {
+            if (vAddrToSend.size() >= MAX_ADDR_BURST)
+                vAddrToSend[GetRand(vAddrToSend.size())] = addr;     // full: not let grow without bound
+            else
+                vAddrToSend.push_back(addr);
+        }
     }
 
 
@@ -794,6 +807,7 @@ public:
     // between nodes running old code and nodes running
     // new code.
     static void ClearBanned(); // needed for unit testing
+    static const unsigned int MAX_BANNED = 10000;     // entries of the ban list: past it the one that ends soonest makes room
     static bool IsBanned(CNetAddr ip);
     // Ban an address until nBanUntil (unix time). Keeps the later of an
     // existing and the new expiry unless fOverwrite.

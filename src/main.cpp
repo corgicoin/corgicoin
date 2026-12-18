@@ -3903,6 +3903,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             {
                 pfrom->PushMessage("getaddr");
                 pfrom->fGetAddr = true;
+                pfrom->dAddrTokens += MAX_ADDR_BURST;
             }
             addrman.Good(pfrom->addr);
         } else {
@@ -3983,6 +3984,13 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             return LogError("message addr size() = %d", (int)vAddr.size());
         }
 
+        // Addresses are taken at a limited rate: a burst of MAX_ADDR_BURST, then one every ten seconds (and a burst more for the
+        // answer to our getaddr). The rest are ignored: a peer cannot make this node relay or store them as fast as it can send.
+        const int64 nTimeNow = GetTime();
+        if (pfrom->dAddrTokens < MAX_ADDR_BURST)
+            pfrom->dAddrTokens = std::min<double>(MAX_ADDR_BURST, pfrom->dAddrTokens + std::max<int64>(0, nTimeNow - pfrom->nAddrTokensLast) * 0.1);
+        pfrom->nAddrTokensLast = nTimeNow;
+
         // Store the new addresses
         vector<CAddress> vAddrOk;
         int64 nNow = GetAdjustedTime();
@@ -3991,6 +3999,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         {
             if (fShutdown)
                 return true;
+            if (pfrom->dAddrTokens < 1.0)
+                break;
+            pfrom->dAddrTokens -= 1.0;
             if (addr.nTime <= 100000000 || addr.nTime > nNow + 10 * 60)
                 addr.nTime = nNow - 5 * 24 * 60 * 60;
             pfrom->AddAddressKnown(addr);
@@ -4365,6 +4376,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 
     else if (strCommand == "getaddr")
     {
+        if (pfrom->fSentAddr)
+            return true;        // answered once a connection: each answer draws on the whole address table
+        pfrom->fSentAddr = true;
         pfrom->vAddrToSend.clear();
         vector<CAddress> vAddr = addrman.GetAddr();
         for (const CAddress &addr : vAddr)
@@ -4597,11 +4611,13 @@ bool ProcessMessages(CNode* pfrom)
             {
                 // Allow exceptions from underlength message on vRecv
                 LogPrintf("ProcessMessages(%s, %u bytes) : Exception '%s' caught, normally caused by a message being shorter than its stated length\n", strCommand.c_str(), nMessageSize, e.what());
+                pfrom->Misbehaving(1);       // small: an honest peer of another version must not reach the ban score by it
             }
             else if (strstr(e.what(), "size too large"))
             {
                 // Allow exceptions from overlong size
                 LogPrintf("ProcessMessages(%s, %u bytes) : Exception '%s' caught\n", strCommand.c_str(), nMessageSize, e.what());
+                pfrom->Misbehaving(10);
             }
             else
             {

@@ -15,6 +15,7 @@
 #include <memory>
 
 // Tests this internal-to-main.cpp method:
+extern bool ProcessMessages(CNode* pfrom);
 extern bool AddOrphanTx(const CDataStream& vMsg);
 extern unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans);
 extern std::map<uint256, CDataStream*> mapOrphanTransactions;
@@ -63,6 +64,70 @@ BOOST_AUTO_TEST_CASE(DoS_banscore)
     dummyNode1.Misbehaving(1);
     BOOST_CHECK(CNode::IsBanned(addr1));
     mapArgs.erase("-banscore");
+}
+
+BOOST_AUTO_TEST_CASE(DoS_ipv6_prefix_and_cap)
+{
+    CNode::ClearBanned();
+    CAddress addr(CService(CNetAddr("2001:db8:1:2:aaaa::1"), GetDefaultPort()));
+    CNode dummyNode(INVALID_SOCKET, addr, "", true);
+    dummyNode.Misbehaving(100);
+    BOOST_CHECK(CNode::IsBanned(addr));
+    BOOST_CHECK(CNode::IsBanned(CNetAddr("2001:db8:1:2:bbbb::2")));      // the same /64
+    BOOST_CHECK(!CNode::IsBanned(CNetAddr("2001:db8:1:3::1")));          // the next one
+
+    // IPv4 is banned address by address
+    BOOST_CHECK(CNetAddr("1.2.3.4").BanPrefix() == CNetAddr("1.2.3.4"));
+
+    CNode::ClearBanned();
+    const int64 nUntil = GetTime() + 1000;
+    for (unsigned int i = 0; i < CNode::MAX_BANNED + 5; i++)
+        CNode::Ban(ip(0x01000001 + i), nUntil + i);
+    std::map<CNetAddr, int64> banned;
+    CNode::GetBanned(banned);
+    BOOST_CHECK_EQUAL(banned.size(), (size_t)CNode::MAX_BANNED);
+    BOOST_CHECK(!CNode::IsBanned(ip(0x01000001)));                       // ended soonest: made room
+    BOOST_CHECK(CNode::IsBanned(ip(0x01000001 + CNode::MAX_BANNED + 4)));
+    CNode::ClearBanned();
+}
+
+static int Score(CNode& node)
+{
+    CNodeStats stats;
+    node.copyStats(stats);
+    return stats.nMisbehavior;
+}
+
+// One message as it arrives from the wire, appended to what the node has received
+static void Receive(CNode& node, const char* pszCommand, const CDataStream& payload)
+{
+    CMessageHeader hdr(pszCommand, payload.size());
+    uint256 hash = Hash(payload.begin(), payload.end());
+    memcpy(&hdr.nChecksum, &hash, sizeof(hdr.nChecksum));
+    node.vRecv << hdr;
+    if (!payload.empty())
+        node.vRecv.write(&payload[0], payload.size());
+}
+
+BOOST_AUTO_TEST_CASE(DoS_messages)
+{
+    CNode::ClearBanned();
+    CNode node(INVALID_SOCKET, CAddress(ip(0xa0b0c003)), "", true);
+    node.nVersion = PROTOCOL_VERSION;
+
+    // a message that ends before what it announces counts against its sender
+    Receive(node, "getdata", CDataStream(SER_NETWORK, PROTOCOL_VERSION));
+    ProcessMessages(&node);
+    BOOST_CHECK_EQUAL(Score(node), 1);
+
+    // a peer that is to be disconnected is not listened to any further
+    node.fDisconnect = true;
+    Receive(node, "getdata", CDataStream(SER_NETWORK, PROTOCOL_VERSION));
+    const size_t nWaiting = node.vRecv.size();
+    ProcessMessages(&node);
+    BOOST_CHECK_EQUAL(node.vRecv.size(), nWaiting);
+    BOOST_CHECK_EQUAL(Score(node), 1);
+    CNode::ClearBanned();
 }
 
 BOOST_AUTO_TEST_CASE(DoS_bantime)
