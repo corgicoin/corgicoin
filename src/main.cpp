@@ -4402,7 +4402,7 @@ bool ProcessMessages(CNode* pfrom)
 
     while(true)
     {
-        // a peer that is to be disconnected (banned, or a protocol violation) is not listened to any further
+        // A peer that is being disconnected (it was banned, say) is not read any further
         if (pfrom->fDisconnect)
             break;
         // Don't bother if send buffer is too full to respond anyway
