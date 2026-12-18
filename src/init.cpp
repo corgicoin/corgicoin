@@ -315,6 +315,8 @@ std::string HelpMessage()
         "  -feefilter=<n>         " + _("Ask peers (protocol 70013) not to announce transactions that pay less than n satoshi per kB; 0 asks nothing (default: 0)") + "\n" +
         "  -coinsvalidate         " + _("Check the inputs of a block against the unspent-output database (chainstate) instead of reading the transactions they spend from the block files (regtest only in this release, default: 0; the database is checked against the index either way, see gettxoutsetinfo)") + "\n" +
         "  -mempoolreplacement    " + _("Let a transaction that pays more replace one in the pool that signalled it can be replaced (BIP 125, see doc/replace-by-fee.md; wallets report bip125-replaceable; default: 0 in this release)") + "\n" +
+        "  -limitancestorcount=<n>   " + _("With -mempoolreplacement, the longest chain of unconfirmed transactions accepted, the new one included (default: 25)") + "\n" +
+        "  -limitdescendantcount=<n> " + _("With -mempoolreplacement, the most unconfirmed transactions that may hang on one, itself included (default: 25)") + "\n" +
         "  -walletrbf             " + _("Send the wallet's transactions as replaceable, so that bumpfee can raise their fee (default: 0)") + "\n" +
         "  -headersfirst          " + _("Download the block headers first, check them, then fetch the blocks from several peers at once (default: 0, the old one-peer getblocks sync)") + "\n" +
         "  -headersynctimeout=<n> " + _("Seconds a peer may take to answer a request for headers before it is dropped and the others are synced with getblocks for a while (headers-first sync; default: 120)") + "\n" +

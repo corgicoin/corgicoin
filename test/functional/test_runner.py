@@ -119,6 +119,7 @@ TESTS = [
     "p2p_getheaders_rate.py",
     "rpc_mempool_conflict_multi.py",
     "rpc_rbf_replacement_rules.py",
+    "rpc_mempool_chain_limits.py",
     "rpc_rbf_full_pool.py",
     "rpc_rbf_unknown_fee.py",
     "wallet_bumpfee_edges.py",
