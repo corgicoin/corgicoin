@@ -94,6 +94,7 @@ TESTS = [
     "feature_storage_housekeeping.py",
     "rpc_submitblock.py",
     "rpc_pool_features.py",
+    "rpc_wait_for_block.py",
     "rpc_getblocktemplate.py",
     "rpc_gbt_mintime.py",
     "mining_feerate_blocks.py",
