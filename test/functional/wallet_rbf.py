@@ -139,8 +139,10 @@ class RBFTest(CorgiTestFramework):
         for vin in raw["vin"]:
             total_in += Decimal(str(a.getrawtransaction(vin["txid"], 1)["vout"][vin["vout"]]["value"]))
         spent_fee = total_in - sum(Decimal(str(o["value"])) for o in raw["vout"])
+        # which coins the wallet picked is chance: a small one does not leave 20 to give away
+        paid = total_in - spent_fee
         outside = a.signrawtransaction(a.createrawtransaction([{"txid": v["txid"], "vout": v["vout"]} for v in raw["vin"]],
-                                                              {a.getnewaddress(): total_in - spent_fee - 20}))
+                                                              {a.getnewaddress(): paid - min(Decimal(20), paid / 2)}))
         assert outside["complete"]
         replacement = a.sendrawtransaction(outside["hex"])
         assert_equal(a.getrawmempool(), [replacement])
