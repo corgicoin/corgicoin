@@ -118,11 +118,29 @@ void SendCoinsDialog::on_sendButton_clicked()
 
     fNewRecipientAllowed = false;
 
+    WalletModel::UnlockContext ctx(model->requestUnlock());
+    if(!ctx.isValid())
+    {
+        // Unlock wallet was cancelled
+        fNewRecipientAllowed = true;
+        return;
+    }
+
     QString question = tr("Are you sure you want to send %1?").arg(formatted.join(tr(" and ")));
     if(coinControl.HasSelected())
         question += "<br><br>" + coinControlLabel->text();
     if(coinControl.HasCustomChange())
         question += "<br>" + tr("Change goes to %1").arg(customChangeEdit->text().trimmed());
+
+    const qint64 nFee = model->estimateFee(recipients, &coinControl);
+    if(nFee >= 0)
+    {
+        qint64 nTotal = nFee;
+        for (const SendCoinsRecipient &rcp : recipients)
+            nTotal += rcp.amount;
+        question += "<br><br>" + tr("Transaction fee: %1").arg(BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, nFee)) +
+                    "<br>" + tr("Total: <b>%1</b>").arg(BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, nTotal));
+    }
     QMessageBox::StandardButton retval = QMessageBox::question(this, tr("Confirm send coins"),
                           question,
           QMessageBox::Yes|QMessageBox::Cancel,
@@ -130,14 +148,6 @@ void SendCoinsDialog::on_sendButton_clicked()
 
     if(retval != QMessageBox::Yes)
     {
-        fNewRecipientAllowed = true;
-        return;
-    }
-
-    WalletModel::UnlockContext ctx(model->requestUnlock());
-    if(!ctx.isValid())
-    {
-        // Unlock wallet was cancelled
         fNewRecipientAllowed = true;
         return;
     }

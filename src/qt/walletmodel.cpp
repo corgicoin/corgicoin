@@ -125,6 +125,27 @@ bool WalletModel::validateAddress(const QString &address)
     return addressParsed.IsValid();
 }
 
+qint64 WalletModel::estimateFee(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl)
+{
+    std::vector<std::pair<CScript, int64>> vecSend;
+    for (const SendCoinsRecipient &rcp : recipients)
+    {
+        if(!validateAddress(rcp.address) || rcp.amount <= 0)
+            return -1;
+        CScript scriptPubKey;
+        scriptPubKey.SetDestination(CBitcoinAddress(rcp.address.toStdString()).Get());
+        vecSend.emplace_back(scriptPubKey, rcp.amount);
+    }
+
+    LOCK2(cs_main, wallet->cs_wallet);
+    CWalletTx wtx;
+    CReserveKey keyChange(wallet);       // goes back to the pool when this returns: nothing is committed
+    int64 nFee = 0;
+    if (!wallet->CreateTransaction(vecSend, wtx, keyChange, nFee, coinControl))
+        return -1;
+    return nFee;
+}
+
 WalletModel::SendCoinsReturn WalletModel::sendCoins(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl)
 {
     qint64 total = 0;
