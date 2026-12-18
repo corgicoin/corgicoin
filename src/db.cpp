@@ -652,7 +652,9 @@ bool CTxDB::LoadBlockIndex()
         if (fRequestShutdown || pindex->nHeight < nBestHeight-nCheckDepth)
             break;
         CBlock block;
-        if (!block.ReadFromDisk(pindex))
+        // read without the merkle check that ReadFromDisk(pindex) makes: a damaged block is for the checks below to find, so that
+        // the chain can be moved back past it
+        if (!block.ReadFromDisk(pindex->nFile, pindex->nBlockPos) || block.GetHash() != pindex->GetBlockHash())
             return LogError("LoadBlockIndex() : block.ReadFromDisk failed");
         // check level 1: verify block validity
         if (nCheckLevel>0 && !block.CheckBlock())
