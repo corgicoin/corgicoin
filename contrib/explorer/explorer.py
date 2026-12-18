@@ -625,11 +625,11 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         if request.path.startswith("/wallet"):
-            # The wallet page takes a recovery phrase: no inline script, nothing loaded from elsewhere (but the fonts), not
+            # The wallet page takes a recovery phrase: no inline script, nothing loaded from elsewhere, not
             # framed, never cached
             resp.headers["Content-Security-Policy"] = (
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
             resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -906,7 +906,7 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
         in satoshis. Capped to keep per-request RPC bounded."""
         d = db()
         rows = d.execute(
-            "SELECT o.txid, o.n, o.value, t.height FROM outputs o JOIN txs t ON t.txid=o.txid "
+            "SELECT o.txid, o.n, o.value, t.height, t.is_coinbase FROM outputs o JOIN txs t ON t.txid=o.txid "
             "WHERE o.address=? AND o.spent_txid IS NULL ORDER BY t.height ASC LIMIT 500",
             (addr,)).fetchall()
         try:
@@ -919,6 +919,7 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
             utxos.append({
                 "txid": r["txid"], "vout": r["n"], "value": r["value"],
                 "height": r["height"],
+                "coinbase": bool(r["is_coinbase"]),
                 "confirmations": (tip - r["height"] + 1) if (tip is not None and r["height"] is not None) else None,
                 "scriptPubKey": script_hex,
             })

@@ -17,6 +17,9 @@ Served by the explorer (`contrib/explorer`): start the explorer, then open
 `http://<host>:<port>/wallet/`. It uses the explorer's `/api/*` endpoints,
 including `/api/address/<addr>/utxos` and `/api/broadcast`.
 
+The scan stops after 20 unused addresses in a row. The desktop wallet looks further when it restores a phrase
+(`-hdrestoregap`, default 1000): if a balance is lower here than there, that is the first thing to suspect.
+
 ## Status
 
 - **Watch-only + receive** — open from a phrase, scan addresses, show
@@ -24,7 +27,8 @@ including `/api/address/<addr>/utxos` and `/api/broadcast`.
 - **Send** — legacy P2PKH transaction building + signing in the browser,
   broadcast via `/api/broadcast`. Largest-first coin selection, change back to
   an unused wallet address, daemon-matched fee (1 CORG/kB + 1 CORG per
-  sub-1-CORG output).
+  sub-1-CORG output). Block rewards are held back until they
+  have 31 confirmations, and change too small to be its own output is shown as part of the fee.
 
 Verified end-to-end on an isolated testnet: transactions built and signed by
 this exact code (both single- and multi-input) are accepted by the daemon's
@@ -37,6 +41,8 @@ serialization, SIGHASH_ALL preimage, and ECDSA signatures all match the node.
 - `wallet.js` — BIP39/BIP32/44 derivation, CorgiCoin address encoding, API client
 - `tx.js` — legacy P2PKH transaction building, SIGHASH_ALL signing, coin selection
 - `wordlist.js` — the official 2048-word BIP39 English list
+- `fonts/` — Bungee and Inter, served from here so that opening the wallet tells no third party (SIL Open Font License,
+  texts beside them)
 - `vendor/` — audited third-party crypto, vendored for a self-contained page:
   - `noble-secp256k1.js` — @noble/secp256k1 1.7.1 (MIT, Paul Miller); the one
     Node `crypto` import is stubbed for the browser (it uses `self.crypto`)
@@ -48,4 +54,4 @@ serialization, SIGHASH_ALL preimage, and ECDSA signatures all match the node.
 
 - Non-custodial by design: keys never leave the browser. Serve over HTTPS in
   production and treat the page's integrity as critical (it handles keys).
-- The vendored crypto is pinned; re-verify checksums if you update it.
+- The vendored crypto is pinned: `vendor/SHA256SUMS` lists what was checked, and the tests compare against it.

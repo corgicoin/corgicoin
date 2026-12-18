@@ -79,6 +79,7 @@ def test_utxos_do_not_ask_the_node_for_each_coin(client):
     assert j["count"] == 1
     assert j["utxos"][0]["scriptPubKey"] == "76a914" + HASH.hex() + "88ac"
     assert j["utxos"][0]["confirmations"] == 21
+    assert j["utxos"][0]["coinbase"] is False       # the web wallet holds back block rewards that have not matured
     assert "getrawtransaction" not in client.rpc.calls      # it used to make one node call per coin (up to 500)
 
 
@@ -122,6 +123,13 @@ def test_wallet_page_has_a_content_security_policy(client):
     assert "script-src 'self'" in csp and "'unsafe-inline'" not in csp.split("style-src")[0]
     assert r.headers["Cache-Control"] == "no-store"
     assert r.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_wallet_page_loads_nothing_from_elsewhere(client):
+    r = client.get("/wallet/")
+    assert "//fonts." not in r.get_data(as_text=True) and "https://" not in r.headers["Content-Security-Policy"]
+    assert client.get("/wallet/fonts/fonts.css").status_code == 200
+    assert client.get("/wallet/fonts/bungee-400.ttf").data[:4] == b"\x00\x01\x00\x00"
 
 
 def test_network_page_numbers_the_peers_instead_of_naming_them(tmp_path):

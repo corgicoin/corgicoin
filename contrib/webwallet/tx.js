@@ -8,6 +8,9 @@ import { NETWORKS, base58checkDecode, concat, sha256d, hash160, toHex, fromHex }
 export const COIN = 100000000n;                 // satoshis per CORG
 const MIN_TX_FEE = COIN;                         // 1 CORG per kB (matches the daemon)
 const DUST = COIN;                               // outputs < 1 CORG draw an extra fee; treat as dust for change
+// a block reward can be spent once the chain is 30 blocks past its own (COINBASE_MATURITY): 31 confirmations
+export const COINBASE_CONFIRMATIONS = 31;
+export const isImmature = (u) => !!u.coinbase && !(u.confirmations >= COINBASE_CONFIRMATIONS);
 const SIGHASH_ALL = 1;
 
 // ---- byte helpers ----------------------------------------------------------
@@ -206,10 +209,14 @@ export async function buildAndSign({ accounts, toAddr, amountSats, net, changeAd
   }
 
   const raw = serialize({ version: tx.version, vin, vout, locktime: tx.locktime });
+  // what the sender is shown is what happens: change too small to be an output goes to the miners, so it is fee
+  const paidBack = change >= DUST ? change : 0n;
   return {
     hex: toHex(raw),
     txid: await txid(raw),
-    fee, change,
+    fee: sum - amount - paidBack,
+    change: paidBack,
+    dropped: change - paidBack,
     inputs: picked.length,
     amount,
   };
