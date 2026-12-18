@@ -3893,6 +3893,35 @@ Value getchaintxstats(const Array& params, bool fHelp)
 //
 
 
+// the answer of both: the tip as it is now
+static Object TipObject()
+{
+    Object r;
+    r.emplace_back("hash", pindexBest ? pindexBest->GetBlockHash().GetHex() : std::string());
+    r.emplace_back("height", nBestHeight);
+    return r;
+}
+
+Value waitfornewblock(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() > 1)
+        throw runtime_error(
+            "waitfornewblock [timeout]\n"
+            "Waits until the tip of the best chain changes, or [timeout] milliseconds have passed (0, the default: no limit).\n"
+            "Returns {hash, height} of the tip at that moment.");
+    return TipObject();
+}
+
+Value waitforblockheight(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 1 || params.size() > 2)
+        throw runtime_error(
+            "waitforblockheight <height> [timeout]\n"
+            "Waits until the best chain is <height> blocks high or higher, or [timeout] milliseconds have passed (0, the\n"
+            "default: no limit). Returns {hash, height} of the tip at that moment.");
+    return TipObject();
+}
+
 static const CRPCCommand vRPCCommands[] =
 { //  name                      function                 safe mode?
   //  ------------------------  -----------------------  ----------
@@ -3900,6 +3929,8 @@ static const CRPCCommand vRPCCommands[] =
     { "stop",                   &stop,                   true },
     { "getblockcount",          &getblockcount,          true },
     { "getbestblockhash",       &getbestblockhash,       true },
+    { "waitfornewblock",        &waitfornewblock,        true },
+    { "waitforblockheight",     &waitforblockheight,     true },
     { "getconnectioncount",     &getconnectioncount,     true },
     { "getpeerinfo",            &getpeerinfo,            true },
     { "ping",                   &ping,                   true },
@@ -5843,6 +5874,39 @@ static void WaitForNewWork(const json_spirit::Array& params)
     throw JSONRPCError(-1, "Shutting down");
 }
 
+// waitfornewblock / waitforblockheight: waits holding no lock between looks, like long polling; the command itself then
+// reports the tip. A timeout of 0 waits for as long as it takes.
+static void WaitForBlock(const std::string& strMethod, const json_spirit::Array& params)
+{
+    const bool fHeight = strMethod == "waitforblockheight";
+    const unsigned int nArgs = fHeight ? 1 : 0;
+    if (params.size() < nArgs || params.size() > nArgs + 1)
+        return;                         // the command says how it is used
+    const int64 nHeight = fHeight ? params[0].get_int64() : 0;
+    const int64 nTimeout = params.size() > nArgs ? params[nArgs].get_int64() : 0;
+    if (nTimeout < 0)
+        throw JSONRPCError(-8, "The timeout may not be negative");
+
+    uint256 hashStart;
+    {
+        LOCK(cs_main);
+        if (pindexBest)
+            hashStart = pindexBest->GetBlockHash();
+    }
+    const int64 nStart = GetTimeMillis();
+    while (!fShutdown && (nTimeout == 0 || GetTimeMillis() - nStart < nTimeout))
+    {
+        {
+            LOCK(cs_main);
+            if (pindexBest && (fHeight ? pindexBest->nHeight >= nHeight : pindexBest->GetBlockHash() != hashStart))
+                return;
+        }
+        Sleep(100);
+    }
+    if (fShutdown)
+        throw JSONRPCError(-1, "Shutting down");
+}
+
 json_spirit::Value CRPCTable::execute(const std::string &strMethod, const json_spirit::Array &params) const
 {
     ActiveRPC active(strMethod);
@@ -5862,6 +5926,8 @@ json_spirit::Value CRPCTable::execute(const std::string &strMethod, const json_s
     {
         if (strMethod == "getblocktemplate")
             WaitForNewWork(params);
+        if (strMethod == "waitfornewblock" || strMethod == "waitforblockheight")
+            WaitForBlock(strMethod, params);
 
         // Execute
         Value result;
@@ -5997,6 +6063,9 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "listreceivedbyaccount"  && n > 1) ConvertTo<bool>(params[1]);
     if (strMethod == "getbalance"             && n > 1) ConvertTo<int64_t>(params[1]);
     if (strMethod == "getblockhash"           && n > 0) ConvertTo<int64_t>(params[0]);
+    if (strMethod == "waitfornewblock"        && n > 0) ConvertTo<int64_t>(params[0]);
+    if (strMethod == "waitforblockheight"     && n > 0) ConvertTo<int64_t>(params[0]);
+    if (strMethod == "waitforblockheight"     && n > 1) ConvertTo<int64_t>(params[1]);
     if (strMethod == "move"                   && n > 2) ConvertTo<double>(params[2]);
     if (strMethod == "move"                   && n > 3) ConvertTo<int64_t>(params[3]);
     if (strMethod == "sendfrom"               && n > 2) ConvertTo<double>(params[2]);
