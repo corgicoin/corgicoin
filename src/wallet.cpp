@@ -188,10 +188,28 @@ bool CWallet::SetHDSeedFromMnemonic(const std::string& mnemonicIn, std::string& 
             strError = "Failed to commit the HD seed to the wallet file";
             return false;
         }
+        SyncKeys();
     }
     else
         SetMinVersion(HDWalletFeature());
     return true;
+}
+
+void CWallet::SyncKeys()
+{
+    if (fFileBacked && !fDeferKeySync && !CWalletDB(strWalletFile).Sync())
+        throw std::runtime_error("CWallet::SyncKeys() : could not write the wallet to disk");
+}
+
+namespace {
+// defers SyncKeys for the keys made while it lives
+struct CDeferKeySync
+{
+    bool& flag;
+    const bool fBefore;
+    CDeferKeySync(bool& flagIn) : flag(flagIn), fBefore(flagIn) { flag = true; }
+    ~CDeferKeySync() { flag = fBefore; }
+};
 }
 
 CPubKey CWallet::GenerateNewKey()
@@ -221,6 +239,7 @@ CPubKey CWallet::GenerateNewKey()
         nHDExternalIndex++;
         if (fFileBacked && !CWalletDB(strWalletFile).WriteHDChain(nHDExternalIndex))
             throw std::runtime_error("CWallet::GenerateNewKey() : could not save the HD index");
+        SyncKeys();
         if (fCompressed)
             SetMinVersion(WalletFeature::FEATURE_COMPRPUBKEY);
         return key.GetPubKey();
@@ -280,8 +299,9 @@ bool CWallet::AddKey(const CKey& key)
         return false;
     if (!fFileBacked)
         return true;
-    if (!IsCrypted())
-        return CWalletDB(strWalletFile).WriteKey(key.GetPubKey(), key.GetPrivKey());
+    if (!IsCrypted() && !CWalletDB(strWalletFile).WriteKey(key.GetPubKey(), key.GetPrivKey()))
+        return false;
+    SyncKeys();
     return true;
 }
 
@@ -2434,12 +2454,16 @@ bool CWallet::NewKeyPool()
             return false;
 
         int64 nKeys = max(GetArg("-keypool", 100), static_cast<int64>(0));
-        for (int i = 0; i < nKeys; i++)
         {
-            int64 nIndex = i+1;
-            walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey()));
-            setKeyPool.insert(nIndex);
+            CDeferKeySync defer(fDeferKeySync);
+            for (int i = 0; i < nKeys; i++)
+            {
+                int64 nIndex = i+1;
+                walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey()));
+                setKeyPool.insert(nIndex);
+            }
         }
+        SyncKeys();
         LogPrintf("CWallet::NewKeyPool wrote %" PRI64d " new keys\n", nKeys);
     }
     return true;
@@ -2483,15 +2507,22 @@ bool CWallet::TopUpKeyPool()
 
         // Top up key pool
         unsigned int nTargetSize = max(GetArg("-keypool", 100), 0LL);
-        while (setKeyPool.size() < (nTargetSize + 1))
+        if (setKeyPool.size() < nTargetSize + 1)
         {
-            int64 nEnd = 1;
-            if (!setKeyPool.empty())
-                nEnd = *(--setKeyPool.end()) + 1;
-            if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
-                throw runtime_error("TopUpKeyPool() : writing generated key failed");
-            setKeyPool.insert(nEnd);
-            LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, (int)setKeyPool.size());
+            {
+                CDeferKeySync defer(fDeferKeySync);
+                while (setKeyPool.size() < (nTargetSize + 1))
+                {
+                    int64 nEnd = 1;
+                    if (!setKeyPool.empty())
+                        nEnd = *(--setKeyPool.end()) + 1;
+                    if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
+                        throw runtime_error("TopUpKeyPool() : writing generated key failed");
+                    setKeyPool.insert(nEnd);
+                    LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, (int)setKeyPool.size());
+                }
+            }
+            SyncKeys();
         }
     }
     return true;

@@ -93,6 +93,7 @@ private:
 public:
     bool TxnBegin() { return storage->TxnBegin(); }
     bool TxnCommit() { return storage->TxnCommit(); }
+    bool Sync() { return storage->Sync(); }
     bool TxnAbort() { return storage->TxnAbort(); }
     void Close() { storage->Close(); }
 

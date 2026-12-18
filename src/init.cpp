@@ -414,6 +414,7 @@ std::string HelpMessage()
         "  -walletkdf=scrypt      " + _("Derive the wallet passphrase key with scrypt (memory hard) when encrypting or changing the passphrase. Releases before 4.11 cannot open such a wallet; a wallet that has it keeps it (default: the older iterated hash)") + "\n" +
         "  -maxtxfee=<amt>        " + _("Refuse to make a transaction that pays more than <amt> in fees (default: 10000)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
+        "  -salvagewallet         " + _("Recover the keys of a damaged wallet.dat into a new file (the old one is kept as a .bak) and rescan") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-6, default: 1)") + "\n" +
         "  -loadblock=<file>      " + _("Imports blocks from external blk000?.dat file") + "\n" +
@@ -959,6 +960,15 @@ bool AppInit2()
                                                  "Your keys are in that file. Stop CorgiCoin, copy it to %s, and start again. "
                                                  "(Not starting, so that a new empty wallet does not hide it.)"), strWalletFile.c_str(), pathOther.string().c_str(), strWalletFile.c_str()));
             }
+    }
+    if (GetBoolArg("-salvagewallet"))
+    {
+        if (IsSqliteWalletFile(strWalletFile))
+            return InitError(_("-salvagewallet is for Berkeley DB wallets; a damaged SQLite wallet is recovered with sqlite3's .recover"));
+        std::string strError;
+        if (!SalvageWalletStorage(strWalletFile, strError))
+            return InitError(strprintf(_("-salvagewallet failed: %s. The wallet was left as it is."), strError.c_str()));
+        mapArgs["-rescan"] = "1";       // the transactions were not copied: they are found again
     }
     pwalletMain = std::make_unique<CWallet>(strWalletFile);
     int nLoadWalletRet = pwalletMain->LoadWallet(fFirstRun);

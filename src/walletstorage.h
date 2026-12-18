@@ -49,6 +49,9 @@ public:
     virtual bool TxnCommit() = 0;
     virtual bool TxnAbort() = 0;
 
+    /** Make what has been committed durable: on the disk, not only handed to the operating system. */
+    virtual bool Sync() { return true; }
+
     virtual void Close() = 0;
 };
 
@@ -56,6 +59,11 @@ public:
  *  serialized string: "\x04pool" is the key pool). Used after encrypting a wallet: the old file may hold pieces of the unencrypted private keys in
  *  space that is no longer used. Nothing else may have the storage open. False if it failed (the old file is then as it was). */
 bool RewriteWalletStorage(const std::string& strFile, const char* pszSkip = nullptr);
+
+/** -salvagewallet, for a Berkeley DB wallet that no longer loads: the file is kept as <name>.<time>.bak, and a new one is made from the
+ *  records that can still be read and that keys are made of (keys, the recovery phrase, address book, scripts; transactions come back by
+ *  a rescan). Nothing may have the wallet open. False, with strError, leaves the wallet as it was. */
+bool SalvageWalletStorage(const std::string& strFile, std::string& strError);
 
 /** Which kind of storage a wallet file name selects: a name that ends in ".sqlite" is a SQLite wallet, anything else (wallet.dat) a Berkeley DB file. */
 bool IsSqliteWalletFile(const std::string& strFile);

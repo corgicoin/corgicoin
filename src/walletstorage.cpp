@@ -5,6 +5,7 @@
 #include "walletstorage.h"
 
 #include "db.h"
+#include "key.h"
 #include "logging.h"
 #include "util.h"
 
@@ -15,6 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
 #include <vector>
 #ifndef WIN32
 #include <fcntl.h>
@@ -37,6 +41,8 @@ public:
     bool TxnBegin() override { return CDB::TxnBegin(); }
     bool TxnCommit() override { return CDB::TxnCommit(); }
     bool TxnAbort() override { return CDB::TxnAbort(); }
+    // the environment commits with DB_TXN_WRITE_NOSYNC, which a power cut can undo
+    bool Sync() override { return bitdb.dbenv.log_flush(nullptr) == 0; }
     void Close() override { CDB::Close(); }
 
     class BerkeleyCursor : public Cursor
@@ -198,6 +204,212 @@ bool RewriteWalletStorage(const std::string& strFile, const char* pszSkip)
     if (IsSqliteWalletFile(strFile))
         return RewriteSqliteWallet(strFile, pszSkip);
     return CDB::Rewrite(strFile, pszSkip);
+}
+
+// the type of a record: the string at the start of its key (checked readable before it is kept)
+static std::string RecordType(const std::vector<unsigned char>& vchKey)
+{
+    std::string strType;
+    CDataStream ssKey(vchKey, SER_DISK, CLIENT_VERSION);
+    ssKey >> strType;
+    return strType;
+}
+
+// whether a "key" record holds the private key of the public key it is filed under, as the wallet's load requires
+static bool IsKeyPair(const std::vector<unsigned char>& vchKey, const std::vector<unsigned char>& vchValue)
+{
+    try {
+        CDataStream ssKey(vchKey, SER_DISK, CLIENT_VERSION);
+        CDataStream ssValue(vchValue, SER_DISK, CLIENT_VERSION);
+        std::string strType;
+        std::vector<unsigned char> vchPubKey;
+        CPrivKey pkey;
+        ssKey >> strType >> vchPubKey;
+        ssValue >> pkey;
+        CKey key;
+        key.SetPubKey(vchPubKey);
+        return key.SetPrivKey(pkey) && key.GetPubKey() == vchPubKey && key.IsValid();
+    }
+    catch (const std::exception&) {
+        return false;
+    }
+}
+
+static bool HasKey(const std::map<std::vector<unsigned char>, std::vector<unsigned char> >& mapRecords)
+{
+    for (const auto& record : mapRecords)
+    {
+        const std::string strType = RecordType(record.first);
+        if (strType == "key" || strType == "wkey" || strType == "ckey")
+            return true;
+    }
+    return false;
+}
+
+bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
+{
+    if (!bitdb.Open(GetDataDir()))
+    {
+        strError = "cannot open the database environment";
+        return false;
+    }
+    // a name no earlier salvage has used, even one in the same second
+    const int64 nNow = GetTime();
+    std::string strBackup = strprintf("%s.%" PRI64d ".bak", strFile.c_str(), nNow);
+    for (int i = 2; std::filesystem::exists(GetDataDir() / strBackup); i++)
+        strBackup = strprintf("%s.%" PRI64d ".%d.bak", strFile.c_str(), nNow, i);
+
+    // Berkeley DB reports by exception here: caught, so that the file system can be tried instead
+    auto DbRename = [&](const std::string& strFrom, const std::string& strTo) {
+        try {
+            return bitdb.dbenv.dbrename(nullptr, strFrom.c_str(), nullptr, strTo.c_str(), DB_AUTO_COMMIT) == 0;
+        }
+        catch (const DbException&) {
+            return false;
+        }
+    };
+    if (!DbRename(strFile, strBackup))
+    {
+        std::error_code ec;
+        std::filesystem::rename(GetDataDir() / strFile, GetDataDir() / strBackup, ec);    // too damaged for Berkeley DB to rename
+        if (ec)
+        {
+            strError = "cannot rename " + strFile + " to " + strBackup;
+            return false;
+        }
+    }
+    auto PutBack = [&]() {
+        std::error_code ec;
+        try {
+            bitdb.dbenv.dbremove(nullptr, strFile.c_str(), nullptr, DB_AUTO_COMMIT);
+        }
+        catch (const DbException&) {
+            // there is no new file to remove
+        }
+        std::filesystem::remove(GetDataDir() / strFile, ec);
+        if (!DbRename(strBackup, strFile))
+            std::filesystem::rename(GetDataDir() / strBackup, GetDataDir() / strFile, ec);
+    };
+
+    // A plain salvage returns the records the file holds now. An aggressive one also digs out what is on damaged or freed
+    // pages: old copies of records, halves of them, and "UNKNOWN_KEY"/"UNKNOWN_DATA". So it runs only when the plain pass
+    // finds damage or no key, and then adds nothing but keys, under names the plain pass did not return.
+    static const std::set<std::string> setKeep = {"key", "wkey", "ckey", "mkey", "keymeta", "hdmnemonic", "chdmnemonic", "hdseedid", "hdchain",
+                                                  "name", "cscript", "watchs", "defaultkey", "minversion"};
+    static const std::string strLostKey = "UNKNOWN_KEY", strLostValue = "UNKNOWN_DATA";
+    std::map<std::vector<unsigned char>, std::vector<unsigned char> > mapRecords;
+    int ret = 0;
+    for (const u_int32_t nFlags : {static_cast<u_int32_t>(DB_SALVAGE), static_cast<u_int32_t>(DB_SALVAGE | DB_AGGRESSIVE)})
+    {
+        const bool fAggressive = (nFlags & DB_AGGRESSIVE) != 0;
+        if (fAggressive && ret == 0 && HasKey(mapRecords))
+            break;
+        std::stringstream strDump;
+        {
+            Db db(&bitdb.dbenv, 0);
+            int retPass = 0;
+            try {
+                retPass = db.verify(strBackup.c_str(), nullptr, &strDump, nFlags);
+            }
+            catch (const DbException& e) {
+                retPass = e.get_errno();        // thrown past here, the file would stay under its backup name
+            }
+            if (retPass != 0 && retPass != DB_VERIFY_BAD)
+                ret = retPass;
+        }
+
+        // the dump: a header up to "HEADER=END", then a line of hex for each key and each value, up to "DATA=END"
+        std::string strLine, strKey;
+        bool fData = false, fHaveKey = false;
+        while (std::getline(strDump, strLine))
+        {
+            if (strLine == "HEADER=END" || strLine == "DATA=END")
+            {
+                fData = strLine == "HEADER=END";
+                fHaveKey = false;
+                continue;
+            }
+            if (!fData)
+                continue;
+            if (!fHaveKey)
+            {
+                strKey = strLine;
+                fHaveKey = true;
+                continue;
+            }
+            fHaveKey = false;
+            const std::vector<unsigned char> vchKey = ParseHex(strKey), vchValue = ParseHex(strLine);
+            if (std::string(vchKey.begin(), vchKey.end()) == strLostKey || std::string(vchValue.begin(), vchValue.end()) == strLostValue)
+                continue;
+            std::string strType;
+            try {
+                CDataStream ssKey(vchKey, SER_DISK, CLIENT_VERSION);
+                ssKey >> strType;
+            }
+            catch (const std::exception&) {
+                continue;
+            }
+            const bool fKeyRecord = strType == "key" || strType == "wkey" || strType == "ckey" || strType == "mkey";
+            if (strType == "key" && !IsKeyPair(vchKey, vchValue))
+                continue;                       // the load would call the whole wallet corrupt for it
+            if (setKeep.count(strType) && (fKeyRecord || !fAggressive))
+                mapRecords.insert(std::make_pair(vchKey, vchValue));     // an earlier record under the same key stays
+        }
+    }
+
+    // In an encrypted wallet, a plain key on a freed page is a leftover from before the encryption: do not bring it back.
+    bool fEncrypted = false;
+    for (const auto& record : mapRecords)
+        fEncrypted = fEncrypted || RecordType(record.first) == "mkey";
+    unsigned int nKeys = 0;
+    for (auto it = mapRecords.begin(); it != mapRecords.end(); )
+    {
+        const std::string strType = RecordType(it->first);
+        if (fEncrypted && (strType == "key" || strType == "wkey"))
+        {
+            it = mapRecords.erase(it);
+            continue;
+        }
+        if (strType == "key" || strType == "wkey" || strType == "ckey")
+            nKeys++;
+        ++it;
+    }
+    if (nKeys == 0)
+    {
+        PutBack();
+        strError = ret != 0 ? strprintf("Berkeley DB cannot read the file (error %d)", ret) : "no key could be read from the file";
+        return false;
+    }
+
+    bool fOk = false;
+    try {
+        Db db(&bitdb.dbenv, 0);
+        fOk = db.open(nullptr, strFile.c_str(), "main", DB_BTREE, DB_CREATE, 0) == 0;
+        for (auto& record : mapRecords)
+        {
+            if (!fOk)
+                break;
+            Dbt datKey(const_cast<unsigned char*>(record.first.data()), record.first.size());       // Dbt has no const form
+            Dbt datValue(record.second.data(), record.second.size());
+            fOk = db.put(nullptr, &datKey, &datValue, 0) == 0;
+        }
+        fOk = db.close(0) == 0 && fOk;
+    }
+    catch (const DbException&) {
+        fOk = false;
+    }
+    for (auto& record : mapRecords)
+        if (!record.second.empty())
+            OPENSSL_cleanse(record.second.data(), record.second.size());
+    if (!fOk)
+    {
+        PutBack();
+        strError = "cannot write the new wallet";
+        return false;
+    }
+    bitdb.CheckpointLSN(strFile);
+    LogPrintf("-salvagewallet: %u records (%u keys) recovered; the damaged file is %s\n", (unsigned)mapRecords.size(), nKeys, strBackup.c_str());
+    return true;
 }
 
 bool IsPlainFileName(const std::string& str)

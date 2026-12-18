@@ -113,7 +113,8 @@ int CWalletDB::LoadWallet(CWallet* pwallet)
     vector<uint256> vWalletUpgrade;
     bool fIsEncrypted = false;
 
-    //// todo: shouldn't we catch exceptions and try to recover and continue?
+    // a record that cannot be read as what it says it is throws: that is a damaged wallet, to be reported as one
+    try
     {
         LOCK(pwallet->cs_wallet);
         int nMinVersion = 0;
@@ -357,6 +358,11 @@ int CWalletDB::LoadWallet(CWallet* pwallet)
                 }
             }
         }
+    }
+    catch (const std::exception& e)
+    {
+        LogPrintf("Error reading wallet database: %s\n", e.what());
+        return DB_CORRUPT;
     }
 
     for (uint256 hash : vWalletUpgrade)
