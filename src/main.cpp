@@ -267,6 +267,12 @@ bool CTransaction::ReadFromDisk(CTxDB& txdb, COutPoint prevout, CTxIndex& txinde
         return false;
     if (!ReadFromDisk(txindexRet.pos))
         return false;
+    // what is read has to be what was asked for: a damaged file can still deserialise
+    if (GetHash() != prevout.hash)
+    {
+        SetNull();
+        return LogError("CTransaction::ReadFromDisk() : the transaction read for %s is another: the block file is damaged", prevout.hash.ToString().substr(0,20).c_str());
+    }
     if (prevout.n >= vout.size())
     {
         SetNull();
@@ -1323,6 +1329,9 @@ bool CBlock::ReadFromDisk(const CBlockIndex* pindex, bool fReadTransactions, boo
         return false;
     if (GetHash() != pindex->GetBlockHash())
         return LogError("CBlock::ReadFromDisk() : GetHash() doesn't match index");
+    // the hash covers the header alone: the transactions are tied to it by the merkle root
+    if (fReadTransactions && BuildMerkleTree() != hashMerkleRoot)
+        return LogError("CBlock::ReadFromDisk() : the transactions of block %s do not match its merkle root: the block file is damaged", pindex->GetBlockHash().ToString().substr(0,20).c_str());
     return true;
 }
 
@@ -1980,6 +1989,9 @@ bool CTransaction::FetchInputs(CTxDB& txdb, const map<uint256, CTxIndex>& mapTes
             // Get prev tx from disk
             if (!txPrev.ReadFromDisk(txindex.pos))
                 return LogError("FetchInputs() : %s ReadFromDisk prev tx %s failed", GetHash().ToString().substr(0,10).c_str(),  prevout.hash.ToString().substr(0,10).c_str());
+            // not the sender's fault and not the block's (fInvalid stays false): nothing is scored or marked for it
+            if (txPrev.GetHash() != prevout.hash)
+                return LogError("FetchInputs() : %s prev tx %s on disk is damaged", GetHash().ToString().substr(0,10).c_str(),  prevout.hash.ToString().substr(0,10).c_str());
         }
     }
 
