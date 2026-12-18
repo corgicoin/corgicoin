@@ -756,7 +756,8 @@ bool CTxDB::LoadBlockIndex()
         if (!block.ReadFromDisk(pindexFork))
             return LogError("LoadBlockIndex() : block.ReadFromDisk failed");
         CTxDB txdb;
-        block.SetBestChain(txdb, pindexFork);
+        if (!block.SetBestChain(txdb, pindexFork))
+            return LogError("LoadBlockIndex() : cannot move the best chain back to block %d: the block above it is damaged and cannot be undone. Start with -reindex to rebuild from the block files (the damaged block is left out and fetched again from peers), or restore the block files from a backup", pindexFork->nHeight);
     }
 
     return true;
