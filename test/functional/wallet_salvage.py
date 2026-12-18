@@ -4,9 +4,10 @@ kept; a file from which no key can be read is left exactly as it was."""
 import glob
 import hashlib
 import os
+import shutil
 import subprocess
 
-from test_framework import CorgiTestFramework, assert_equal, assert_raises_rpc_error
+from test_framework import CorgiTestFramework, JSONRPCException, assert_equal, assert_raises_rpc_error
 
 
 def digest(path):
@@ -41,6 +42,36 @@ class SalvageTest(CorgiTestFramework):
             node.stop()
             node.start(extra_args=["-salvagewallet"])
             assert_equal(node.getbalance(), balance)
+
+        self.log("a partly damaged wallet: pages wiped one at a time. It never crashes, and what is left is recovered")
+        node.stop()
+        node.start()
+        addrs = [node.getnewaddress() for _ in range(30)]
+        keys = {a: node.dumpprivkey(a) for a in addrs}
+        node.stop()
+        shutil.copytree(d, d + ".whole")
+        pages = os.path.getsize(wallet) // 4096
+        started = 0
+        for page in range(1, pages, 4):
+            shutil.rmtree(d)
+            shutil.copytree(d + ".whole", d)
+            with open(wallet, "r+b") as f:
+                f.seek(page * 4096)
+                f.write(bytes(4096))
+            node.start(extra_args=["-salvagewallet"])
+            kept = 0
+            for a, k in keys.items():
+                try:
+                    kept += node.dumpprivkey(a) == k
+                except JSONRPCException:
+                    pass
+            assert kept >= 15, "page %d: only %d of %d keys" % (page, kept, len(keys))
+            started += 1
+            node.stop()
+        assert started >= 3, pages
+        shutil.rmtree(d)
+        shutil.copytree(d + ".whole", d)
+        node.start()
 
         self.log("an encrypted wallet: the encrypted keys come back and no plain one")
         node.encryptwallet("salvage passphrase")
