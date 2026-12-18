@@ -155,6 +155,13 @@ TESTS = [
 ]
 
 
+def run(name, binary):
+    start = time.time()
+    proc = subprocess.run([sys.executable, os.path.join(HERE, name), "--corgicoind", binary],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return name, proc.returncode, time.time() - start, proc.stdout
+
+
 def unlisted_tests():
     """Scripts that can be run (they have a __main__ guard) but are not in TESTS, so would never run in CI."""
     found = []
@@ -164,13 +171,6 @@ def unlisted_tests():
                 if "__main__" in fh.read():
                     found.append(f)
     return found
-
-
-def run(name, binary):
-    start = time.time()
-    proc = subprocess.run([sys.executable, os.path.join(HERE, name), "--corgicoind", binary],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return name, proc.returncode, time.time() - start, proc.stdout
 
 
 def main():
