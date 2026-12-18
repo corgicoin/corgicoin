@@ -135,6 +135,7 @@ TESTS = [
     "wallet_maxtxfee.py",
     "wallet_notify.py",
     "wallet_startup_blocks_arriving.py",
+    "wallet_notify_bounded.py",
     "tool_makeseeds.py",
     "feature_init_error.py",
     "feature_blockfile_damage.py",
