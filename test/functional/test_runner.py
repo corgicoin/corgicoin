@@ -109,6 +109,7 @@ TESTS = [
     "p2p_anchors.py",
     "p2p_addr_limits.py",
     "rpc_argument_fuzz.py",
+    "rpc_rpcwhitelist.py",
     "rpc_standard_signatures.py",
     "rpc_invalidateblock.py",
     "rpc_invalidateblock_deep.py",

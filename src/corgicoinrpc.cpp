@@ -33,6 +33,7 @@
 #include <memory>
 #include <list>
 #include <set>
+#include <sstream>
 #include <cerrno>
 #include <fcntl.h>
 #ifndef WIN32
@@ -90,6 +91,41 @@ bool AddRPCAuth(const std::string& str)
     return true;
 }
 void ClearRPCAuth() { vRPCAuth.clear(); }
+
+// -rpcwhitelist=<user>:<method>,<method>...: the only methods that user may call. A user that no line names may call them all.
+// Read before the server takes connections, not changed after.
+static std::map<std::string, std::set<std::string> > mapRPCWhitelist;
+
+static bool AddRPCWhitelist(const std::string& str)
+{
+    const size_t nColon = str.find(':');
+    if (nColon == std::string::npos || nColon == 0)
+        return false;
+    std::set<std::string>& setAllowed = mapRPCWhitelist[str.substr(0, nColon)];    // lines for one user add up
+    std::stringstream ss(str.substr(nColon + 1));
+    std::string strMethod;
+    while (std::getline(ss, strMethod, ','))
+        if (!TrimString(strMethod).empty())
+            setAllowed.insert(TrimString(strMethod));
+    return true;
+}
+
+// the user name of a request that HTTPAuthorized accepted
+static std::string HTTPUser(map<string, string>& mapHeaders)
+{
+    const std::string strUserPass = DecodeBase64(TrimString(mapHeaders["authorization"].substr(6)));
+    return strUserPass.substr(0, strUserPass.find(':'));
+}
+
+static void CheckRPCAllowed(const std::string& strUser, const std::string& strMethod)
+{
+    const auto it = mapRPCWhitelist.find(strUser);
+    if (it != mapRPCWhitelist.end() && !it->second.count(strMethod))
+    {
+        LogPrintf("ThreadRPCServer: -rpcwhitelist refused %s a method it may not call\n", strUser.c_str());
+        throw JSONRPCError(-32601, "Method not allowed for this user");
+    }
+}
 static std::string strRPCCookieFile;   // set while the server authenticates with a cookie
 static CCriticalSection cs_rpcCookie;   // guards strRPCCookieFile: the RPC thread sets it, the shutdown thread clears it
 
@@ -4744,6 +4780,18 @@ void ThreadRPCServer2(void* parg)
                 return;
             }
         }
+    mapRPCWhitelist.clear();
+    if (mapMultiArgs.count("-rpcwhitelist"))
+        for (const std::string& strList : mapMultiArgs["-rpcwhitelist"])
+        {
+            if (!AddRPCWhitelist(strList))
+            {
+                uiInterface.ThreadSafeMessageBox(_("-rpcwhitelist is <user>:<method>,<method>..."),
+                    _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
+                StartShutdown();
+                return;
+            }
+        }
     fRPCStaticLogin = mapArgs["-rpcpassword"] != "";
     if (mapArgs["-rpcpassword"] == "" && mapArgs["-rpcuser"] == "" && vRPCAuth.empty() && GetBoolArg("-rpccookie", true)) // -norpccookie is -rpccookie=0
     {
@@ -4994,7 +5042,7 @@ void JSONRequest::parse(const Value& valRequest)
         throw JSONRPCError(-32600, "Params must be an array");
 }
 
-static Object JSONRPCExecOne(const Value& req)
+static Object JSONRPCExecOne(const Value& req, const std::string& strUser)
 {
     Object rpc_result;
 
@@ -5002,6 +5050,7 @@ static Object JSONRPCExecOne(const Value& req)
     try {
         jreq.parse(req);
 
+        CheckRPCAllowed(strUser, jreq.strMethod);
         Value result = tableRPC.execute(jreq.strMethod, jreq.params);
         rpc_result = JSONRPCReplyObj(result, Value::null, jreq.id);
     }
@@ -5021,7 +5070,7 @@ static Object JSONRPCExecOne(const Value& req)
 // A batch is bounded: at most -rpcmaxbatch requests (default 1000), and once the replies written so far pass
 // -rpcmaxreply bytes (default 64 MB) the requests still waiting are answered with an error instead of being run. A
 // node shutting down stops running them too. Before, 100,000 getblock calls in a 5 MB body built every reply in memory.
-static string JSONRPCExecBatch(const Array& vReq)
+static string JSONRPCExecBatch(const Array& vReq, const std::string& strUser)
 {
     const int64_t nMaxBatch = std::max<int64_t>(1, GetArg("-rpcmaxbatch", 1000));
     const int64_t nMaxReply = std::max<int64_t>(1, GetArg("-rpcmaxreply", 64 * 1024 * 1024));
@@ -5043,7 +5092,7 @@ static string JSONRPCExecBatch(const Array& vReq)
                       JSONRPCError(-32603, fShutdown ? "Not run: the node is shutting down" : "Not run: the replies already passed -rpcmaxreply"),
                       Value::null);
         else
-            one = JSONRPCExecOne(vReq[i]);
+            one = JSONRPCExecOne(vReq[i], strUser);
         const string strOne = write_string(Value(one), false);
         nWritten += strOne.size();
         if (i != 0)
@@ -5201,6 +5250,7 @@ void ThreadRPCServer3(void* parg)
             if (valRequest.type() == obj_type) {
                 jreq.parse(valRequest);
 
+                CheckRPCAllowed(HTTPUser(mapHeaders), jreq.strMethod);
                 Value result = tableRPC.execute(jreq.strMethod, jreq.params);
 
                 // Send reply
@@ -5208,7 +5258,7 @@ void ThreadRPCServer3(void* parg)
 
             // array of requests
             } else if (valRequest.type() == array_type)
-                strReply = JSONRPCExecBatch(valRequest.get_array());
+                strReply = JSONRPCExecBatch(valRequest.get_array(), HTTPUser(mapHeaders));
             else
                 throw JSONRPCError(-32700, "Top-level object parse error");
                 
