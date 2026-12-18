@@ -27,6 +27,8 @@ class ConfigHardeningTest(CorgiTestFramework):
             node.start(extra)
         except AssertionFailed:
             if node.process.poll() is not None:
+                # a refusal is an error to whatever started the daemon: the status must not be 0
+                assert node.process.returncode != 0, "the node refused to start but exited with status 0"
                 return True
             node.kill()
             return False
@@ -75,6 +77,17 @@ class ConfigHardeningTest(CorgiTestFramework):
         self.log("an invalid -rpcbind is an error")
         self.write_conf(node, "rpcuser=%s" % RPC_USER, "rpcpassword=%s" % RPC_PASS)
         assert self.refuses_to_start(node, ["-rpcbind=not-an-ip"]), "the node started with -rpcbind=not-an-ip"
+
+        self.log("an RPC port that is already taken is an error")
+        taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name != "nt":     # connections the node closed leave the port in TIME_WAIT; on Windows that does not block a bind, and this option would let two sockets share the port
+                taken.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            taken.bind(("127.0.0.1", node.rpc_port))
+            taken.listen(1)
+            assert self.refuses_to_start(node), "the node started with its RPC port taken"
+        finally:
+            taken.close()
 
         self.log("-rpcbind=127.0.0.1 listens on IPv4 loopback only")
         node.start(["-rpcbind=127.0.0.1"])

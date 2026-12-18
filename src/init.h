@@ -14,7 +14,8 @@
 
 extern std::unique_ptr<CWallet> pwalletMain;
 
-void StartShutdown();
+/** Begin shutting down. A non-zero nExitCode (a fatal error) becomes the process's exit status; 0 leaves it as it was. */
+void StartShutdown(int nExitCode = 0);
 void Shutdown(void* parg);
 bool AppInit2();
 std::string HelpMessage();

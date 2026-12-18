@@ -37,7 +37,7 @@
 CClientUIInterface uiInterface;         // defined in init.cpp, which is left out
 std::unique_ptr<CWallet> pwalletMain;   // likewise
 void Shutdown(void* parg) { exit(0); }
-void StartShutdown() { exit(0); }
+void StartShutdown(int) { exit(0); }
 
 typedef std::vector<unsigned char> Bytes;
 
