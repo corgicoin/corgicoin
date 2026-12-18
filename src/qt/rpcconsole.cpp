@@ -11,6 +11,7 @@
 #include <QThread>
 #include <QTextEdit>
 #include <QKeyEvent>
+#include <QRegularExpression>
 #include <QUrl>
 #include <QScrollBar>
 
@@ -244,6 +245,17 @@ void RPCConsole::setNumBlocks(int count, int countOfPeers)
     }
 }
 
+// The command name if its arguments hold a passphrase, a private key or a recovery phrase, else nothing. Such a command is
+// run, but neither shown in the console nor kept in the history, where the next person at the screen would find it.
+static QString SecretCommand(const QString &cmd)
+{
+    QString name = cmd.trimmed().section(QRegularExpression("\\s+"), 0, 0);
+    name.remove('"').remove('\'').remove('\\');     // the parser drops these, so "walletpassphrase" is the same command
+    static const QStringList secret = {"encryptwallet", "importprivkey", "sethdseed", "signrawtransaction",
+                                       "walletpassphrase", "walletpassphrasechange"};
+    return secret.contains(name) ? name : QString();
+}
+
 void RPCConsole::on_lineEdit_returnPressed()
 {
     QString cmd = ui->lineEdit->text();
@@ -251,12 +263,14 @@ void RPCConsole::on_lineEdit_returnPressed()
 
     if(!cmd.isEmpty())
     {
-        message(CMD_REQUEST, cmd);
+        const QString secret = SecretCommand(cmd);
+        message(CMD_REQUEST, secret.isEmpty() ? cmd : secret + " (...)");
         emit cmdRequest(cmd);
         // Truncate history from current position
         history.erase(history.begin() + historyPtr, history.end());
         // Append command to history
-        history.append(cmd);
+        if (secret.isEmpty())
+            history.append(cmd);
         // Enforce maximum history size
         while(history.size() > CONSOLE_HISTORY)
             history.removeFirst();
