@@ -32,7 +32,7 @@ SKIP_EXIT_CODE = 77   # a test that did not run exits with this (the automake co
 
 # What a sanitizer or an abort prints on stderr. Matching any of these fails the test, whatever its assertions say.
 STDERR_FAILURE = re.compile(
-    r"runtime error:|AddressSanitizer|LeakSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer"
+    r"runtime error:|POTENTIAL DEADLOCK|AddressSanitizer|LeakSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer"
     r"|SUMMARY: \w*Sanitizer|terminate called|Assertion .* failed|\*\*\* stack smashing|glibc detected")
 
 

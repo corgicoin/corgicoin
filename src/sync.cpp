@@ -61,6 +61,7 @@ static thread_local std::unique_ptr<LockStack> lockstack;
 static void potential_deadlock_detected(const std::pair<void*, void*>& mismatch, const LockStack& s1, const LockStack& s2)
 {
     LogPrintf("POTENTIAL DEADLOCK DETECTED\n");
+    fprintf(stderr, "POTENTIAL DEADLOCK DETECTED (the lock orders are in debug.log)\n");     // where a test run looks
     LogPrintf("Previous lock order was:\n");
     for (const std::pair<void*, CLockLocation>& i : s2)
     {

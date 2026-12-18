@@ -149,6 +149,7 @@ TESTS = [
     "wallet_downgrade_compat.py",
     "wallet_phrase_restore_backup.py",
     "feature_cross_binary.py",   # skips itself unless a second build is given (--alt-corgicoind / $CORGICOIND_ALT)
+    "feature_mainnet_start.py",
 ]
 
 
