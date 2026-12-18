@@ -6,7 +6,7 @@ import hashlib
 import os
 import subprocess
 
-from test_framework import CorgiTestFramework, assert_equal
+from test_framework import CorgiTestFramework, assert_equal, assert_raises_rpc_error
 
 
 def digest(path):
@@ -37,6 +37,19 @@ class SalvageTest(CorgiTestFramework):
         node.stop()
         node.start()
         assert_equal(node.getbalance(), balance)
+        for _ in range(3):              # salvaging a salvaged wallet, again and again, stays loadable
+            node.stop()
+            node.start(extra_args=["-salvagewallet"])
+            assert_equal(node.getbalance(), balance)
+
+        self.log("an encrypted wallet: the encrypted keys come back and no plain one")
+        node.encryptwallet("salvage passphrase")
+        node.process.wait(timeout=60)
+        node.start(extra_args=["-salvagewallet"])
+        assert_equal(node.getbalance(), balance)
+        assert_raises_rpc_error(-13, None, node.dumpprivkey, addr)
+        node.walletpassphrase("salvage passphrase", 60)
+        assert_equal(node.dumpprivkey(addr), key)
 
         self.log("nothing to read: the start fails and the file is as it was")
         node.stop()
