@@ -50,5 +50,14 @@ check "a file the manifest does not list fails" 1 "does not list: surprise.sh" b
 cp -r "$REL" "$WORK/no-sig";          rm "$WORK/no-sig/SHA256SUMS.asc"
 check "a missing signature is refused"          1 "is missing" bash "$HERE/verify-release.sh" "$WORK/no-sig" "$FPR" "$WORK/pub.asc"
 
+V=$WORK/versioned; mkdir "$V"; echo "a" > "$V/plain"
+RELEASE_VERSION=v1.2.3 RELEASE_DATE=2026-01-02 bash "$HERE/make-manifest.sh" "$V" "$FPR" >/dev/null
+check "the signed list says which release it is"   0 "release: v1.2.3" bash "$HERE/verify-release.sh" "$V" "$FPR" "$WORK/pub.asc"
+check "and when it was made"                       0 "date: 2026-01-02" bash "$HERE/verify-release.sh" "$V" "$FPR" "$WORK/pub.asc"
+check "the expected release passes"                0 "^OK: " env EXPECT_VERSION=v1.2.3 bash "$HERE/verify-release.sh" "$V" "$FPR" "$WORK/pub.asc"
+check "an older signed release is refused"         1 "expected v1.2.4" env EXPECT_VERSION=v1.2.4 bash "$HERE/verify-release.sh" "$V" "$FPR" "$WORK/pub.asc"
+check "a list without a version is refused if one is expected" 1 "expected v1.2.3" env EXPECT_VERSION=v1.2.3 bash "$HERE/verify-release.sh" "$REL" "$FPR" "$WORK/pub.asc"
+check "a version with a space is refused"          1 "RELEASE_VERSION may hold" env "RELEASE_VERSION=v1 2" bash "$HERE/make-manifest.sh" "$V"
+
 [ $fail -eq 0 ] && echo "all release script checks passed"
 exit $fail

@@ -5,8 +5,8 @@
 
 candidates.txt holds one IPv4 address per line (blank lines and lines starting with # are ignored). Each is probed with a
 real version handshake. A node is kept if it answers within the timeout, calls itself CorgiCoin (not another chain's node
-that shares the magic bytes), speaks protocol 70001 or newer, offers the network service, and is not far behind the best
-height seen among the candidates (a stuck node is a bad seed). No more than --per-group (default 2) are kept from one /16,
+that shares the magic bytes), speaks protocol 70001 or newer, offers the network service, and is not far behind the median
+height of the candidates (a stuck node is a bad seed). No more than --per-group (default 2) are kept from one /16,
 so the list does not rest on one hosting provider.
 
 Output: the pnSeed[] entries (network byte order, as the array holds them), and the same list as plain addresses for a DNS
@@ -96,7 +96,7 @@ def main():
     ap.add_argument("--port", type=int, default=62556)
     ap.add_argument("--magic", default="c0c0c0c0", help="message start bytes, hex (regtest: fac0b6da)")
     ap.add_argument("--timeout", type=float, default=8.0)
-    ap.add_argument("--max-behind", type=int, default=100, help="drop nodes this many blocks behind the best seen")
+    ap.add_argument("--max-behind", type=int, default=100, help="drop nodes this many blocks behind the median")
     ap.add_argument("--per-group", type=int, default=2, help="most nodes kept from one /16")
     args = ap.parse_args()
     magic = bytes.fromhex(args.magic)
@@ -126,11 +126,12 @@ def main():
     if not good:
         print("# no usable nodes", file=sys.stderr)
         return 1
-    best = max(info["height"] for _, info in good)
+    # the middle height, not the highest: one node claiming an absurd height must not get every honest one dropped
+    middle = sorted(info["height"] for _, info in good)[len(good) // 2]
     kept, per_group = [], {}
     for host, info in good:
-        if info["height"] < best - args.max_behind:
-            print("# %s: skipped (height %d, best %d)" % (host, info["height"], best), file=sys.stderr)
+        if info["height"] < middle - args.max_behind:
+            print("# %s: skipped (height %d, median %d)" % (host, info["height"], middle), file=sys.stderr)
             continue
         if per_group.get(group(host), 0) >= args.per_group:
             print("# %s: skipped (already %d from %s.0.0)" % (host, args.per_group, group(host)), file=sys.stderr)
