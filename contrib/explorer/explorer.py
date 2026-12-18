@@ -38,7 +38,9 @@ POLL_SECONDS = 10
 # What one client address may ask of the public API in a minute. The explorer fronts a node that a pool may share, so a
 # request must not be able to cost the node much, and none of these is free: /api/address/<a>/utxos reads the database,
 # /api/rawtx makes one node call, /api/broadcast hands a transaction to the node's signature checks.
-RATE_LIMITS = {"broadcast": 10, "rawtx": 120, "api": 240}
+RATE_LIMITS = {"broadcast": 10, "rawtx": 120, "api": 240, "page": 60}
+# The pages that scan a whole table or call the node: limited like the API, and what they showed is shown again for this long
+CACHED_PAGES = {"/richlist": 60, "/charts": 60, "/network": 10}
 MAX_BODY = 250_000                 # bytes: a 100 kB standard transaction is 200 kB as hex, in JSON
 MAX_ADDRESS_ROWS = 500             # outputs listed for one address (the totals cover all of them)
 
@@ -93,8 +95,17 @@ class CorgiRPC:
         self._id = 0
         # Keep-alive session: the indexer makes ~100k calls on first sync,
         # and one TCP connection per call exhausts ephemeral ports
-        self.session = requests.Session()
-        self.session.auth = (user, password)
+        self._auth = (user, password)
+        self._local = threading.local()
+
+    @property
+    def session(self):
+        # requests does not promise that a Session can be shared: the indexer and each server thread have their own
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = self._local.session = requests.Session()
+            s.auth = self._auth
+        return s
 
     def call(self, method: str, *params):
         self._id += 1
@@ -575,15 +586,18 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
     # run with --trust-proxy there, or these limits are shared by every client.)
     hits = defaultdict(int)
     window = {"start": 0}
+    hits_lock = threading.Lock()
+    pages = {}                      # path -> (time rendered, body)
 
     def rate_limited(kind):
-        now = int(time.time() // 60)
-        if now != window["start"]:
-            hits.clear()
-            window["start"] = now
         key = (request.remote_addr, kind)
-        hits[key] += 1
-        return hits[key] > RATE_LIMITS[kind]
+        with hits_lock:
+            now = int(time.time() // 60)
+            if now != window["start"]:
+                hits.clear()
+                window["start"] = now
+            hits[key] += 1
+            return hits[key] > RATE_LIMITS[kind]
 
     @app.before_request
     def limit_api():
@@ -591,6 +605,20 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
             kind = "broadcast" if request.path == "/api/broadcast" else "rawtx" if request.path.startswith("/api/rawtx/") else "api"
             if rate_limited(kind):
                 return jsonify({"error": "too many requests, slow down"}), 429
+        elif request.path in CACHED_PAGES or request.path == "/search":
+            if rate_limited("page"):
+                return "too many requests, slow down", 429
+            cached = pages.get(request.path)
+            if cached and time.time() - cached[0] < CACHED_PAGES[request.path]:
+                return cached[1]
+
+    @app.after_request
+    def keep_page(resp):
+        if request.path in CACHED_PAGES and resp.status_code == 200:
+            cached = pages.get(request.path)
+            if not cached or time.time() - cached[0] >= CACHED_PAGES[request.path]:
+                pages[request.path] = (time.time(), resp.get_data(as_text=True))
+        return resp
 
     @app.after_request
     def secure_headers(resp):
