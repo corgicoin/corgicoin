@@ -2450,15 +2450,15 @@ bool CWallet::NewKeyPool()
         if (IsLocked())
             return false;
 
+        int64 nKeys = max(GetArg("-keypool", 100), static_cast<int64>(0));
         {
             CDeferKeySync defer(fDeferKeySync);
-        int64 nKeys = max(GetArg("-keypool", 100), static_cast<int64>(0));
-        for (int i = 0; i < nKeys; i++)
-        {
-            int64 nIndex = i+1;
-            walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey()));
-            setKeyPool.insert(nIndex);
-        }
+            for (int i = 0; i < nKeys; i++)
+            {
+                int64 nIndex = i+1;
+                walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey()));
+                setKeyPool.insert(nIndex);
+            }
         }
         SyncKeys();
         LogPrintf("CWallet::NewKeyPool wrote %" PRI64d " new keys\n", nKeys);
