@@ -21,6 +21,7 @@
 #include "zmqnotify.h"
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <boost/interprocess/sync/file_lock.hpp>
 
 #ifndef WIN32
@@ -233,6 +234,47 @@ bool static Bind(const CService &addr, bool fError = true) {
 }
 
 // Core-specific options shared between UI and daemon
+// peers.dat, banlist.dat and anchors.dat are written beside, under a name ending in four hex digits, and renamed into place.
+// A node that died in between left that file, and nothing removed it. Called under the data directory lock.
+static void RemoveLeftoverTempFiles()
+{
+    std::error_code ec;
+    std::vector<std::filesystem::path> vLeft;
+    for (std::filesystem::directory_iterator it(GetDataDir(), ec), end; !ec && it != end; it.increment(ec))
+    {
+        const std::string name = it->path().filename().string();
+        for (const char* prefix : {"peers.dat.", "banlist.dat.", "anchors.dat."})
+            if (name.size() == strlen(prefix) + 4 && name.compare(0, strlen(prefix), prefix) == 0 &&
+                name.find_first_not_of("0123456789abcdef", strlen(prefix)) == std::string::npos)
+                vLeft.push_back(it->path());
+    }
+    for (const std::filesystem::path& path : vLeft)
+    {
+        LogPrintf("Removing %s, left by a write that did not finish\n", path.filename().string().c_str());
+        std::filesystem::remove(path, ec);
+    }
+}
+
+// The file "version" in the data directory: the newest release that has run on it. Only reported: it changes nothing.
+static void StampDataDirVersion()
+{
+    const std::filesystem::path path = GetDataDir() / "version";
+    int nSeen = 0;
+    {
+        std::ifstream file(path);
+        file >> nSeen;
+    }
+    if (nSeen > CLIENT_VERSION)
+    {
+        LogPrintf("Warning: this data directory has been used by a newer release (%d, this is %d)\n", nSeen, CLIENT_VERSION);
+        return;
+    }
+    if (nSeen == CLIENT_VERSION)
+        return;
+    std::ofstream file(path, std::ios::trunc);
+    file << CLIENT_VERSION << "\n";
+}
+
 std::string HelpMessage()
 {
     string strUsage = _("Options:") + "\n" +
@@ -289,6 +331,7 @@ std::string HelpMessage()
         "  -logformat=<fmt>       " + _("debug.log line format: text (default) or json (one object per line, with time and msg)") + "\n" +
         "  -logips=<0|1>          " + _("Write peers' public IPv4 addresses to the log; 0 replaces them by [ip], keeping private and loopback ones. IPv6 and onion addresses are always written (default: 1)") + "\n" +
         "  -printtoconsole        " + _("Send trace/debug info to console instead of debug.log file") + "\n" +
+        "  -debuglogmaxkb=<n>     " + _("While running, move debug.log to debug.log.old when it passes <n> thousand bytes (default: 0, never)") + "\n" +
 #ifdef WIN32
         "  -printtodebugger       " + _("Send trace/debug info to debugger") + "\n" +
 #endif
@@ -571,6 +614,9 @@ bool AppInit2()
 
     // With -debug the log is kept for looking through, so it is cut only when it is huge
     ShrinkDebugFile(fDebug ? 1000ULL * 1000000 : 10 * 1000000);
+    nDebugLogMaxBytes = static_cast<uint64_t>(std::max<int64>(0, GetArg("-debuglogmaxkb", 0))) * 1000;
+    RemoveLeftoverTempFiles();
+    StampDataDirVersion();
     LogPrintf("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
     LogPrintf("CorgiCoin version %s (%s)\n", FormatFullVersion().c_str(), CLIENT_DATE.c_str());
 

@@ -155,6 +155,7 @@ std::string LogLineToJson(const std::string& strLine, int64 nTime)
 }
 CMedianFilter<int64> vTimeOffsets(200,0);
 bool fReopenDebugLog = false;
+uint64_t nDebugLogMaxBytes = 0;
 
 // Init openssl library multithreading support
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -338,6 +339,18 @@ int OutputDebugStringF(const char* pszFormat, ...)
                 std::filesystem::path pathDebug = GetDataDir() / "debug.log";
                 if (freopen(pathDebug.string().c_str(),"a",fileout) != nullptr)
                     setbuf(fileout, nullptr); // unbuffered
+            }
+
+            // -debuglogmaxkb: closed before it is renamed, which Windows insists on
+            if (nDebugLogMaxBytes && static_cast<uint64_t>(ftell(fileout)) > nDebugLogMaxBytes)
+            {
+                const std::filesystem::path pathDebug = GetDataDir() / "debug.log";
+                fclose(fileout);
+                RenameOver(pathDebug, GetDataDir() / "debug.log.old");
+                fileout = fopen(pathDebug.string().c_str(), "a");
+                if (!fileout)
+                    return ret;
+                setbuf(fileout, nullptr);
             }
 
             // Format first, then stamp: whether a message ended its line has to be read from the text that is
@@ -1314,14 +1327,28 @@ void CreatePidFile(const std::filesystem::path &path, pid_t pid)
     }
 }
 
+#ifndef WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 bool RenameOver(std::filesystem::path src, std::filesystem::path dest)
 {
 #ifdef WIN32
     return MoveFileExA(src.string().c_str(), dest.string().c_str(),
                       MOVEFILE_REPLACE_EXISTING);
 #else
-    int rc = std::rename(src.string().c_str(), dest.string().c_str());
-    return (rc == 0);
+    if (std::rename(src.string().c_str(), dest.string().c_str()) != 0)
+        return false;
+    // the new name is in the directory, which has to reach the disk too
+    const std::filesystem::path dir = dest.has_parent_path() ? dest.parent_path() : std::filesystem::path(".");
+    int fd = open(dir.string().c_str(), O_RDONLY);
+    if (fd >= 0)
+    {
+        fsync(fd);
+        close(fd);
+    }
+    return true;
 #endif /* WIN32 */
 }
 
@@ -1330,6 +1357,10 @@ void FileCommit(FILE *fileout)
     fflush(fileout);                // harmless if redundantly called
 #ifdef WIN32
     _commit(_fileno(fileout));
+#elif defined(__APPLE__)
+    // on macOS fsync leaves the data in the drive's cache
+    if (fcntl(fileno(fileout), F_FULLFSYNC, 0) != 0)
+        fsync(fileno(fileout));
 #else
     fsync(fileno(fileout));
 #endif

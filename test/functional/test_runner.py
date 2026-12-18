@@ -76,6 +76,7 @@ TESTS = [
     "rpc_rawtransaction.py",
     "rpc_small_fixes.py",
     "rpc_mining_info.py",
+    "feature_storage_housekeeping.py",
     "rpc_submitblock.py",
     "rpc_getblocktemplate.py",
     "mining_feerate_blocks.py",
