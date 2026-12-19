@@ -3528,9 +3528,14 @@ void LoadMempool()
 
         const int64 nExpired = GetTime() - GetArg("-mempoolexpiry", 72) * 60 * 60;
         std::vector<std::pair<CTransaction, int64> > vWaiting = contents.first;
+        // oldest accepted first: a child was accepted no earlier than its parent, so one pass takes nearly everything (without
+        // this a long chain stored children first took a pass per link, under cs_main at start-up)
+        std::stable_sort(vWaiting.begin(), vWaiting.end(),
+                         [](const std::pair<CTransaction, int64>& a, const std::pair<CTransaction, int64>& b) { return a.second < b.second; });
         unsigned int nLoaded = 0;
         CTxDB txdb("r");
-        // the file is in no order: go round until a pass takes nothing, so that a child follows its parent
+        // the file is in no order (and accept times tie within a second): go round until a pass takes nothing, so that a child
+        // follows its parent
         for (bool fProgress = true; fProgress && !fRequestShutdown; )
         {
             fProgress = false;
