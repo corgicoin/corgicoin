@@ -151,6 +151,7 @@ static void CheckRPCAllowed(const std::string& strUser, const std::string& strMe
 }
 static std::string strRPCCookieFile;   // set while the server authenticates with a cookie
 static CCriticalSection cs_rpcCookie;   // guards strRPCCookieFile: the RPC thread sets it, the shutdown thread clears it
+static std::string strRPCSocketFile;   // set once the server has made the -rpcunixsocket socket, so only its own is removed (same lock)
 
 // Cookie authentication: with no -rpcuser and no -rpcpassword the server makes a random password, writes it to
 // <datadir>/.cookie (readable by its owner only) and removes the file at shutdown. The command line client reads it.
@@ -204,7 +205,18 @@ static void DeleteAuthCookie()
     strRPCCookieFile.clear();
 }
 
-void DeleteRPCCookie() { DeleteAuthCookie(); }
+void DeleteRPCCookie()
+{
+    DeleteAuthCookie();
+    // and the socket: removed by the shutdown thread like the cookie, as the listener thread may not get that far
+    LOCK(cs_rpcCookie);
+    if (!strRPCSocketFile.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove(strRPCSocketFile, ec);
+        strRPCSocketFile.clear();
+    }
+}
 
 static bool ReadAuthCookie(std::string& strUserPassRet)
 {
@@ -4988,7 +5000,6 @@ void ThreadRPCServer2(void* parg)
     ip::tcp::endpoint endpoint(bindAddress, GetArg("-rpcport", DefaultRPCPort()));
 
     boost::signals2::signal<void ()> StopRequests;
-    std::string strRPCSocketFile;     // set once this server has made the socket, so that only its own is removed
 
     try
     {
@@ -5082,7 +5093,10 @@ void ThreadRPCServer2(void* parg)
                         strError = ec.message();
                     else
                     {
-                        strRPCSocketFile = strSocket;
+                        {
+                            LOCK(cs_rpcCookie);
+                            strRPCSocketFile = strSocket;
+                        }
                         RPCListen(acceptor, context, false);      // no TLS: nothing leaves the machine
                         std::weak_ptr<basic_socket_acceptor<Local> > weak_acceptor(acceptor);
                         StopRequests.connect([weak_acceptor]() {
@@ -5116,11 +5130,6 @@ void ThreadRPCServer2(void* parg)
         io_service.run_one();
     vnThreadsRunning[static_cast<int>(ThreadId::RpcListener)]++;
     StopRequests();
-    if (!strRPCSocketFile.empty())
-    {
-        std::error_code ec;
-        std::filesystem::remove(strRPCSocketFile, ec);
-    }
 
     // io_service goes out of scope when this returns, and every open connection has a socket registered with it. A handler
     // that destroys its connection after that touches freed memory (a crash at shutdown, a double free or a segfault, about one
