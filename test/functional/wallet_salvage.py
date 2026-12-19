@@ -5,6 +5,7 @@ import glob
 import hashlib
 import os
 import shutil
+import struct
 import subprocess
 
 from test_framework import AssertionFailed, CorgiTestFramework, JSONRPCException, assert_equal, assert_raises_rpc_error
@@ -36,9 +37,15 @@ def wif_secret(wif):
 
 
 def pages_with(data, needle):
+    """The pages holding needle inside an item. A page's items sit from its hf_offset (the u16 at byte 22 of the page
+    header) to its end; bytes below that are free space, where an item moved off by a split or a delete can still be
+    read with a hex editor but by no salvage, aggressive or not."""
     pages, i = set(), data.find(needle)
     while i >= 0:
-        pages.add(i // PAGE)
+        page = i // PAGE
+        hf_offset = struct.unpack_from("<H", data, page * PAGE + 22)[0]
+        if i - page * PAGE >= hf_offset:
+            pages.add(page)
         i = data.find(needle, i + 1)
     return pages
 
