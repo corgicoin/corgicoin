@@ -34,6 +34,7 @@
 #include <list>
 #include <set>
 #include <sstream>
+#include <chrono>
 #include <cerrno>
 #include <fcntl.h>
 #ifndef WIN32
@@ -117,8 +118,30 @@ static std::string HTTPUser(map<string, string>& mapHeaders)
     return strUserPass.substr(0, strUserPass.find(':'));
 }
 
+// -rpcratelimit=<n>: each login may make <n> calls a second, with bursts of twice that. 0 (the default): no limit.
+static CCriticalSection cs_rpcRate;
+static std::map<std::string, std::pair<double, std::chrono::steady_clock::time_point> > mapRPCRate; // login -> (calls left, counted at)
+
+static void CheckRPCRate(const std::string& strUser, const std::string& strMethod)
+{
+    const int64_t nPerSecond = GetArg("-rpcratelimit", 0);
+    if (nPerSecond <= 0 || strMethod == "stop")     // the operator can always stop the node
+        return;
+    const double dBurst = 2.0 * nPerSecond;
+    const auto now = std::chrono::steady_clock::now();
+    LOCK(cs_rpcRate);
+    const auto ins = mapRPCRate.emplace(strUser, std::make_pair(dBurst, now));
+    auto& bucket = ins.first->second;
+    bucket.first = std::min(dBurst, bucket.first + std::chrono::duration<double>(now - bucket.second).count() * nPerSecond);
+    bucket.second = now;
+    if (bucket.first < 1)
+        throw JSONRPCError(-32005, strprintf("Too many calls: this login is limited to %" PRI64d " a second", (int64)nPerSecond));
+    bucket.first -= 1;
+}
+
 static void CheckRPCAllowed(const std::string& strUser, const std::string& strMethod)
 {
+    CheckRPCRate(strUser, strMethod);
     const auto it = mapRPCWhitelist.find(strUser);
     if (it != mapRPCWhitelist.end() && !it->second.count(strMethod))
     {
@@ -4409,6 +4432,26 @@ private:
     asio::ssl::stream<typename Protocol::socket>& stream;
 };
 
+// -rpcunixsocket: not on Windows
+#if defined(BOOST_ASIO_HAS_LOCAL_SOCKETS) && !defined(WIN32)
+#define RPC_UNIX_SOCKET 1
+#endif
+
+static std::string PeerName(const ip::tcp::endpoint& peer) { return peer.address().to_string(); }
+#ifdef RPC_UNIX_SOCKET
+static std::string PeerName(const asio::local::stream_protocol::endpoint&) { return "unix socket"; }
+#endif
+
+// the path -rpcunixsocket names, a relative one inside the data directory; empty without the option
+static std::string RPCSocketPath()
+{
+    const std::string str = GetArg("-rpcunixsocket", "");
+    if (str.empty())
+        return str;
+    const std::filesystem::path path(str);
+    return path.is_absolute() ? str : (std::filesystem::path(GetDataDir()) / path).string();
+}
+
 class AcceptedConnection
 {
 public:
@@ -4444,7 +4487,7 @@ public:
 
     virtual std::string peer_address_to_string() const override
     {
-        return peer.address().to_string();
+        return PeerName(peer);
     }
 
     virtual void close() override
@@ -4753,6 +4796,7 @@ void ThreadRPCServer2(void* parg)
     ip::tcp::endpoint endpoint(bindAddress, GetArg("-rpcport", DefaultRPCPort()));
 
     boost::signals2::signal<void ()> StopRequests;
+    std::string strRPCSocketFile;     // set once this server has made the socket, so that only its own is removed
 
     try
     {
@@ -4791,6 +4835,72 @@ void ThreadRPCServer2(void* parg)
                 ListenOn(loopback ? asio::ip::address(asio::ip::address_v4::loopback()) : asio::ip::address(asio::ip::address_v4::any()), false, ignored);
             }
         }
+
+        const std::string strSocket = RPCSocketPath();
+        if (!strSocket.empty())
+        {
+            std::string strError;
+#ifdef RPC_UNIX_SOCKET
+            typedef asio::local::stream_protocol Local;
+            std::error_code ecStatus;
+            const std::filesystem::file_status status = std::filesystem::symlink_status(strSocket, ecStatus);
+            if (strSocket.size() >= 100)
+                strError = _("the path is too long for a socket");
+            else if (std::filesystem::exists(status) && !std::filesystem::is_socket(status))
+                strError = _("there is a file of that name that is not a socket");
+            else
+            {
+                if (std::filesystem::is_socket(status))
+                {
+                    // left by a node that was killed, unless something still answers on it
+                    Local::socket probe(io_service);
+                    boost::system::error_code ecProbe;
+                    probe.connect(Local::endpoint(strSocket), ecProbe);
+                    if (!ecProbe)
+                        strError = _("another program is listening on it");
+                    else
+                        std::filesystem::remove(strSocket, ecStatus);
+                }
+                if (strError.empty())
+                {
+                    std::shared_ptr<basic_socket_acceptor<Local> > acceptor = std::make_shared<basic_socket_acceptor<Local> >(io_service);
+                    boost::system::error_code ec;
+                    acceptor->open(Local(), ec);
+                    if (!ec)
+                        acceptor->bind(Local::endpoint(strSocket), ec);
+                    if (!ec)
+                    {
+                        // before listen(): nothing can connect until only the owner may
+                        std::filesystem::permissions(strSocket, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ecStatus);
+                        if (ecStatus)
+                            ec = boost::system::error_code(ecStatus.value(), boost::system::system_category());
+                    }
+                    if (!ec)
+                        acceptor->listen(asio::socket_base::max_listen_connections, ec);
+                    if (ec)
+                        strError = ec.message();
+                    else
+                    {
+                        strRPCSocketFile = strSocket;
+                        RPCListen(acceptor, context, false);      // no TLS: nothing leaves the machine
+                        std::weak_ptr<basic_socket_acceptor<Local> > weak_acceptor(acceptor);
+                        StopRequests.connect([weak_acceptor]() {
+                            if (auto a = weak_acceptor.lock()) a->close();
+                        });
+                    }
+                }
+            }
+#else
+            strError = _("Unix sockets are not supported on this system");
+#endif
+            if (!strError.empty())
+            {
+                uiInterface.ThreadSafeMessageBox(strprintf(_("-rpcunixsocket %s: %s"), strSocket.c_str(), strError.c_str()),
+                                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
+                StartShutdown();
+                return;
+            }
+        }
     }
     catch(boost::system::system_error &e)
     {
@@ -4805,6 +4915,11 @@ void ThreadRPCServer2(void* parg)
         io_service.run_one();
     vnThreadsRunning[static_cast<int>(ThreadId::RpcListener)]++;
     StopRequests();
+    if (!strRPCSocketFile.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove(strRPCSocketFile, ec);
+    }
 
     // io_service goes out of scope when this returns, and every open connection has a socket registered with it. A handler
     // that destroys its connection after that touches freed memory (a crash at shutdown, a double free or a segfault, about one
@@ -5835,9 +5950,26 @@ Object CallRPC(const string& strMethod, const Array& params)
     context.set_options(ssl::context::no_sslv2);
     asio::ssl::stream<asio::ip::tcp::socket> sslStream(io_service, context);
     SSLIOStreamDevice<asio::ip::tcp> d(sslStream, fUseSSL);
-    iostreams::stream< SSLIOStreamDevice<asio::ip::tcp> > stream(d);
+    iostreams::stream< SSLIOStreamDevice<asio::ip::tcp> > tcpStream(d);
+    std::iostream* pStream = &tcpStream;
+    const std::string strSocket = RPCSocketPath();
+#ifdef RPC_UNIX_SOCKET
+    asio::local::stream_protocol::iostream localStream;
+    if (!strSocket.empty())
+    {
+        localStream.connect(asio::local::stream_protocol::endpoint(strSocket));
+        if (!localStream)
+            throw runtime_error("couldn't connect to server");
+        pStream = &localStream;
+    }
+    else
+#else
+    if (!strSocket.empty())
+        throw runtime_error("-rpcunixsocket: Unix sockets are not supported on this system");
+#endif
     if (!d.connect(GetArg("-rpcconnect", "127.0.0.1"), GetArg("-rpcport", itostr(DefaultRPCPort()))))
         throw runtime_error("couldn't connect to server");
+    std::iostream& stream = *pStream;
 
     // HTTP basic authentication
     string strUserPass64 = EncodeBase64(fCookie ? strCookie : mapArgs["-rpcuser"] + ":" + mapArgs["-rpcpassword"]);
