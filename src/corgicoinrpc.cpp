@@ -2640,8 +2640,8 @@ Value getworkex(const Array& params, bool fHelp)
     }
     else
     {
-        // Parse parameters
-        if (!IsHex(params[0].get_str()) || (params.size() == 2 && !IsHex(params[1].get_str())))
+        // Parse parameters. An empty coinbase is allowed: it means the stored one (IsHex("") is false)
+        if (!IsHex(params[0].get_str()) || (params.size() == 2 && !params[1].get_str().empty() && !IsHex(params[1].get_str())))
             throw JSONRPCError(-8, "Invalid parameter: hex strings expected");
         vector<unsigned char> vchData = ParseHex(params[0].get_str());
         vector<unsigned char> coinbase;

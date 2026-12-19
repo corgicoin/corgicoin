@@ -47,6 +47,10 @@ class GetworkexCoinbaseTest(CorgiTestFramework):
             raise AssertionError("no submission of a good coinbase was accepted in 40 tries")
         assert_equal(node.getblockcount(), height + 1)
 
+        self.log("an empty coinbase means the stored one: it is not refused as a bad hex string")
+        work = node.getworkex()
+        assert node.getworkex(work["data"], "") in (True, False)
+
 
 if __name__ == "__main__":
     GetworkexCoinbaseTest().main()
