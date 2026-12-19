@@ -5,6 +5,7 @@
 #include "walletstorage.h"
 
 #include "db.h"
+#include "fileperm.h"
 #include "key.h"
 #include "logging.h"
 #include "util.h"
@@ -137,8 +138,38 @@ static bool CopyToNewFile(const std::filesystem::path& pathSrc, const std::files
         fOk = false;
     return fOk;
 #else
-    std::filesystem::copy_file(pathSrc, pathDest, std::filesystem::copy_options::overwrite_existing);
-    return true;
+    // Created here, and only if it is not there (CREATE_NEW), and made the owner's alone before a byte of the wallet is in it: a file made
+    // in a shared folder takes the folder's permissions
+    std::error_code ec;
+    std::filesystem::remove(pathDest, ec);      // a leftover of a failed backup
+    HANDLE hFile = CreateFileW(pathDest.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+        return false;
+    if (!RestrictToOwner(pathDest))
+        LogPrintf("backupwallet: cannot limit %s to its owner; the folder's permissions apply\n", pathDest.string().c_str());
+    bool fOk = true;
+    std::ifstream in(pathSrc, std::ios::binary);
+    char buf[65536];
+    while (fOk && in.good())
+    {
+        in.read(buf, sizeof(buf));
+        const std::streamsize nRead = in.gcount();
+        for (std::streamsize nDone = 0; fOk && nDone < nRead; )
+        {
+            DWORD nWritten = 0;
+            if (!WriteFile(hFile, buf + nDone, (DWORD)(nRead - nDone), &nWritten, nullptr) || nWritten == 0)
+                fOk = false;
+            else
+                nDone += nWritten;
+        }
+    }
+    if (!in.eof())
+        fOk = false;
+    if (fOk && !FlushFileBuffers(hFile))
+        fOk = false;
+    if (!CloseHandle(hFile))
+        fOk = false;
+    return fOk;
 #endif
 }
 
