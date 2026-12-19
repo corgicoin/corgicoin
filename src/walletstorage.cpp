@@ -358,6 +358,21 @@ bool SalvageWalletStorage(const std::string& strFile, std::string& strError)
     int ret = 0;
     bool fDamaged = false;      // the verify found damage (DB_VERIFY_BAD): what the plain pass returned may not be all there is
     bool fEncrypted = false;    // a record that only an encrypted wallet has was seen, kept or not
+    {
+        // A salvage-mode verify reads what it can and does not report a wiped or garbled page as damage, so damage is looked
+        // for first with a full verify (as Bitcoin Core's salvage does): a page whose number, type or links are wrong makes it
+        // DB_VERIFY_BAD, and then the aggressive pass runs and reads the old copies on freed pages.
+        Db db(&bitdb.dbenv, 0);
+        int retVerify = 0;
+        try {
+            retVerify = db.verify(strFile.c_str(), nullptr, nullptr, 0);
+        }
+        catch (const DbException& e) {
+            retVerify = e.get_errno();
+        }
+        if (retVerify != 0)
+            fDamaged = true;
+    }
     for (const u_int32_t nFlags : {static_cast<u_int32_t>(DB_SALVAGE), static_cast<u_int32_t>(DB_SALVAGE | DB_AGGRESSIVE)})
     {
         const bool fAggressive = (nFlags & DB_AGGRESSIVE) != 0;
