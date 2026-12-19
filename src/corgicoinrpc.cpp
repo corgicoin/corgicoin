@@ -2446,8 +2446,12 @@ Value encryptwallet(const Array& params, bool fHelp)
 
     // BDB seems to have a bad habit of writing old data into
     // slack space in .dat files; that is bad if the old data is
-    // unencrypted private keys.  So:
-    AutoBackupWallet(*pwalletMain, "encrypted");
+    // unencrypted private keys.  So the file is rewritten, and a -walletbackupdir copy is made only when that worked: a
+    // copy of a file that was not rewritten could carry the old unencrypted keys in its free space.
+    if (fRewritten)
+        AutoBackupWallet(*pwalletMain, "encrypted");
+    else
+        LogPrintf("encryptwallet: no -walletbackupdir copy, the wallet file could not be rewritten\n");
     StartShutdown();
     if (!fRewritten)
         return "wallet encrypted; CorgiCoin server stopping, restart to run with encrypted wallet. WARNING: the wallet file could not be "
