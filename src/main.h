@@ -69,8 +69,6 @@ extern CScript COINBASE_FLAGS;
 
 static const uint256 hashGenesisBlockOfficial("0x9c470b340cab2862451303837e1d3ddfeea9ed2eba2c04d206551654cab0b82d");
 
-extern std::atomic<int> nBlockFileUnsynced;   // the block file with data not yet fsynced during initial download, or -1
-void SyncBlockFile();                         // fsync that file: called before the block index is checkpointed, so the index never gets ahead of the data
 extern CCriticalSection cs_main;
 extern std::map<uint256, CBlockIndex*> mapBlockIndex;
 extern uint256 hashGenesisBlock;
@@ -1116,21 +1114,14 @@ public:
         nBlockPosRet = fileOutPos;
         fileout << *this;
 
-        // Flush stdio buffers and commit to disk before returning
+        // Flush stdio buffers and commit to disk before returning, every block, also during the initial download: the caller
+        // writes the block index entry next, and with DB_TXN_WRITE_NOSYNC a committed index change can reach the disk at any
+        // time, so the block it points to has to be there first
         // (a full disk shows here, not in the writes above, which only fill the stdio buffer)
         if (fflush(fileout) != 0 || ferror(fileout))
             return LogError("CBlock::WriteToDisk() : the block could not be written to blk%04u.dat", nFileRet);
-        if (!IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0)
-        {
-            if (!FileCommit(fileout))
-                return LogError("CBlock::WriteToDisk() : the block file blk%04u.dat could not be synced to disk", nFileRet);
-        }
-        else
-        {
-            if (nBlockFileUnsynced >= 0 && nBlockFileUnsynced != (int)nFileRet)
-                SyncBlockFile();            // the previous file is full: it is finished before the next one is started
-            nBlockFileUnsynced = nFileRet;
-        }
+        if (!FileCommit(fileout))
+            return LogError("CBlock::WriteToDisk() : the block file blk%04u.dat could not be synced to disk", nFileRet);
 
         return true;
     }

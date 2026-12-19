@@ -3317,29 +3317,6 @@ FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszM
 
 static unsigned int nCurrentBlockFile = 1;
 
-std::atomic<int> nBlockFileUnsynced(-1);
-
-void SyncBlockFile()
-{
-    // During the initial download a block is only fsynced every 500 blocks. The block index (in Berkeley DB) must not be
-    // made durable ahead of the block data it points to, so the file is synced before every checkpoint of the index
-    int nFile = nBlockFileUnsynced.exchange(-1);
-    if (nFile < 0)
-        return;
-    FILE* file = OpenBlockFile(nFile, 0, "ab");
-    if (!file)
-    {
-        nBlockFileUnsynced = nFile;
-        return;
-    }
-    if (!FileCommit(file))
-    {
-        LogError("SyncBlockFile() : the block file blk%04u.dat could not be synced to disk", nFile);
-        nBlockFileUnsynced = nFile;     // not synced: tried again before the next checkpoint
-    }
-    fclose(file);
-}
-
 FILE* AppendBlockFile(unsigned int& nFileRet)
 {
     nFileRet = 0;
