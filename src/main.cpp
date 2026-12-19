@@ -576,7 +576,7 @@ static bool ChainWithinLimits(const CTxMemPool& pool, const CTransaction& tx, co
 }
 
 bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
-                        bool* pfMissingInputs, CTxAcceptCheck* pcheck)
+                        bool* pfMissingInputs, CTxAcceptCheck* pcheck, bool fNoFeeChecks)
 {
     if (pfMissingInputs)
         *pfMissingInputs = false;
@@ -726,8 +726,8 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         ApplyDeltas(hash, dPriorityDelta, nFeeDelta);
         const int64 nModifiedFees = nFees + nFeeDelta;
 
-        // Don't accept it if it can't get into a block
-        if (nModifiedFees < tx.GetMinFee(1000, true, GetMinFee_mode::GMF_RELAY))
+        // Don't accept it if it can't get into a block (a transaction a reorganisation took out of a block already got into one)
+        if (!fNoFeeChecks && nModifiedFees < tx.GetMinFee(1000, true, GetMinFee_mode::GMF_RELAY))
             return RejectTx(pcheck, "insufficient-fee", LogError("CTxMemPool::accept() : not enough fees"));
 
         if (!vConflicts.empty())
@@ -775,7 +775,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
         // be annoying or make other's transactions take longer to confirm.
         bool fChargeFree = false;       // charged below, once the transaction has passed the checks that cost CPU
-        if (nModifiedFees < MIN_RELAY_TX_FEE)
+        if (!fNoFeeChecks && nModifiedFees < MIN_RELAY_TX_FEE)
         {
             int64 nNow = GetTime();
 
@@ -864,9 +864,9 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
     return true;
 }
 
-bool CTransaction::AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck)
+bool CTransaction::AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck, bool fNoFeeChecks)
 {
-    return mempool.accept(txdb, *this, fCheckInputs, pfMissingInputs, pcheck);
+    return mempool.accept(txdb, *this, fCheckInputs, pfMissingInputs, pcheck, fNoFeeChecks);
 }
 
 bool CTxMemPool::addUnchecked(const uint256& hash, CTransaction &tx)
@@ -2500,8 +2500,9 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
     LogPrintf("REORGANIZE: Disconnect %i blocks; %s..%s\n", (int)vDisconnect.size(), pfork->GetBlockHash().ToString().substr(0,20).c_str(), pindexBest->GetBlockHash().ToString().substr(0,20).c_str());
     LogPrintf("REORGANIZE: Connect %i blocks; %s..%s\n", (int)vConnect.size(), pfork->GetBlockHash().ToString().substr(0,20).c_str(), pindexNew->GetBlockHash().ToString().substr(0,20).c_str());
 
-    // Disconnect shorter branch
-    vector<CTransaction> vResurrect;
+    // Disconnect shorter branch. The transactions to put back in the pool are kept one list per block: vDisconnect runs from
+    // the tip down, and they are put back oldest block first, so a transaction finds the parent an earlier block held
+    vector<vector<CTransaction>> vResurrect;
     for (CBlockIndex* pindex : vDisconnect)
     {
         CBlock block;
@@ -2510,10 +2511,11 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
         if (!block.DisconnectBlock(txdb, pindex))
             return LogError("Reorganize() : DisconnectBlock %s failed", pindex->GetBlockHash().ToString().substr(0,20).c_str());
 
-        // Queue memory transactions to resurrect
+        // Queue memory transactions to resurrect (in block order)
+        vResurrect.emplace_back();
         for (const CTransaction& tx : block.vtx)
             if (!tx.IsCoinBase())
-                vResurrect.push_back(tx);
+                vResurrect.back().push_back(tx);
     }
 
     // Connect longer branch
@@ -2560,9 +2562,11 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
             block.NotifyConnected();
     }
 
-    // Resurrect memory transactions that were in the disconnected branch
-    for (CTransaction& tx : vResurrect)
-        tx.AcceptToMemoryPool(txdb, true);
+    // Resurrect memory transactions that were in the disconnected branch: oldest block first, each block in its own order.
+    // Their inputs are checked, but not the relay fee nor the free-transaction rate limit: a miner already took them
+    for (auto itBlock = vResurrect.rbegin(); itBlock != vResurrect.rend(); ++itBlock)
+        for (CTransaction& tx : *itBlock)
+            tx.AcceptToMemoryPool(txdb, true, nullptr, nullptr, true);
 
     // Delete redundant memory transactions that are in the connected branch
     for (CTransaction& tx : vDelete)

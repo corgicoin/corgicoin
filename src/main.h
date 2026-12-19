@@ -761,7 +761,10 @@ public:
                        const CBlockIndex* pindexBlock, bool fBlock, bool fMiner, bool fStrictPayToScriptHash=true);
     bool ClientConnectInputs();
     bool CheckTransaction() const;
-    bool AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs=true, bool* pfMissingInputs=nullptr, CTxAcceptCheck* pcheck=nullptr);
+    // fNoFeeChecks: skip the minimum relay fee and the free-transaction rate limit (only for the transactions of blocks a
+    // reorganisation disconnects, which a miner already took: the input checks still apply)
+    bool AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs=true, bool* pfMissingInputs=nullptr, CTxAcceptCheck* pcheck=nullptr,
+                            bool fNoFeeChecks=false);
 
 protected:
     const CTxOut& GetOutputFor(const CTxIn& input, const MapPrevTx& inputs) const;
@@ -1840,7 +1843,7 @@ public:
     void RemoveConflicts(const CTransaction& tx);       // the pool transactions that spend a coin tx (in a block) spends, and what is built on them
 
     bool accept(CTxDB& txdb, CTransaction &tx,
-                bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck = nullptr);
+                bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck = nullptr, bool fNoFeeChecks = false);
     bool addUnchecked(const uint256& hash, CTransaction &tx);
     bool remove(CTransaction &tx);
     void queryHashes(std::vector<uint256>& vtxid);
