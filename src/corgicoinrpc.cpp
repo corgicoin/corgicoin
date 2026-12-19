@@ -4883,7 +4883,7 @@ void ThreadRPCServer2(void* parg)
             {
                 uiInterface.ThreadSafeMessageBox(_("-rpcwhitelist is <user>:<method>,<method>..."),
                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
                 return;
             }
         }
@@ -4936,6 +4936,20 @@ void ThreadRPCServer2(void* parg)
     }
     if (mapArgs["-rpcpassword"].size() < 16)
         LogPrintf("ThreadRPCServer WARNING: the rpcpassword is shorter than 16 characters\n");
+
+    // A -rpcwhitelist line for a user that cannot log in restricts nobody: most likely a typo in the name, leaving the
+    // user it was meant for able to call everything
+    {
+        std::set<std::string> setLogins;
+        setLogins.insert(mapArgs["-rpcuser"]);
+        setLogins.insert(COOKIE_USER);
+        for (const RPCAuthEntry& e : vRPCAuth)
+            setLogins.insert(e.user);
+        for (const auto& entry : mapRPCWhitelist)
+            if (!setLogins.count(entry.first))
+                LogPrintf("ThreadRPCServer WARNING: -rpcwhitelist names the user %s, which has no login (not the rpcuser, nor any -rpcauth user)\n",
+                          entry.first.c_str());
+    }
 
     // '#' starts a comment anywhere on a line of the config file, so "rpcpassword=ab#cd" is the password "ab" and
     // nothing says so. Refuse to run on a password that was cut short without the operator knowing.

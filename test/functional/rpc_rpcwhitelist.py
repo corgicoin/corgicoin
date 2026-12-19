@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """-rpcwhitelist=<user>:<methods>: that user may call those methods and no others, singly or in a batch; a user that no line
-names may call everything. A malformed line stops the node."""
+names may call everything. A malformed line stops the node; a line for a user with no login is warned about."""
 import base64
 import http.client
 import json
@@ -37,7 +37,16 @@ class RPCWhitelistTest(CorgiTestFramework):
         mute, mute_pass, _ = rpcauth_tool.make("mute")
         node.stop()
         node.start(["-rpcauth=" + reader, "-rpcauth=" + other, "-rpcauth=" + mute,
-                    "-rpcwhitelist=reader:getblockcount", "-rpcwhitelist=reader: getbestblockhash", "-rpcwhitelist=mute:"])
+                    "-rpcwhitelist=reader:getblockcount", "-rpcwhitelist=reader: getbestblockhash", "-rpcwhitelist=mute:",
+                    "-rpcwhitelist=raeder:getblockcount"])
+
+        self.log("a line for a user with no login is warned about; the users that have one are not")
+        with open(node.debug_log, errors="replace") as f:
+            log = f.read()
+        log = log[log.rfind("CorgiCoin version"):]
+        assert "-rpcwhitelist names the user raeder, which has no login" in log
+        for user in ("reader", "mute"):
+            assert "-rpcwhitelist names the user %s," % user not in log, user
 
         self.log("a listed user may call what is listed, from both lines, and nothing else")
         assert_equal(post(node, "reader", reader_pass, request("getblockcount"))["result"], 0)
@@ -66,6 +75,7 @@ class RPCWhitelistTest(CorgiTestFramework):
             else:
                 raise AssertionError("%r was accepted" % bad)
             node.process.wait(timeout=30)
+            assert_equal(node.process.returncode, 1)     # a refused start exits non-zero
             node._note_exit()
             with open(node.stderr_log, errors="replace") as f:
                 assert "-rpcwhitelist is <user>" in f.read()
