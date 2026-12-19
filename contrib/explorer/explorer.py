@@ -23,6 +23,7 @@ import logging
 import re
 import sqlite3
 import threading
+from urllib.parse import urlsplit
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -574,7 +575,10 @@ def svg_line_chart(values, color="#4caf50", w=920, h=220, pad=34, fmt="{:.4g}"):
 HEALTH_MAX_LAG = 5      # blocks the index may trail the node before /api/health says so
 
 
-def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, trust_proxy: bool = False) -> Flask:
+def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, trust_proxy: bool = False,
+               wallet_only: bool = False, wallet_url: str = "") -> Flask:
+    """wallet_only: serve the web wallet and the calls it makes, nothing else. wallet_url: send /wallet there instead of
+    serving it ("{scheme}" and "{host}" stand for the request's)."""
     app = Flask(__name__)
     if trust_proxy:
         # Behind a reverse proxy every request comes from the proxy: take the client address from the X-Forwarded-For it
@@ -601,6 +605,23 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
                 window["start"] = now
             hits[key] += 1
             return hits[key] > RATE_LIMITS[kind]
+
+    @app.before_request
+    def split_origins():
+        # With the wallet on a port of its own it is another origin to the browser: a script slipped into an explorer page
+        # cannot read what the wallet page holds, or act in it.
+        path = request.path
+        is_wallet = path == "/wallet" or path.startswith("/wallet/")
+        if wallet_only:
+            if path == "/":
+                return redirect("/wallet/")
+            if not (is_wallet or path == "/corgi.png" or path.startswith(("/api/address/", "/api/rawtx/")) or path == "/api/broadcast"):
+                abort(404)
+        elif wallet_url and is_wallet:
+            host = urlsplit("//" + request.host).hostname or "localhost"
+            if ":" in host:
+                host = "[%s]" % host
+            return redirect(wallet_url.replace("{scheme}", request.scheme).replace("{host}", host))
 
     @app.before_request
     def limit_api():
@@ -1010,6 +1031,10 @@ def main():
     ap.add_argument("--db", default="explorer.db")
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--wallet-port", type=int, default=0,
+                    help="serve the web wallet on this port instead, so it is an origin of its own (/wallet redirects there)")
+    ap.add_argument("--wallet-url", default="",
+                    help="where /wallet redirects with --wallet-port, when the wallet is reached through a proxy under another name")
     ap.add_argument("--show-peer-addresses", action="store_true",
                     help="list the node's peers by address on /network (off: they are numbered)")
     ap.add_argument("--dev", action="store_true", help="use Flask's development server instead of waitress")
@@ -1027,7 +1052,11 @@ def main():
     db_path = Path(args.db)
     open_db(db_path).close()  # create schema before threads race
     Indexer(rpc, db_path).start()
-    app = create_app(rpc, db_path, show_peer_addresses=args.show_peer_addresses, trust_proxy=args.trust_proxy)
+    wallet_url = ""
+    if args.wallet_port:
+        wallet_url = args.wallet_url or "{scheme}://{host}:%d/wallet/" % args.wallet_port
+    app = create_app(rpc, db_path, show_peer_addresses=args.show_peer_addresses, trust_proxy=args.trust_proxy,
+                     wallet_url=wallet_url)
     if args.bind not in ("127.0.0.1", "::1", "localhost"):
         log.warning("Binding to %s: the wallet page takes recovery phrases. Put the explorer behind a reverse proxy over HTTPS "
                     "and keep --bind 127.0.0.1.", args.bind)
@@ -1038,10 +1067,16 @@ def main():
         except ImportError:
             log.warning("waitress is not installed (pip install -r requirements.txt): using Flask's development server, which "
                         "is not meant for a public site.")
-    if server is not None:
-        server(app, host=args.bind, port=args.port, threads=8)
-    else:
-        app.run(host=args.bind, port=args.port)
+    def run(application, port):
+        if server is not None:
+            server(application, host=args.bind, port=port, threads=8)
+        else:
+            application.run(host=args.bind, port=port)
+
+    if args.wallet_port:
+        wallet_app = create_app(rpc, db_path, trust_proxy=args.trust_proxy, wallet_only=True)
+        threading.Thread(target=run, args=(wallet_app, args.wallet_port), daemon=True).start()
+    run(app, args.port)
 
 
 if __name__ == "__main__":

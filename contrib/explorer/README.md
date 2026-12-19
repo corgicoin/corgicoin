@@ -44,6 +44,14 @@ Machine-readable endpoints for tools and bots (amounts in satoshis):
 
 Each returns JSON; unknown ids return `{"error": …}` with HTTP 404.
 
+### The web wallet on its own origin
+
+`--wallet-port 8081` serves the web wallet (and only the calls it makes) on that port, and `/wallet` on the explorer's port
+redirects there. A browser treats another port as another origin, so a script slipped into an explorer page cannot read or
+drive the wallet page. Behind a reverse proxy, give the wallet port a host name of its own and pass it as
+`--wallet-url https://wallet.example/wallet/`. Whatever the browser saved for the old address is not carried over: restore
+from the recovery phrase.
+
 ### Wallet backend
 
 Endpoints for a non-custodial browser wallet (keys stay client-side):
