@@ -551,8 +551,9 @@ void HeadersFirstSendMessages(CNode* pto)
     //    timeout. Peers not yet in the fallback are chosen first, so each silent peer brings in two more honest ones.
     if (HeadersFirstEnabled() && pto->fSyncing && nNow - pto->nSyncRequestTime > HeaderSyncTimeout())
     {
-        // The other peers are pushed to outside cs_vNodes (a push takes the peer's cs_vSend, which is taken before cs_vNodes elsewhere), and
-        // cs_vNodes is only tried while this thread holds pto's cs_vSend: if it is busy this peer is dealt with on the next pass
+        // The other peers are pushed to outside cs_vNodes (a push takes the peer's cs_vSend, and under cs_vNodes a peer's cs_vSend is only
+        // tried), and cs_vNodes is only tried while this thread holds pto's cs_vSend (see TryCopyNodesAddRef): if it is busy this peer is
+        // dealt with on the next pass
         std::vector<CNode*> vNodesCopy;
         if (!TryCopyNodesAddRef(vNodesCopy))
             return;

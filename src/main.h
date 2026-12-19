@@ -50,7 +50,7 @@ constexpr unsigned int MAX_ORPHAN_CHILDREN_CHECKED = 100;
 constexpr unsigned int MAX_ORPHAN_BLOCKS = 750;
 constexpr unsigned int MAX_ORPHAN_BLOCKS_BYTES = 32 * MAX_BLOCK_SIZE;
 constexpr unsigned int MAX_LOCATOR_SZ = 101;                    // hashes in a block locator from a peer (an honest one has about 30)
-constexpr int MAX_GETBLOCKS_BURST = 10;                            // getblocks answered at once for a peer; then one a second
+constexpr int MAX_GETBLOCKS_BURST = 100;                           // getblocks answered at once for a peer; then one a second (the newest refused one waits for a token)
 constexpr int MAX_GETHEADERS_BURST = 100;                          // getheaders answered at once for a peer; then one a second
 constexpr int64 MIN_TX_FEE = 100000000;
 constexpr int64 MIN_RELAY_TX_FEE = MIN_TX_FEE;
@@ -69,8 +69,6 @@ extern CScript COINBASE_FLAGS;
 
 static const uint256 hashGenesisBlockOfficial("0x9c470b340cab2862451303837e1d3ddfeea9ed2eba2c04d206551654cab0b82d");
 
-extern std::atomic<int> nBlockFileUnsynced;   // the block file with data not yet fsynced during initial download, or -1
-void SyncBlockFile();                         // fsync that file: called before the block index is checkpointed, so the index never gets ahead of the data
 extern CCriticalSection cs_main;
 extern std::map<uint256, CBlockIndex*> mapBlockIndex;
 extern uint256 hashGenesisBlock;
@@ -173,6 +171,7 @@ bool LoadExternalBlockFile(FILE* fileIn);
 void LoadMempool();
 void DumpMempool();
 void GenerateBitcoins(bool fGenerate, CWallet* pwallet);
+extern std::atomic<bool> fGenerateBitcoins;     // the built-in miner is on (written by setgenerate, read by the miner threads)
 CBlock* CreateNewBlock(CReserveKey& reservekey);
 void IncrementExtraNonce(CBlock* pblock, CBlockIndex* pindexPrev, unsigned int& nExtraNonce);
 void FormatHashBuffers(CBlock* pblock, char* pmidstate, char* pdata, char* phash1);
@@ -761,7 +760,10 @@ public:
                        const CBlockIndex* pindexBlock, bool fBlock, bool fMiner, bool fStrictPayToScriptHash=true);
     bool ClientConnectInputs();
     bool CheckTransaction() const;
-    bool AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs=true, bool* pfMissingInputs=nullptr, CTxAcceptCheck* pcheck=nullptr);
+    // fNoFeeChecks: skip the minimum relay fee and the free-transaction rate limit (only for the transactions of blocks a
+    // reorganisation disconnects, which a miner already took: the input checks still apply)
+    bool AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs=true, bool* pfMissingInputs=nullptr, CTxAcceptCheck* pcheck=nullptr,
+                            bool fNoFeeChecks=false);
 
 protected:
     const CTxOut& GetOutputFor(const CTxIn& input, const MapPrevTx& inputs) const;
@@ -1113,21 +1115,14 @@ public:
         nBlockPosRet = fileOutPos;
         fileout << *this;
 
-        // Flush stdio buffers and commit to disk before returning
+        // Flush stdio buffers and commit to disk before returning, every block, also during the initial download: the caller
+        // writes the block index entry next, and with DB_TXN_WRITE_NOSYNC a committed index change can reach the disk at any
+        // time, so the block it points to has to be there first
         // (a full disk shows here, not in the writes above, which only fill the stdio buffer)
         if (fflush(fileout) != 0 || ferror(fileout))
             return LogError("CBlock::WriteToDisk() : the block could not be written to blk%04u.dat", nFileRet);
-        if (!IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0)
-        {
-            if (!FileCommit(fileout))
-                return LogError("CBlock::WriteToDisk() : the block file blk%04u.dat could not be synced to disk", nFileRet);
-        }
-        else
-        {
-            if (nBlockFileUnsynced >= 0 && nBlockFileUnsynced != (int)nFileRet)
-                SyncBlockFile();            // the previous file is full: it is finished before the next one is started
-            nBlockFileUnsynced = nFileRet;
-        }
+        if (!FileCommit(fileout))
+            return LogError("CBlock::WriteToDisk() : the block file blk%04u.dat could not be synced to disk", nFileRet);
 
         return true;
     }
@@ -1458,6 +1453,8 @@ public:
     {
         vHave = vHaveIn;
     }
+
+    const std::vector<uint256>& GetHave() const { return vHave; }
 
     IMPLEMENT_SERIALIZE
     (
@@ -1840,7 +1837,7 @@ public:
     void RemoveConflicts(const CTransaction& tx);       // the pool transactions that spend a coin tx (in a block) spends, and what is built on them
 
     bool accept(CTxDB& txdb, CTransaction &tx,
-                bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck = nullptr);
+                bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck = nullptr, bool fNoFeeChecks = false);
     bool addUnchecked(const uint256& hash, CTransaction &tx);
     bool remove(CTransaction &tx);
     void queryHashes(std::vector<uint256>& vtxid);

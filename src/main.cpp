@@ -576,7 +576,7 @@ static bool ChainWithinLimits(const CTxMemPool& pool, const CTransaction& tx, co
 }
 
 bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
-                        bool* pfMissingInputs, CTxAcceptCheck* pcheck)
+                        bool* pfMissingInputs, CTxAcceptCheck* pcheck, bool fNoFeeChecks)
 {
     if (pfMissingInputs)
         *pfMissingInputs = false;
@@ -726,8 +726,8 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         ApplyDeltas(hash, dPriorityDelta, nFeeDelta);
         const int64 nModifiedFees = nFees + nFeeDelta;
 
-        // Don't accept it if it can't get into a block
-        if (nModifiedFees < tx.GetMinFee(1000, true, GetMinFee_mode::GMF_RELAY))
+        // Don't accept it if it can't get into a block (a transaction a reorganisation took out of a block already got into one)
+        if (!fNoFeeChecks && nModifiedFees < tx.GetMinFee(1000, true, GetMinFee_mode::GMF_RELAY))
             return RejectTx(pcheck, "insufficient-fee", LogError("CTxMemPool::accept() : not enough fees"));
 
         if (!vConflicts.empty())
@@ -775,7 +775,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
         // be annoying or make other's transactions take longer to confirm.
         bool fChargeFree = false;       // charged below, once the transaction has passed the checks that cost CPU
-        if (nModifiedFees < MIN_RELAY_TX_FEE)
+        if (!fNoFeeChecks && nModifiedFees < MIN_RELAY_TX_FEE)
         {
             int64 nNow = GetTime();
 
@@ -864,9 +864,9 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
     return true;
 }
 
-bool CTransaction::AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck)
+bool CTransaction::AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck, bool fNoFeeChecks)
 {
-    return mempool.accept(txdb, *this, fCheckInputs, pfMissingInputs, pcheck);
+    return mempool.accept(txdb, *this, fCheckInputs, pfMissingInputs, pcheck, fNoFeeChecks);
 }
 
 bool CTxMemPool::addUnchecked(const uint256& hash, CTransaction &tx)
@@ -2500,8 +2500,9 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
     LogPrintf("REORGANIZE: Disconnect %i blocks; %s..%s\n", (int)vDisconnect.size(), pfork->GetBlockHash().ToString().substr(0,20).c_str(), pindexBest->GetBlockHash().ToString().substr(0,20).c_str());
     LogPrintf("REORGANIZE: Connect %i blocks; %s..%s\n", (int)vConnect.size(), pfork->GetBlockHash().ToString().substr(0,20).c_str(), pindexNew->GetBlockHash().ToString().substr(0,20).c_str());
 
-    // Disconnect shorter branch
-    vector<CTransaction> vResurrect;
+    // Disconnect shorter branch. The transactions to put back in the pool are kept one list per block: vDisconnect runs from
+    // the tip down, and they are put back oldest block first, so a transaction finds the parent an earlier block held
+    vector<vector<CTransaction>> vResurrect;
     for (CBlockIndex* pindex : vDisconnect)
     {
         CBlock block;
@@ -2510,10 +2511,11 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
         if (!block.DisconnectBlock(txdb, pindex))
             return LogError("Reorganize() : DisconnectBlock %s failed", pindex->GetBlockHash().ToString().substr(0,20).c_str());
 
-        // Queue memory transactions to resurrect
+        // Queue memory transactions to resurrect (in block order)
+        vResurrect.emplace_back();
         for (const CTransaction& tx : block.vtx)
             if (!tx.IsCoinBase())
-                vResurrect.push_back(tx);
+                vResurrect.back().push_back(tx);
     }
 
     // Connect longer branch
@@ -2560,9 +2562,11 @@ bool static Reorganize(CTxDB& txdb, CBlockIndex* pindexNew)
             block.NotifyConnected();
     }
 
-    // Resurrect memory transactions that were in the disconnected branch
-    for (CTransaction& tx : vResurrect)
-        tx.AcceptToMemoryPool(txdb, true);
+    // Resurrect memory transactions that were in the disconnected branch: oldest block first, each block in its own order.
+    // Their inputs are checked, but not the relay fee nor the free-transaction rate limit: a miner already took them
+    for (auto itBlock = vResurrect.rbegin(); itBlock != vResurrect.rend(); ++itBlock)
+        for (CTransaction& tx : *itBlock)
+            tx.AcceptToMemoryPool(txdb, true, nullptr, nullptr, true);
 
     // Delete redundant memory transactions that are in the connected branch
     for (CTransaction& tx : vDelete)
@@ -3313,29 +3317,6 @@ FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszM
 
 static unsigned int nCurrentBlockFile = 1;
 
-std::atomic<int> nBlockFileUnsynced(-1);
-
-void SyncBlockFile()
-{
-    // During the initial download a block is only fsynced every 500 blocks. The block index (in Berkeley DB) must not be
-    // made durable ahead of the block data it points to, so the file is synced before every checkpoint of the index
-    int nFile = nBlockFileUnsynced.exchange(-1);
-    if (nFile < 0)
-        return;
-    FILE* file = OpenBlockFile(nFile, 0, "ab");
-    if (!file)
-    {
-        nBlockFileUnsynced = nFile;
-        return;
-    }
-    if (!FileCommit(file))
-    {
-        LogError("SyncBlockFile() : the block file blk%04u.dat could not be synced to disk", nFile);
-        nBlockFileUnsynced = nFile;     // not synced: tried again before the next checkpoint
-    }
-    fclose(file);
-}
-
 FILE* AppendBlockFile(unsigned int& nFileRet)
 {
     nFileRet = 0;
@@ -3547,9 +3528,14 @@ void LoadMempool()
 
         const int64 nExpired = GetTime() - GetArg("-mempoolexpiry", 72) * 60 * 60;
         std::vector<std::pair<CTransaction, int64> > vWaiting = contents.first;
+        // oldest accepted first: a child was accepted no earlier than its parent, so one pass takes nearly everything (without
+        // this a long chain stored children first took a pass per link, under cs_main at start-up)
+        std::stable_sort(vWaiting.begin(), vWaiting.end(),
+                         [](const std::pair<CTransaction, int64>& a, const std::pair<CTransaction, int64>& b) { return a.second < b.second; });
         unsigned int nLoaded = 0;
         CTxDB txdb("r");
-        // the file is in no order: go round until a pass takes nothing, so that a child follows its parent
+        // the file is in no order (and accept times tie within a second): go round until a pass takes nothing, so that a child
+        // follows its parent
         for (bool fProgress = true; fProgress && !fRequestShutdown; )
         {
             fProgress = false;
@@ -3921,6 +3907,52 @@ static void ProcessGetData(CNode* pfrom)
 // The longest user agent (in bytes) a version message may carry before the peer is turned away; what is kept is cut to 256 by SanitizeString.
 static const unsigned int MAX_SUBVER_READ = 4096;
 
+// getblocks: each answer walks up to 500 blocks and queues their announcements. A peer gets a burst of MAX_GETBLOCKS_BURST
+// and one more a second; the newest request beyond that is kept on the peer and answered when a token is back (an honest
+// node does not repeat an identical getblocks, so a dropped one would stall its sync). Not scored, like getheaders. Before,
+// 6,000 of them in one write kept the message thread busy for seconds. Called with cs_main held.
+static bool TakeGetBlocksToken(CNode* pfrom)
+{
+    const int64 nNowBlocks = GetTime();
+    if (pfrom->nGetBlocksTokensTime == 0)
+        pfrom->nGetBlocksTokensTime = nNowBlocks;
+    pfrom->dGetBlocksTokens = std::min<double>(MAX_GETBLOCKS_BURST, pfrom->dGetBlocksTokens + (double)(nNowBlocks - pfrom->nGetBlocksTokensTime));
+    pfrom->nGetBlocksTokensTime = nNowBlocks;
+    if (pfrom->dGetBlocksTokens < 1)
+        return false;
+    pfrom->dGetBlocksTokens -= 1;
+    return true;
+}
+
+static void AnswerGetBlocks(CNode* pfrom, CBlockLocator locator, const uint256& hashStop)   // (a copy: GetBlockIndex is not const)
+{
+    // Find the last block the caller has in the main chain
+    CBlockIndex* pindex = locator.GetBlockIndex();
+
+    // Send the rest of the chain
+    if (pindex)
+        pindex = pindex->pnext;
+    int nLimit = 500;
+    if (fDebug) LogPrintf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
+    for (; pindex; pindex = pindex->pnext)
+    {
+        if (pindex->GetBlockHash() == hashStop)
+        {
+            if (fDebug) LogPrintf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+            break;
+        }
+        pfrom->PushInventory(CInv(static_cast<int>(MsgType::Block), pindex->GetBlockHash()));
+        if (--nLimit <= 0)
+        {
+            // When this block is requested, we'll send an inv that'll make them
+            // getblocks the next batch of inventory.
+            if (fDebug) LogPrintf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+            pfrom->hashContinue = pindex->GetBlockHash();
+            break;
+        }
+    }
+}
+
 bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 {
     static map<CService, CPubKey> mapReuseKey;
@@ -4280,50 +4312,21 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             return LogError("getblocks locator size = %u", (unsigned)locator.Size());
         }
 
+        if (!TakeGetBlocksToken(pfrom))
         {
-            // Each answer walks up to 500 blocks and queues their announcements. A peer gets a burst of 10 and one more a second
-            // (an honest node asks once per batch of 500, after the last one has been requested); the rest are not answered and not
-            // scored, like getheaders. Before, 6,000 of them in one write kept the message thread busy for seconds.
-            const int64 nNowBlocks = GetTime();
-            if (pfrom->nGetBlocksTokensTime == 0)
-                pfrom->nGetBlocksTokensTime = nNowBlocks;
-            pfrom->dGetBlocksTokens = std::min<double>(MAX_GETBLOCKS_BURST, pfrom->dGetBlocksTokens + (double)(nNowBlocks - pfrom->nGetBlocksTokensTime));
-            pfrom->nGetBlocksTokensTime = nNowBlocks;
-            if (pfrom->dGetBlocksTokens < 1)
-            {
-                if (!pfrom->fGetBlocksThrottleLogged)
-                    LogPrintf("getblocks from %s not answered: too many too fast (further ones are not logged)\n", pfrom->addr.ToString().c_str());
-                pfrom->fGetBlocksThrottleLogged = true;
-                return true;
-            }
-            pfrom->dGetBlocksTokens -= 1;
+            // kept, not dropped: the newest refused request is answered when a token is back (see SendMessages)
+            pfrom->fGetBlocksPending = true;
+            pfrom->vGetBlocksPendingHave = locator.GetHave();
+            pfrom->hashGetBlocksPendingStop = hashStop;
+            if (!pfrom->fGetBlocksThrottleLogged)
+                LogPrintf("getblocks from %s not answered yet: too many too fast (further ones are not logged)\n", pfrom->addr.ToString().c_str());
+            pfrom->fGetBlocksThrottleLogged = true;
+            return true;
         }
-
-        // Find the last block the caller has in the main chain
-        CBlockIndex* pindex = locator.GetBlockIndex();
-
-        // Send the rest of the chain
-        if (pindex)
-            pindex = pindex->pnext;
-        int nLimit = 500;
-        if (fDebug) LogPrintf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
-        for (; pindex; pindex = pindex->pnext)
-        {
-            if (pindex->GetBlockHash() == hashStop)
-            {
-                if (fDebug) LogPrintf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
-                break;
-            }
-            pfrom->PushInventory(CInv(static_cast<int>(MsgType::Block), pindex->GetBlockHash()));
-            if (--nLimit <= 0)
-            {
-                // When this block is requested, we'll send an inv that'll make them
-                // getblocks the next batch of inventory.
-                if (fDebug) LogPrintf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
-                pfrom->hashContinue = pindex->GetBlockHash();
-                break;
-            }
-        }
+        // an answered request is newer than one still waiting: that one is moot
+        pfrom->fGetBlocksPending = false;
+        pfrom->vGetBlocksPendingHave.clear();
+        AnswerGetBlocks(pfrom, locator, hashStop);
     }
 
 
@@ -4815,6 +4818,15 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
 
         HeadersFirstSendMessages(pto);
 
+        // A getblocks that was refused for want of a token is answered once one is back
+        if (pto->fGetBlocksPending && TakeGetBlocksToken(pto))
+        {
+            pto->fGetBlocksPending = false;
+            CBlockLocator locator(pto->vGetBlocksPendingHave);
+            pto->vGetBlocksPendingHave.clear();
+            AnswerGetBlocks(pto, locator, pto->hashGetBlocksPendingStop);
+        }
+
         // Ping: BIP31-capable peers get a nonce'd ping every
         // PING_INTERVAL_SECONDS (or on demand via the `ping` RPC) so we can
         // measure latency. Only one ping is outstanding at a time. Pre-BIP31
@@ -4847,8 +4859,8 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         static int64 nLastRebroadcast;
         if (!IsInitialBlockDownload() && (GetTime() - nLastRebroadcast > 24 * 60 * 60))
         {
-            // Outside cs_vNodes: this thread holds pto's cs_vSend, and cs_vNodes is taken before a peer's cs_vSend elsewhere, so it is only tried:
-            // when it is busy the refresh is made on the next pass
+            // Outside cs_vNodes, which is only tried (this thread holds pto's cs_vSend; see TryCopyNodesAddRef): when it is busy the
+            // refresh is made on the next pass
             std::vector<CNode*> vNodesCopy;
             if (TryCopyNodesAddRef(vNodesCopy))
             {
@@ -5475,9 +5487,10 @@ bool CheckWork(CBlock* pblock, CWallet& wallet, CReserveKey& reservekey)
 
 void static ThreadBitcoinMiner(void* parg);
 
-bool fGenerateBitcoins = false;
-static bool fLimitProcessors = false;
-static int nLimitProcessors = -1;
+// written by setgenerate (GenerateBitcoins) while the miner threads read them
+std::atomic<bool> fGenerateBitcoins(false);
+static std::atomic<bool> fLimitProcessors(false);
+static std::atomic<int> nLimitProcessors(-1);
 
 void static BitcoinMiner(CWallet *pwallet)
 {
@@ -5613,7 +5626,7 @@ void static BitcoinMiner(CWallet *pwallet)
                 return;
             if (!fGenerateBitcoins)
                 return;
-            if (fLimitProcessors && vnThreadsRunning[static_cast<int>(ThreadId::Miner)] > nLimitProcessors)
+            if (fLimitProcessors && vnThreadsRunning[static_cast<int>(ThreadId::Miner)] > nLimitProcessors.load())
                 return;
             if (vNodes.empty() && !fRegTest)
                 break;
@@ -5666,7 +5679,7 @@ void static ThreadBitcoinMiner(void* parg)
 void GenerateBitcoins(bool fGenerate, CWallet* pwallet)
 {
     fGenerateBitcoins = fGenerate;
-    nLimitProcessors = GetArg("-genproclimit", -1);
+    nLimitProcessors = (int)GetArg("-genproclimit", -1);
     if (nLimitProcessors == 0)
         fGenerateBitcoins = false;
     fLimitProcessors = (nLimitProcessors != -1);

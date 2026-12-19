@@ -286,6 +286,11 @@ public:
     double dGetBlocksTokens;      // the same bucket for getblocks (MAX_GETBLOCKS_BURST)
     int64 nGetBlocksTokensTime;
     bool fGetBlocksThrottleLogged;  // the first refusal is logged, not every one
+    // The newest getblocks refused for want of a token (its locator and hashStop): answered by SendMessages once a token is
+    // back, since the peer does not ask the same thing again and its sync would stall until the next block
+    bool fGetBlocksPending;
+    std::vector<uint256> vGetBlocksPendingHave;
+    uint256 hashGetBlocksPendingStop;
     std::map<uint256, CRequestTracker> mapRequests;
     CCriticalSection cs_mapRequests;
     uint256 hashContinue;
@@ -366,9 +371,11 @@ public:
         nMisbehavior = 0;
         dGetHeadersTokens = 100;
         nGetHeadersTokensTime = 0;
-        dGetBlocksTokens = 10;
+        dGetBlocksTokens = 100;     // MAX_GETBLOCKS_BURST
         nGetBlocksTokensTime = 0;
         fGetBlocksThrottleLogged = false;
+        fGetBlocksPending = false;
+        hashGetBlocksPendingStop = 0;
         nSendBytes = 0;
         nRecvBytes = 0;
         nPingNonceSent = 0;
@@ -833,8 +840,10 @@ public:
 
 
 /** The peers, each with a reference taken, copied under cs_vNodes, for work that is done outside it (a push takes the peer's cs_vSend).
- *  For the message handler, which holds a peer's cs_vSend in SendMessages: cs_vNodes is taken before a peer's cs_vSend elsewhere (RelayInventory,
- *  AcceptBlock), so it is only tried here, and false means it was busy: do it on the next pass. Give the list back with ReleaseNodes. */
+ *  Lock order: code holding cs_vNodes only tries a peer's cs_vSend (the socket thread), because the message handler, holding a peer's
+ *  cs_vSend in SendMessages, does take cs_vNodes blocking (ResendWalletTransactions -> RelayInventory). The handler's own peer loops still
+ *  only try cs_vNodes here, so as not to wait on it with cs_vSend held: false means it was busy, do it on the next pass.
+ *  Give the list back with ReleaseNodes. */
 inline bool TryCopyNodesAddRef(std::vector<CNode*>& vCopy)
 {
     TRY_LOCK(cs_vNodes, lockNodes);

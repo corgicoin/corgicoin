@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The block file is synced to disk before the block index is checkpointed, also during initial block download.
+"""Every block is synced to disk before its block index entry is written, also during initial block download.
 
-During initial block download a block is written without an fsync (only every 500th is synced). The block index database was
-checkpointed meanwhile, so after a power loss the index could name blocks that were never on disk. Now the file is synced
-before the index is checkpointed, and at shutdown.
+During initial block download only every 500th block was fsynced. The block index (Berkeley DB, DB_TXN_WRITE_NOSYNC) can
+reach the disk at any time after a commit, checkpoint or not, so after a power loss the index could name blocks that were
+never on disk. Now WriteToDisk syncs the block file for every block, before the index entry is written.
 
-A node that has not reached -minimumchainwork counts as downloading, so it writes the blocks of this test without fsync. It is
-run under strace (Linux, strace installed and allowed to trace) and the test looks for an fsync of blk0001.dat.
+A node that has not reached -minimumchainwork counts as downloading, which is where the sync used to be skipped. It is run
+under strace (Linux, strace installed and allowed to trace) and the test counts the fsyncs of blk0001.dat.
 """
 import os
 import re
@@ -44,7 +44,7 @@ class BlockfileSyncTest(CorgiTestFramework):
         node.stop()
         node.process.wait(timeout=60)
 
-        self.log("the block file was fsynced")
+        self.log("the block file was fsynced for every block")
         fds = set()               # descriptors that are open on blk0001.dat (one process, so a descriptor means the same to every thread)
         synced = 0
         with open(trace, errors="replace") as f:
@@ -60,7 +60,8 @@ class BlockfileSyncTest(CorgiTestFramework):
                 m = re.match(r"(?:\d+\s+)?f(?:data)?sync\((\d+)\)", line)
                 if m and m.group(1) in fds:
                     synced += 1
-        assert synced >= 1, "blk0001.dat was never fsynced (%d lines of trace)" % sum(1 for _ in open(trace, errors="replace"))
+        assert synced >= 30, "blk0001.dat was fsynced %d time(s) for 30 blocks (%d lines of trace)" % (
+            synced, sum(1 for _ in open(trace, errors="replace")))
         self.log("blk0001.dat fsynced %d time(s)" % synced)
 
 

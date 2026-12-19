@@ -834,8 +834,15 @@ void ThreadSocketHandler2(void* parg)
             vector<CNode*> vNodesCopy = vNodes;
             for (CNode* pnode : vNodesCopy)
             {
-                if (pnode->fDisconnect ||
-                    (pnode->GetRefCount() <= 0 && pnode->vRecv.empty() && pnode->SendBufferBytes() == 0))
+                // A peer's cs_vSend is only tried under cs_vNodes: the message handler holds it in SendMessages and can take
+                // cs_vNodes there (ResendWalletTransactions -> RelayInventory). Busy counts as not empty: tried on the next pass
+                bool fSendEmpty = false;
+                if (!pnode->fDisconnect && pnode->GetRefCount() <= 0 && pnode->vRecv.empty())
+                {
+                    TRY_LOCK(pnode->cs_vSend, lockSendEmpty);
+                    fSendEmpty = lockSendEmpty && pnode->vSend.empty();
+                }
+                if (pnode->fDisconnect || fSendEmpty)
                 {
                     // remove from vNodes
                     vNodes.erase(remove(vNodes.begin(), vNodes.end(), pnode), vNodes.end());
@@ -1939,8 +1946,10 @@ void ThreadMessageHandler2(void* parg)
         // we're sleeping, but we must always check fShutdown after doing this.
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]--;
         Sleep(100);
+        // fRequestShutdown is only set by the SIGTERM/SIGINT handler: an ordinary stop, which exits 0 (a fatal error asks for
+        // its own non-zero status through StartShutdown(1), and the first non-zero request wins)
         if (fRequestShutdown)
-            StartShutdown(1);
+            StartShutdown();
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]++;
         if (fShutdown)
             return;

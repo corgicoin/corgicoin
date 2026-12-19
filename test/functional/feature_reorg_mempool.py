@@ -3,7 +3,8 @@
 
 The transactions of the disconnected blocks are put back in the mempool, and it was done without looking at their
 inputs, so a transaction that spent a coinbase of the losing chain stayed in the pool for good: listed by getrawmempool
-and offered to peers, with an input that is nowhere on the chain.
+and offered to peers, with an input that is nowhere on the chain. They are put back oldest block first, so that a child
+whose parent was in the block before it finds the parent.
 """
 from decimal import Decimal
 
@@ -38,6 +39,26 @@ class ReorgMempoolTest(CorgiTestFramework):
         self.log("the spend is not in A's mempool: its input is gone")
         assert spend not in a.getrawmempool(), a.getrawmempool()
         assert_equal(a.getrawmempool(), [])
+
+        self.log("chain B: a parent in one block and its child in the next, both spending what both chains have")
+        self.disconnect_nodes(0, 1)
+        coin = sorted((c for c in b.listunspent() if c["confirmations"] >= 60), key=lambda c: -c["confirmations"])[0]
+        raw = b.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {b.getnewaddress(): coin["amount"] - Decimal("0.001")})
+        parent = b.sendrawtransaction(b.signrawtransaction(raw)["hex"])
+        b.generate(1)
+        assert parent in b.getblock(b.getbestblockhash())["tx"]
+        amount = b.getrawtransaction(parent, 1)["vout"][0]["value"]
+        raw = b.createrawtransaction([{"txid": parent, "vout": 0}], {b.getnewaddress(): Decimal(str(amount)) - Decimal("0.001")})
+        child = b.sendrawtransaction(b.signrawtransaction(raw)["hex"])
+        b.generate(1)
+        assert child in b.getblock(b.getbestblockhash())["tx"]
+
+        self.log("chain A outgrows them: both come back to B's mempool (the parent's block is put back first)")
+        a.generate(3)
+        self.connect_nodes(0, 1)
+        wait_until(lambda: b.getbestblockhash() == a.getbestblockhash(), what="node B to follow the longer chain", timeout=90)
+        assert b.getblockcount() == 83, b.getblockcount()
+        assert_equal(sorted(b.getrawmempool()), sorted([parent, child]))
 
 
 if __name__ == "__main__":
