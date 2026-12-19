@@ -115,7 +115,7 @@ class RBFRulesTest(CorgiTestFramework):
         self.log("-mempoolreplacement=0: a conflict is never replaced, however much it pays")
         bcoin = [x for x in b.listunspent() if x["amount"] > 100][0]
         first = b.sendrawtransaction(self.spend(b, bcoin, b.getnewaddress(), 2))
-        assert_raises_rpc_error(-22, "txn-mempool-conflict", b.sendrawtransaction, self.spend(b, bcoin, b.getnewaddress(), 1000))
+        assert_raises_rpc_error(-22, "txn-mempool-conflict", b.sendrawtransaction, self.spend(b, bcoin, b.getnewaddress(), 99))    # (the coin may be little over 100: rewards vary)
         assert_equal(b.getrawmempool(), [first])
 
 
