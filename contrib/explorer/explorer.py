@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -1054,6 +1055,10 @@ def main():
     Indexer(rpc, db_path).start()
     wallet_url = ""
     if args.wallet_port:
+        if args.trust_proxy and not args.wallet_url:
+            # Behind a proxy the Host header comes from outside; a redirect built from it (and cached by the proxy) could
+            # send people to someone else's wallet page, where recovery phrases are typed. Name the wallet's address.
+            raise SystemExit("--wallet-port with --trust-proxy needs --wallet-url (the wallet's public address)")
         wallet_url = args.wallet_url or "{scheme}://{host}:%d/wallet/" % args.wallet_port
     app = create_app(rpc, db_path, show_peer_addresses=args.show_peer_addresses, trust_proxy=args.trust_proxy,
                      wallet_url=wallet_url)
@@ -1075,7 +1080,13 @@ def main():
 
     if args.wallet_port:
         wallet_app = create_app(rpc, db_path, trust_proxy=args.trust_proxy, wallet_only=True)
-        threading.Thread(target=run, args=(wallet_app, args.wallet_port), daemon=True).start()
+        def run_wallet():
+            try:
+                run(wallet_app, args.wallet_port)
+            except Exception:
+                log.exception("The wallet server on port %d stopped", args.wallet_port)
+                os._exit(1)
+        threading.Thread(target=run_wallet, daemon=True).start()
     run(app, args.port)
 
 

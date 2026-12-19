@@ -82,6 +82,17 @@ class RPCError(RuntimeError):
         self.code = code
 
 
+def is_loopback_host(host: str) -> bool:
+    """localhost, or a loopback IP literal (127.0.0.0/8, ::1). A name that merely starts with "127." is not."""
+    import ipaddress
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def check_rpc_url(url: str) -> str:
     """The RPC login travels in every request: refuse to send it in the clear to another machine. https, or http to this
     machine (or through an ssh tunnel that ends on it), only."""
@@ -90,7 +101,7 @@ def check_rpc_url(url: str) -> str:
     host = (parts.hostname or "").lower()
     if parts.scheme == "https":
         return url
-    if parts.scheme == "http" and (host == "localhost" or host == "::1" or host.startswith("127.")):
+    if parts.scheme == "http" and is_loopback_host(host):
         return url
     raise SystemExit("CORGI_RPC_URL %r would send the RPC password unencrypted to another host: use https, or tunnel to a local port" % url)
 
