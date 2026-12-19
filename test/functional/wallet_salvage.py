@@ -51,10 +51,21 @@ def pages_with(data, needle):
 
 
 def plaintext_key_records(path):
-    """How many plaintext "key" records (a compressed or an uncompressed public key after the type) the file holds."""
+    """How many live plaintext "key" records (a compressed or an uncompressed public key after the type) the file holds:
+    in an item of a leaf page (type 5), not in free space. Berkeley DB does not clear recycled cache pages when it makes
+    new ones, so bytes of an older file can sit in a new file's unused space; that is not something a salvage brings back."""
     with open(path, "rb") as f:
         data = f.read()
-    return data.count(b"\x03key\x21") + data.count(b"\x03key\x41")
+    count = 0
+    for needle in (b"\x03key\x21", b"\x03key\x41"):
+        i = data.find(needle)
+        while i >= 0:
+            page = i // PAGE
+            hf_offset = struct.unpack_from("<H", data, page * PAGE + 22)[0]
+            if data[page * PAGE + 25] == 5 and i - page * PAGE >= hf_offset:
+                count += 1
+            i = data.find(needle, i + 1)
+    return count
 
 
 class SalvageTest(CorgiTestFramework):
