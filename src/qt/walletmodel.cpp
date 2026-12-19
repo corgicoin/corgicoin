@@ -265,7 +265,10 @@ bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphr
     if(encrypted)
     {
         // Encrypt
-        return wallet->EncryptWallet(passphrase);
+        if (!wallet->EncryptWallet(passphrase))
+            return false;
+        AutoBackupWallet(*wallet, "encrypted");
+        return true;
     }
     else
     {
@@ -296,6 +299,8 @@ bool WalletModel::changePassphrase(const SecureString &oldPass, const SecureStri
         wallet->Lock(); // Make sure wallet is locked before attempting pass change
         retval = wallet->ChangeWalletPassphrase(oldPass, newPass);
     }
+    if (retval)
+        AutoBackupWallet(*wallet, "passphrase");
     return retval;
 }
 
@@ -379,6 +384,7 @@ bool WalletModel::setHDSeed(QString &mnemonic, QString &errorOut)
         return false;
     }
     wallet->NewKeyPool(); // new addresses come from the HD seed
+    AutoBackupWallet(*wallet, "seed");
     return true;
 }
 
