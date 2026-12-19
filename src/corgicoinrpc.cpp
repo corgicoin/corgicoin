@@ -5135,7 +5135,7 @@ void ThreadRPCServer2(void* parg)
             {
                 uiInterface.ThreadSafeMessageBox(strprintf(_("-rpcunixsocket %s: %s"), strSocket.c_str(), strError.c_str()),
                                      _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
                 return;
             }
         }
