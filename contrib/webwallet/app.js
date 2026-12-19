@@ -3,7 +3,7 @@
 // from being read by script that was injected into it.)
 import { openWallet, generateMnemonic, validateMnemonicWords, validateMnemonicChecksum, selfTest,
          deriveAddress, hash160 } from "./wallet.js";
-import { buildAndSign, fmt as fmtSats, COIN as COIN_BIG, verifiedValue, p2pkhScript } from "./tx.js";
+import { buildAndSign, fmt as fmtSats, COIN as COIN_BIG, verifiedValue, p2pkhScript, isImmature } from "./tx.js";
 
 const $ = (id) => document.getElementById(id);
 const COIN = 100000000;
@@ -138,7 +138,7 @@ $("lockBtn").onclick = () => { wallet = null; location.reload(); };
 async function loadUtxos() {
   let total = 0n;
   const raw = new Map();                         // txid -> hex, fetched once
-  let refused = 0;
+  let refused = 0, immature = 0;
   for (const a of wallet.accounts) {
     a.utxos = [];
     let list = [];
@@ -147,6 +147,7 @@ async function loadUtxos() {
     else if (ru.status !== 404) throw serverError(ru);   // a busy server is not "no coins"
     const script = p2pkhScript(await hash160(a.pubKey));
     for (const u of list) {
+      if (isImmature(u)) { immature++; continue; }          // the network would refuse the whole transaction
       if (!raw.has(u.txid)) {
         const r = await fetch("/api/rawtx/" + encodeURIComponent(u.txid));
         if (r.status === 404) { refused++; continue; }      // it listed a coin it cannot show
@@ -161,6 +162,7 @@ async function loadUtxos() {
     }
   }
   if (refused) $("sendMsg").textContent = `⚠ ${refused} coin(s) were left out because the server's description of them could not be verified.`;
+  else if (immature) $("sendMsg").textContent = `${immature} block reward(s) are too new to spend yet and were left out.`;
   return total;
 }
 
@@ -198,7 +200,7 @@ $("reviewBtn").onclick = async () => {
     });
     $("rvAmount").textContent = fmtSats(pending.amount) + " CORG";
     $("rvTo").textContent = toAddr;
-    $("rvFee").textContent = fmtSats(pending.fee) + " CORG";
+    $("rvFee").textContent = fmtSats(pending.fee) + " CORG" + (pending.dropped > 0n ? ` (includes ${fmtSats(pending.dropped)} of change too small to send back)` : "");
     $("rvChange").textContent = fmtSats(pending.change) + " CORG";
     $("rvInputs").textContent = pending.inputs;
     $("reviewBox").classList.remove("hidden");
