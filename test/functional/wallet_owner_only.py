@@ -64,11 +64,16 @@ class OwnerOnlyTest(CorgiTestFramework):
             wait_until(lambda: os.path.exists(cookie) and os.path.getsize(cookie) > 0, what="the cookie")
             self.check(cookie)
         finally:
-            with open(conf, "w") as f:
-                f.write(text)
-            subprocess.run([os.path.abspath(self.options.corgicoind), "-datadir=" + node.datadir, "-regtest", "-rpcport=%d" % node.rpc_port,
-                            "-rpcuser=", "stop"], capture_output=True, timeout=60)
-            process.wait(timeout=60)
+            # stopped while the configuration still names no login, so the client uses the cookie
+            subprocess.run([os.path.abspath(self.options.corgicoind), "-datadir=" + node.datadir, "-regtest",
+                            "-rpcport=%d" % node.rpc_port, "stop"], capture_output=True, timeout=60)
+            try:
+                process.wait(timeout=60)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                with open(conf, "w") as f:
+                    f.write(text)
 
 
 if __name__ == "__main__":
