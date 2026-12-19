@@ -35,6 +35,8 @@ class InitErrorTest(CorgiTestFramework):
             node.start(args)
         except AssertionFailed as e:
             assert "exited during startup" in str(e), str(e)
+            # a refused start is an error to whatever started the daemon (a service manager, a script): it used to exit 0
+            assert node.process.returncode not in (0, None), "a refused start exited with status %s" % node.process.returncode
         else:
             raise AssertionFailed("the node kept running with %r" % args)
         log = open(node.debug_log, errors="replace").read()

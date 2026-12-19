@@ -12,6 +12,7 @@
 #include "main.h"
 #include "compat_bdb.h"
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -31,7 +32,7 @@ class CTxIndex;
 class CWallet;
 class CWalletTx;
 
-extern unsigned int nWalletDBUpdated;
+extern std::atomic<unsigned int> nWalletDBUpdated;   // bumped by every wallet write (any thread), watched by the wallet flush thread
 
 void ThreadFlushWalletDB(void* parg);
 bool BackupWallet(const CWallet& wallet, const std::string& strDest);
@@ -428,6 +429,19 @@ public:
 };
 
 /** anchors.dat: the outbound peers this node had when it was last stopped, tried first at the next start */
+/** The memory pool across a restart (mempool.dat), for -persistmempool: each transaction with the time it was accepted, and the
+ *  prioritisetransaction deltas. */
+class CMempoolDB
+{
+private:
+    std::filesystem::path pathMempool;
+public:
+    typedef std::pair<std::vector<std::pair<CTransaction, int64> >, std::map<uint256, std::pair<double, int64> > > Contents;
+    CMempoolDB();
+    bool Write(const Contents& contents);
+    bool Read(Contents& contents);
+};
+
 class CAnchorDB
 {
 private:

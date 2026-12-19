@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <vector>
+#include "fileperm.h"     // (after the others: it brings windows.h)
 
 using namespace std;
 using namespace json_spirit;
@@ -94,6 +95,8 @@ bool DumpWalletToFile(CWallet* pwallet, const std::filesystem::path& path, bool 
         strError = "Cannot open wallet dump file";
         return false;
     }
+    if (!RestrictToOwner(pathTmp))        // before anything secret is written
+        LogPrintf("wallet dump: cannot limit %s to its owner; the folder's permissions apply\n", path.string().c_str());
     auto Abort = [&](const std::string& strWhy) {
         file.close();
         std::error_code ec;
@@ -104,7 +107,7 @@ bool DumpWalletToFile(CWallet* pwallet, const std::filesystem::path& path, bool 
 
     file << strprintf("# Wallet dump created by CorgiCoin %s\n", FormatFullVersion().c_str());
     file << strprintf("# * Created on %s\n", DateTimeStrFormat("%Y-%m-%dT%H:%M:%SZ", GetTime()).c_str());
-    file << strprintf("# * Best block at time of backup was %d (%s),\n", nBestHeight, hashBestChain.GetHex().c_str());
+    file << strprintf("# * Best block at time of backup was %d (%s),\n", nBestHeight.load(), hashBestChain.GetHex().c_str());
     if (pwallet->IsHDEnabled())
         file << strprintf("# * HD seed id %s. The recovery phrase is not in this file;\n"
                           "#   keys derived after this dump are only recoverable from the phrase.\n",
@@ -331,6 +334,29 @@ static bool BackupDecrypt(const std::string& strPass, const std::vector<unsigned
 
 static const char* BackupChainName() { return fRegTest ? "regtest" : fTestNet ? "test" : "main"; }
 
+void AutoBackupWallet(const CWallet& wallet, const std::string& strWhy)
+{
+    const std::string strDir = GetArg("-walletbackupdir", "");
+    if (strDir.empty() || !wallet.fFileBacked || !wallet.IsCrypted())
+        return;
+    std::filesystem::path dir(strDir);
+    if (!dir.is_absolute())
+        dir = std::filesystem::path(GetDataDir()) / dir;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string strStem = "wallet-" + DateTimeStrFormat("%Y%m%d-%H%M%S", GetTime()) + "-" + strWhy;
+    std::filesystem::path path = dir / (strStem + ".dat");
+    for (int n = 2; std::filesystem::exists(path, ec); n++)      // an earlier copy is never written over
+        path = dir / (strStem + strprintf("-%d.dat", n));
+    if (!BackupWallet(wallet, path.string()))
+    {
+        LogPrintf("-walletbackupdir: could not write %s (the change to the wallet stands)\n", path.string().c_str());
+        return;
+    }
+    RestrictToOwner(path);
+    LogPrintf("-walletbackupdir: wrote %s\n", path.string().c_str());
+}
+
 bool ExportEncryptedBackup(CWallet* pwallet, const std::filesystem::path& path, const std::string& strPass, std::string& strError)
 {
     if (pwallet->IsLocked()) {
@@ -459,6 +485,8 @@ bool ExportEncryptedBackup(CWallet* pwallet, const std::filesystem::path& path, 
             strError = "Cannot create the backup file";
             return false;
         }
+        if (!RestrictToOwner(pathTmp))
+            LogPrintf("encrypted export: cannot limit %s to its owner; the folder's permissions apply\n", path.string().c_str());
         file.write((const char*)vchFile.data(), (std::streamsize)vchFile.size());
         file.close();
         if (file.fail()) {
@@ -785,6 +813,7 @@ bool ImportEncryptedBackup(CWallet* pwallet, const std::filesystem::path& path, 
 
     // the balance and the cached amounts are worked out again, and the chain is searched (see FinishAndRescan)
     FinishAndRescan();
+    AutoBackupWallet(*pwallet, "import");
     return true;
 }
 
@@ -865,6 +894,8 @@ bool ImportWalletFromFile(CWallet* pwallet, const std::filesystem::path& path, i
         strError = "Error adding some keys to wallet";
         return false;
     }
+    if (nImported > 0)
+        AutoBackupWallet(*pwallet, "import");
     return true;
 }
 
@@ -907,5 +938,6 @@ bool ImportPrivateKey(CWallet* pwallet, const string& strSecret, const string& s
         return false;
     }
     RescanWallet(pwallet, nTimestamp);
+    AutoBackupWallet(*pwallet, "import");
     return true;
 }

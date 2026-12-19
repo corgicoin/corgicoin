@@ -18,6 +18,7 @@
 #include "logging.h"
 #include "auxpow.h"
 
+#include <atomic>
 #include <list>
 #include <memory>
 
@@ -36,13 +37,20 @@ constexpr unsigned int MAX_BLOCK_SIZE = 1000000;
 constexpr unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
 constexpr unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
 /** Relay policy, not consensus: the largest transaction and the most signature operations one transaction may have. */
+/** Unconfirmed transactions in one chain, the transaction itself included; enforced with -mempoolreplacement */
+constexpr unsigned int DEFAULT_ANCESTOR_LIMIT = 25;
+constexpr unsigned int DEFAULT_DESCENDANT_LIMIT = 25;
 constexpr unsigned int MAX_STANDARD_TX_SIZE = 100000;
 constexpr unsigned int MAX_STANDARD_TX_SIGOPS = MAX_BLOCK_SIGOPS/5;
 constexpr unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;
+/** Orphans kept for one connection, and checked when one parent arrives */
+constexpr unsigned int MAX_ORPHANS_PER_PEER = 100;
+constexpr unsigned int MAX_ORPHAN_CHILDREN_CHECKED = 100;
 // Orphan blocks (parent not yet known) are held in memory. Cap how many, and how many bytes in total.
 constexpr unsigned int MAX_ORPHAN_BLOCKS = 750;
 constexpr unsigned int MAX_ORPHAN_BLOCKS_BYTES = 32 * MAX_BLOCK_SIZE;
 constexpr unsigned int MAX_LOCATOR_SZ = 101;                    // hashes in a block locator from a peer (an honest one has about 30)
+constexpr int MAX_GETBLOCKS_BURST = 100;                           // getblocks answered at once for a peer; then one a second (the newest refused one waits for a token)
 constexpr int MAX_GETHEADERS_BURST = 100;                          // getheaders answered at once for a peer; then one a second
 constexpr int64 MIN_TX_FEE = 100000000;
 constexpr int64 MIN_RELAY_TX_FEE = MIN_TX_FEE;
@@ -65,7 +73,7 @@ extern CCriticalSection cs_main;
 extern std::map<uint256, CBlockIndex*> mapBlockIndex;
 extern uint256 hashGenesisBlock;
 extern CBlockIndex* pindexGenesisBlock;
-extern int nBestHeight;
+extern std::atomic<int> nBestHeight;   // written under cs_main, read by other threads too
 extern CBigNum bnBestChainWork;
 /** -minimumchainwork: a chain with less total work than this is never taken for the real, finished one (0: no floor). */
 extern CBigNum bnMinimumChainWork;
@@ -73,7 +81,19 @@ static const char* const MAINNET_MINIMUM_CHAIN_WORK = "29990c451eb92";   // tota
 extern CBigNum bnBestInvalidWork;
 extern std::set<uint256> setInvalidatedBlocks;
 extern uint256 hashBestChain;
-extern CBlockIndex* pindexBest;
+/** A pointer that is changed under cs_main and may be read by other threads without it. It converts to and from a plain pointer. */
+template<typename T>
+class AtomicPtr
+{
+    std::atomic<T*> p;
+public:
+    AtomicPtr(T* v = nullptr) : p(v) {}
+    AtomicPtr(const AtomicPtr& o) : p(o.p.load()) {}
+    AtomicPtr& operator=(T* v) { p.store(v); return *this; }
+    operator T*() const { return p.load(); }
+    T* operator->() const { return p.load(); }
+};
+extern AtomicPtr<CBlockIndex> pindexBest;
 extern unsigned int nTransactionsUpdated;
 extern uint64 nLastBlockTx;
 extern uint64 nLastBlockSize;
@@ -118,6 +138,8 @@ bool HeadersFirstWith(const CNode* pnode);
  *  that same entry becomes its block index entry, so every block is held once, not once as a header and once as a block, and every
  *  pointer to the header (the header chain, a peer's best known block, the entries above it) is still the block's. */
 CBlockIndex* HeadersTakeIndexFor(const uint256& hash);
+// Puts back an entry that HeadersTakeIndexFor gave out, when the block could not be stored after all
+void HeadersGiveBackIndex(CBlockIndex* pindex, const uint256& hash);
 /** How many headers are held that are not (yet) blocks. */
 size_t HeaderOnlyCount();
 bool HaveHeaderFor(const uint256& hash);
@@ -145,7 +167,11 @@ void PrintBlockTree();
 bool ProcessMessages(CNode* pfrom);
 bool SendMessages(CNode* pto, bool fSendTrickle);
 bool LoadExternalBlockFile(FILE* fileIn);
+/** -persistmempool: reads mempool.dat into the pool at start, and writes it at shutdown (only once it has been read) */
+void LoadMempool();
+void DumpMempool();
 void GenerateBitcoins(bool fGenerate, CWallet* pwallet);
+extern std::atomic<bool> fGenerateBitcoins;     // the built-in miner is on (written by setgenerate, read by the miner threads)
 CBlock* CreateNewBlock(CReserveKey& reservekey);
 void IncrementExtraNonce(CBlock* pblock, CBlockIndex* pindexPrev, unsigned int& nExtraNonce);
 void FormatHashBuffers(CBlock* pblock, char* pmidstate, char* pdata, char* phash1);
@@ -734,7 +760,10 @@ public:
                        const CBlockIndex* pindexBlock, bool fBlock, bool fMiner, bool fStrictPayToScriptHash=true);
     bool ClientConnectInputs();
     bool CheckTransaction() const;
-    bool AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs=true, bool* pfMissingInputs=nullptr, CTxAcceptCheck* pcheck=nullptr);
+    // fNoFeeChecks: skip the minimum relay fee and the free-transaction rate limit (only for the transactions of blocks a
+    // reorganisation disconnects, which a miner already took: the input checks still apply)
+    bool AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs=true, bool* pfMissingInputs=nullptr, CTxAcceptCheck* pcheck=nullptr,
+                            bool fNoFeeChecks=false);
 
 protected:
     const CTxOut& GetOutputFor(const CTxIn& input, const MapPrevTx& inputs) const;
@@ -1086,10 +1115,14 @@ public:
         nBlockPosRet = fileOutPos;
         fileout << *this;
 
-        // Flush stdio buffers and commit to disk before returning
-        fflush(fileout);
-        if (!IsInitialBlockDownload() || (nBestHeight+1) % 500 == 0)
-            FileCommit(fileout);
+        // Flush stdio buffers and commit to disk before returning, every block, also during the initial download: the caller
+        // writes the block index entry next, and with DB_TXN_WRITE_NOSYNC a committed index change can reach the disk at any
+        // time, so the block it points to has to be there first
+        // (a full disk shows here, not in the writes above, which only fill the stdio buffer)
+        if (fflush(fileout) != 0 || ferror(fileout))
+            return LogError("CBlock::WriteToDisk() : the block could not be written to blk%04u.dat", nFileRet);
+        if (!FileCommit(fileout))
+            return LogError("CBlock::WriteToDisk() : the block file blk%04u.dat could not be synced to disk", nFileRet);
 
         return true;
     }
@@ -1420,6 +1453,8 @@ public:
     {
         vHave = vHaveIn;
     }
+
+    const std::vector<uint256>& GetHave() const { return vHave; }
 
     IMPLEMENT_SERIALIZE
     (
@@ -1802,7 +1837,7 @@ public:
     void RemoveConflicts(const CTransaction& tx);       // the pool transactions that spend a coin tx (in a block) spends, and what is built on them
 
     bool accept(CTxDB& txdb, CTransaction &tx,
-                bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck = nullptr);
+                bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck = nullptr, bool fNoFeeChecks = false);
     bool addUnchecked(const uint256& hash, CTransaction &tx);
     bool remove(CTransaction &tx);
     void queryHashes(std::vector<uint256>& vtxid);

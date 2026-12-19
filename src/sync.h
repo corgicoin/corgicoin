@@ -9,6 +9,7 @@
 #ifndef BITCOIN_SYNC_H
 #define BITCOIN_SYNC_H
 
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 
@@ -161,7 +162,7 @@ class CSemaphoreGrant
 {
 private:
     CSemaphore *sem;
-    bool fHaveGrant;
+    std::atomic<bool> fHaveGrant;
 
 public:
     void Acquire() {
@@ -181,13 +182,13 @@ public:
     bool TryAcquire() {
         if (!fHaveGrant && sem->try_wait())
             fHaveGrant = true;
-        return fHaveGrant;
+        return fHaveGrant.load();
     }
 
     void MoveTo(CSemaphoreGrant &grant) {
         grant.Release();
         grant.sem = sem;
-        grant.fHaveGrant = fHaveGrant;
+        grant.fHaveGrant = fHaveGrant.load();
         sem = nullptr;
         fHaveGrant = false;
     }

@@ -10,6 +10,7 @@
 #include "wallet.h"
 #include "db.h"
 #include "walletdb.h"
+#include "walletdump.h"
 #include "net.h"
 #include "init.h"
 #include "bip39.h"
@@ -33,6 +34,8 @@
 #include <memory>
 #include <list>
 #include <set>
+#include <sstream>
+#include <chrono>
 #include <cerrno>
 #include <fcntl.h>
 #ifndef WIN32
@@ -42,6 +45,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #endif
+#include "fileperm.h"     // (after the others: it brings windows.h)
 
 using namespace std;
 using namespace boost;
@@ -90,8 +94,66 @@ bool AddRPCAuth(const std::string& str)
     return true;
 }
 void ClearRPCAuth() { vRPCAuth.clear(); }
+
+// -rpcwhitelist=<user>:<method>,<method>...: the only methods that user may call. A user that no line names may call them all.
+// Read before the server takes connections, not changed after.
+static std::map<std::string, std::set<std::string> > mapRPCWhitelist;
+
+static bool AddRPCWhitelist(const std::string& str)
+{
+    const size_t nColon = str.find(':');
+    if (nColon == std::string::npos || nColon == 0)
+        return false;
+    std::set<std::string>& setAllowed = mapRPCWhitelist[str.substr(0, nColon)];    // lines for one user add up
+    std::stringstream ss(str.substr(nColon + 1));
+    std::string strMethod;
+    while (std::getline(ss, strMethod, ','))
+        if (!TrimString(strMethod).empty())
+            setAllowed.insert(TrimString(strMethod));
+    return true;
+}
+
+// the user name of a request that HTTPAuthorized accepted
+static std::string HTTPUser(map<string, string>& mapHeaders)
+{
+    const std::string strUserPass = DecodeBase64(TrimString(mapHeaders["authorization"].substr(6)));
+    return strUserPass.substr(0, strUserPass.find(':'));
+}
+
+// -rpcratelimit=<n>: each login may make <n> calls a second, with bursts of twice that. 0 (the default): no limit.
+static CCriticalSection cs_rpcRate;
+static std::map<std::string, std::pair<double, std::chrono::steady_clock::time_point> > mapRPCRate; // login -> (calls left, counted at)
+
+static void CheckRPCRate(const std::string& strUser, const std::string& strMethod)
+{
+    const int64_t nPerSecond = GetArg("-rpcratelimit", 0);
+    if (nPerSecond <= 0 || strMethod == "stop")     // the operator can always stop the node
+        return;
+    const double dBurst = 2.0 * nPerSecond;
+    const auto now = std::chrono::steady_clock::now();
+    LOCK(cs_rpcRate);
+    const auto ins = mapRPCRate.emplace(strUser, std::make_pair(dBurst, now));
+    auto& bucket = ins.first->second;
+    bucket.first = std::min(dBurst, bucket.first + std::chrono::duration<double>(now - bucket.second).count() * nPerSecond);
+    bucket.second = now;
+    if (bucket.first < 1)
+        throw JSONRPCError(-32005, strprintf("Too many calls: this login is limited to %" PRI64d " a second", (int64)nPerSecond));
+    bucket.first -= 1;
+}
+
+static void CheckRPCAllowed(const std::string& strUser, const std::string& strMethod)
+{
+    CheckRPCRate(strUser, strMethod);
+    const auto it = mapRPCWhitelist.find(strUser);
+    if (it != mapRPCWhitelist.end() && !it->second.count(strMethod))
+    {
+        LogPrintf("ThreadRPCServer: -rpcwhitelist refused %s a method it may not call\n", strUser.c_str());
+        throw JSONRPCError(-32601, "Method not allowed for this user");
+    }
+}
 static std::string strRPCCookieFile;   // set while the server authenticates with a cookie
 static CCriticalSection cs_rpcCookie;   // guards strRPCCookieFile: the RPC thread sets it, the shutdown thread clears it
+static std::string strRPCSocketFile;   // set once the server has made the -rpcunixsocket socket, so only its own is removed (same lock)
 
 // Cookie authentication: with no -rpcuser and no -rpcpassword the server makes a random password, writes it to
 // <datadir>/.cookie (readable by its owner only) and removes the file at shutdown. The command line client reads it.
@@ -123,6 +185,8 @@ static bool GenerateAuthCookie(std::string& strUserPassRet)
         return false;
 #else
     std::ofstream file(path.string().c_str(), std::ios::out | std::ios::trunc | std::ios::binary);
+    if (file && !RestrictToOwner(path))
+        LogPrintf("Cannot limit %s to its owner; the folder's permissions apply\n", path.string().c_str());
     file << strUserPassRet;
     file.close();
     if (!file)
@@ -145,7 +209,18 @@ static void DeleteAuthCookie()
     strRPCCookieFile.clear();
 }
 
-void DeleteRPCCookie() { DeleteAuthCookie(); }
+void DeleteRPCCookie()
+{
+    DeleteAuthCookie();
+    // and the socket: removed by the shutdown thread like the cookie, as the listener thread may not get that far
+    LOCK(cs_rpcCookie);
+    if (!strRPCSocketFile.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove(strRPCSocketFile, ec);
+        strRPCSocketFile.clear();
+    }
+}
 
 static bool ReadAuthCookie(std::string& strUserPassRet)
 {
@@ -206,7 +281,7 @@ static void RPCAuthFailed(const std::string& strAddr)
     e.first++;
 }
 
-static int64 nWalletUnlockTime;
+static std::atomic<int64> nWalletUnlockTime;
 static CCriticalSection cs_nWalletUnlockTime;
 
 // Default JSON-RPC port. Regtest gets its own so a regtest node can run next
@@ -240,6 +315,7 @@ extern Value clearbanned(const Array& params, bool fHelp);
 extern Value addnode(const Array& params, bool fHelp);
 extern Value getaddednodeinfo(const Array& params, bool fHelp);
 extern Value getnodeaddresses(const Array& params, bool fHelp);
+extern Value getmempoolentry(const Array& params, bool fHelp);
 extern Value getmempoolinfo(const Array& params, bool fHelp);
 extern Value verifychain(const Array& params, bool fHelp);
 extern Value invalidateblock(const Array& params, bool fHelp);
@@ -540,7 +616,7 @@ Value getblockcount(const Array& params, bool fHelp)
             "getblockcount\n"
             "Returns the number of blocks in the longest block chain.");
 
-    return nBestHeight;
+    return nBestHeight.load();
 }
 
 
@@ -745,6 +821,9 @@ Value getinfo(const Array& params, bool fHelp)
 }
 
 
+// Merged-mining work since start-up, for getmininginfo (under cs_main, as the calls that change them are)
+static uint64_t nAuxWorkBuilt = 0, nAuxWorkReused = 0, nAuxSubmitted = 0, nAuxAccepted = 0, nAuxStale = 0;
+
 Value getmininginfo(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() != 0)
@@ -758,12 +837,18 @@ Value getmininginfo(const Array& params, bool fHelp)
     obj.emplace_back("currentblocktx",(uint64_t)nLastBlockTx);
     obj.emplace_back("difficulty",    static_cast<double>(GetDifficulty()));
     obj.emplace_back("errors",        GetWarnings("statusbar"));
-    extern bool fGenerateBitcoins;
-    obj.emplace_back("generate",      fGenerateBitcoins);
+    obj.emplace_back("generate",      fGenerateBitcoins.load());
     obj.emplace_back("genproclimit",  static_cast<int>(GetArg("-genproclimit", -1)));
     obj.emplace_back("hashespersec",  gethashespersec(params, false));
     obj.emplace_back("networkhashps", getnetworkhashps(params, false));
     obj.emplace_back("pooledtx",      (uint64_t)mempool.size());
+    Object aux;
+    aux.emplace_back("built", nAuxWorkBuilt);          // blocks made for createauxblock/getauxblock
+    aux.emplace_back("reused", nAuxWorkReused);        // calls answered with work already made
+    aux.emplace_back("submitted", nAuxSubmitted);
+    aux.emplace_back("accepted", nAuxAccepted);
+    aux.emplace_back("stale", nAuxStale);              // submissions for work no longer held
+    obj.emplace_back("auxwork", aux);
     obj.emplace_back("testnet",       fTestNet);
     return obj;
 }
@@ -1035,6 +1120,8 @@ Value burncoin(const Array& params, bool fHelp)
 
     // Data to embed (hex string)
     string strData = params[1].get_str();
+    if (!IsHex(strData))
+        throw JSONRPCError(-8, "Data must be a hex string");
     vector<unsigned char> vData = ParseHex(strData);
     if (vData.empty() || vData.size() > 80)
         throw JSONRPCError(-3, "Data must be 1-80 bytes (as hex string, so 2-160 hex chars)");
@@ -1151,6 +1238,8 @@ Value decodeburn(const Array& params, bool fHelp)
             "Returns an error if the script is not a valid bridge burn.");
 
     string strHex = params[0].get_str();
+    if (!IsHex(strHex))
+        throw JSONRPCError(-8, "The script must be a hex string");
     vector<unsigned char> vScript = ParseHex(strHex);
     CScript script(vScript.begin(), vScript.end());
 
@@ -2103,12 +2192,14 @@ Value backupwallet(const Array& params, bool fHelp)
     if (fHelp || params.size() != 1)
         throw runtime_error(
             "backupwallet <destination>\n"
-            "Safely copies wallet.dat to destination, which can be a directory or a path with filename.");
+            "Safely copies the wallet file (wallet.dat, or the -wallet file) to destination, which can be a directory or a path with filename.");
 
     string strDest = params[0].get_str();
     // the result was ignored, so a backup that failed (no such directory, disk full) was reported as done
     if (!BackupWallet(*pwalletMain, strDest))
         throw JSONRPCError(-4, "Error: Wallet backup failed (see debug.log)");
+    if (!RestrictBackupToOwner(strDest, pwalletMain->strWalletFile))
+        LogPrintf("backupwallet: cannot limit the copy in %s to its owner; the folder's permissions apply\n", strDest.c_str());
 
     return Value::null;
 }
@@ -2160,55 +2251,31 @@ void ThreadCleanWalletPassphrase(void* parg)
     // Make this thread recognisable as the wallet relocking thread
     RenameThread("corgicoin-lock-wa");
 
-    std::unique_ptr<int64> pnSleepTime(static_cast<int64*>(parg));
-    // Large timeouts must not overflow the millisecond arithmetic (walletpassphrase also clamps them)
-    int64 nMyWakeTime = GetTimeMillis() + *pnSleepTime * 1000;
-    bool fLockWallet = false;
-
-    ENTER_CRITICAL_SECTION(cs_nWalletUnlockTime);
-
-    if (nWalletUnlockTime == 0)
+    // The unlock time is set by walletpassphrase itself, under cs_wallet; this thread only waits for it to pass
+    for (;;)
     {
-        nWalletUnlockTime = nMyWakeTime;
-
-        do
+        int64 nToSleep;
         {
-            if (nWalletUnlockTime==0)
-                break;
-            int64 nToSleep = nWalletUnlockTime - GetTimeMillis();
-            if (nToSleep <= 0)
-                break;
-
-            LEAVE_CRITICAL_SECTION(cs_nWalletUnlockTime);
+            LOCK(cs_nWalletUnlockTime);
+            if (nWalletUnlockTime == 0)
+                return;                 // walletlock was called
+            nToSleep = nWalletUnlockTime - GetTimeMillis();
+        }
+        if (fShutdown)
+            return;                     // the wallet is about to be freed: nothing to lock
+        if (nToSleep > 0)
+        {
             // in short steps, so that a shutdown is not held up for the rest of the unlock time
             Sleep(std::min<int64>(nToSleep, 250));
-            ENTER_CRITICAL_SECTION(cs_nWalletUnlockTime);
-            if (fShutdown)
-            {
-                LEAVE_CRITICAL_SECTION(cs_nWalletUnlockTime);
-                return;     // the wallet is about to be freed: nothing to lock
-            }
-
-        } while(1);
-
-        if (nWalletUnlockTime)
-        {
-            nWalletUnlockTime = 0;
-            fLockWallet = true;
+            continue;
         }
-    }
-    else
-    {
-        if (nWalletUnlockTime < nMyWakeTime)
-            nWalletUnlockTime = nMyWakeTime;
-    }
 
-    LEAVE_CRITICAL_SECTION(cs_nWalletUnlockTime);
-
-    // Lock outside cs_nWalletUnlockTime: Lock() waits for cs_wallet, and the RPC dispatcher takes cs_wallet before it
-    // takes cs_nWalletUnlockTime (walletlock, walletpassphrase), so the other order could deadlock
-    if (fLockWallet)
-    {
+        // The time is up. Take cs_wallet first (the order the RPC dispatcher takes them in: Lock() waits for it too) and
+        // look at the time again under it: a walletpassphrase that ran since has extended it, and must not be locked at once
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+        if (nWalletUnlockTime == 0 || nWalletUnlockTime > GetTimeMillis())
+            continue;
+        nWalletUnlockTime = 0;
         try
         {
             pwalletMain->Lock();
@@ -2217,6 +2284,7 @@ void ThreadCleanWalletPassphrase(void* parg)
         {
             LogPrintf("ThreadCleanWalletPassphrase() : %s\n", e.what());
         }
+        return;
     }
 }
 
@@ -2225,7 +2293,8 @@ Value walletpassphrase(const Array& params, bool fHelp)
     if (pwalletMain->IsCrypted() && (fHelp || params.size() != 2))
         throw runtime_error(
             "walletpassphrase <passphrase> <timeout>\n"
-            "Stores the wallet decryption key in memory for <timeout> seconds.");
+            "Stores the wallet decryption key in memory for <timeout> seconds.\n"
+            "A call on an unlocked wallet extends the time and never shortens it; walletlock locks at once.");
     if (fHelp)
         return true;
     if (!pwalletMain->IsCrypted())
@@ -2248,10 +2317,22 @@ Value walletpassphrase(const Array& params, bool fHelp)
     // Alternately, find a way to make params[0] mlock()'d to begin with.
     strWalletPass = params[0].get_str().c_str();
 
+    // The unlock and the new end time are set together under cs_wallet, which the relock thread takes before it looks at the
+    // time: a relock that was just due cannot slip in between and lock the wallet that this call has unlocked
+    bool fStartWaiter = false;
     if (strWalletPass.length() > 0)
     {
+        LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
         if (!pwalletMain->Unlock(strWalletPass))
             throw JSONRPCError(-14, "Error: The wallet passphrase entered was incorrect.");
+        const int64 nWakeTime = GetTimeMillis() + nSleepSeconds * 1000;
+        if (nWalletUnlockTime == 0)
+        {
+            nWalletUnlockTime = nWakeTime;
+            fStartWaiter = true;
+        }
+        else if (nWalletUnlockTime < nWakeTime)
+            nWalletUnlockTime = nWakeTime;      // a later call only ever extends the unlock; walletlock ends it
     }
     else
         throw runtime_error(
@@ -2261,12 +2342,18 @@ Value walletpassphrase(const Array& params, bool fHelp)
     nWalletThreadsRunning++;
     if (!CreateThread(ThreadTopUpKeyPool, nullptr))
         nWalletThreadsRunning--;
-    int64* pnSleepTime = new int64(nSleepSeconds);
-    nWalletThreadsRunning++;
-    if (!CreateThread(ThreadCleanWalletPassphrase, pnSleepTime))
+    if (fStartWaiter)
     {
-        nWalletThreadsRunning--;
-        delete pnSleepTime;
+        nWalletThreadsRunning++;
+        if (!CreateThread(ThreadCleanWalletPassphrase, nullptr))
+        {
+            // nothing would ever relock it
+            nWalletThreadsRunning--;
+            LOCK2(pwalletMain->cs_wallet, cs_nWalletUnlockTime);
+            nWalletUnlockTime = 0;
+            pwalletMain->Lock();
+            throw JSONRPCError(-4, "Error: could not start the thread that relocks the wallet; the wallet was locked again");
+        }
     }
 
     return Value::null;
@@ -2302,6 +2389,7 @@ Value walletpassphrasechange(const Array& params, bool fHelp)
     if (!pwalletMain->ChangeWalletPassphrase(strOldWalletPass, strNewWalletPass))
         throw JSONRPCError(-14, "Error: The wallet passphrase entered was incorrect.");
 
+    AutoBackupWallet(*pwalletMain, "passphrase");
     return Value::null;
 }
 
@@ -2351,13 +2439,23 @@ Value encryptwallet(const Array& params, bool fHelp)
             "encryptwallet <passphrase>\n"
             "Encrypts the wallet with <passphrase>.");
 
-    if (!pwalletMain->EncryptWallet(strWalletPass))
+    bool fRewritten = true;
+    if (!pwalletMain->EncryptWallet(strWalletPass, &fRewritten))
         throw JSONRPCError(-16, "Error: Failed to encrypt the wallet.");
 
     // BDB seems to have a bad habit of writing old data into
     // slack space in .dat files; that is bad if the old data is
-    // unencrypted private keys.  So:
+    // unencrypted private keys.  So the file is rewritten, and a -walletbackupdir copy is made only when that worked: a
+    // copy of a file that was not rewritten could carry the old unencrypted keys in its free space.
+    if (fRewritten)
+        AutoBackupWallet(*pwalletMain, "encrypted");
+    else
+        LogPrintf("encryptwallet: no -walletbackupdir copy, the wallet file could not be rewritten\n");
     StartShutdown();
+    if (!fRewritten)
+        return "wallet encrypted; CorgiCoin server stopping, restart to run with encrypted wallet. WARNING: the wallet file could not be "
+               "rewritten after encryption (see debug.log), so it may still hold your old unencrypted keys in free space, and so may "
+               "any copy of wallet.dat made before. After restarting, send your coins to a new address, and destroy the old copies.";
     return "wallet encrypted; CorgiCoin server stopping, restart to run with encrypted wallet";
 }
 
@@ -2443,6 +2541,9 @@ Value validateaddress(const Array& params, bool fHelp)
     return ret;
 }
 
+// Entries kept for the work handed out by getwork and getworkex: one for every call until the tip moves, so they are bounded
+static const size_t MAX_WORK_ENTRIES = 100000;
+
 Value getworkex(const Array& params, bool fHelp)
 {
 	LogPrintf(">>> In getworkex ....\n");
@@ -2475,22 +2576,23 @@ Value getworkex(const Array& params, bool fHelp)
         if (pindexPrev != pindexBest ||
             (nTransactionsUpdated != nTransactionsUpdatedLast && GetTime() - nStart > 60))
         {
+            // Create the new block first: when that fails the statics below still describe the old block, which is still there.
+            // (They used to be moved on and the old blocks deleted before this, so a failure left a dangling pointer for the next call.)
+            CBlock* pnew = CreateNewBlock(reservekey);
+            if (!pnew)
+                throw JSONRPCError(-7, "Out of memory");
             if (pindexPrev != pindexBest)
             {
                 // Deallocate old blocks since they're obsolete now
                 mapNewBlock.clear();
-                for (CBlock* pblock : vNewBlock)
-                    delete pblock;
+                for (CBlock* pold : vNewBlock)
+                    delete pold;
                 vNewBlock.clear();
             }
             nTransactionsUpdatedLast = nTransactionsUpdated;
             pindexPrev = pindexBest;
             nStart = GetTime();
-
-            // Create new block
-            pblock = CreateNewBlock(reservekey);
-            if (!pblock)
-                throw JSONRPCError(-7, "Out of memory");
+            pblock = pnew;
             vNewBlock.push_back(pblock);
         }
 
@@ -2503,6 +2605,8 @@ Value getworkex(const Array& params, bool fHelp)
         IncrementExtraNonce(pblock, pindexPrev, nExtraNonce);
 
         // Save
+        if (mapNewBlock.size() >= MAX_WORK_ENTRIES)
+            mapNewBlock.clear();            // work given out so long ago is stale anyway; the blocks themselves are kept in vNewBlock
         mapNewBlock[pblock->hashMerkleRoot] = {pblock, pblock->vtx[0].vin[0].scriptSig};
 
         // Prebuild hash buffers
@@ -2539,7 +2643,9 @@ Value getworkex(const Array& params, bool fHelp)
     }
     else
     {
-        // Parse parameters
+        // Parse parameters. An empty coinbase is allowed: it means the stored one (IsHex("") is false)
+        if (!IsHex(params[0].get_str()) || (params.size() == 2 && !params[1].get_str().empty() && !IsHex(params[1].get_str())))
+            throw JSONRPCError(-8, "Invalid parameter: hex strings expected");
         vector<unsigned char> vchData = ParseHex(params[0].get_str());
         vector<unsigned char> coinbase;
 
@@ -2630,22 +2736,23 @@ Value getwork(const Array& params, bool fHelp)
         if (pindexPrev != pindexBest ||
             (nTransactionsUpdated != nTransactionsUpdatedLast && GetTime() - nStart > 60))
         {
+            // Create the new block first: when that fails the statics below still describe the old block, which is still there.
+            // (They used to be moved on and the old blocks deleted before this, so a failure left a dangling pointer for the next call.)
+            CBlock* pnew = CreateNewBlock(reservekey);
+            if (!pnew)
+                throw JSONRPCError(-7, "Out of memory");
             if (pindexPrev != pindexBest)
             {
                 // Deallocate old blocks since they're obsolete now
                 mapNewBlock.clear();
-                for (CBlock* pblock : vNewBlock)
-                    delete pblock;
+                for (CBlock* pold : vNewBlock)
+                    delete pold;
                 vNewBlock.clear();
             }
             nTransactionsUpdatedLast = nTransactionsUpdated;
             pindexPrev = pindexBest;
             nStart = GetTime();
-
-            // Create new block
-            pblock = CreateNewBlock(reservekey);
-            if (!pblock)
-                throw JSONRPCError(-7, "Out of memory");
+            pblock = pnew;
             vNewBlock.push_back(pblock);
         }
 
@@ -2658,6 +2765,8 @@ Value getwork(const Array& params, bool fHelp)
         IncrementExtraNonce(pblock, pindexPrev, nExtraNonce);
 
         // Save
+        if (mapNewBlock.size() >= MAX_WORK_ENTRIES)
+            mapNewBlock.clear();            // work given out so long ago is stale anyway; the blocks themselves are kept in vNewBlock
         mapNewBlock[pblock->hashMerkleRoot] = {pblock, pblock->vtx[0].vin[0].scriptSig};
 
         // Prebuild hash buffers
@@ -2679,6 +2788,8 @@ Value getwork(const Array& params, bool fHelp)
     else
     {
         // Parse parameters
+        if (!IsHex(params[0].get_str()))
+            throw JSONRPCError(-8, "Invalid parameter: a hex string expected");
         vector<unsigned char> vchData = ParseHex(params[0].get_str());
         if (vchData.size() != 128)
             throw JSONRPCError(-8, "Invalid parameter");
@@ -2703,6 +2814,30 @@ Value getwork(const Array& params, bool fHelp)
 }
 
 
+// Why ProcessBlock refused a block, in BIP 22's words. It only says yes or no, so the common faults are looked for again;
+// anything else is "rejected".
+static std::string BlockRejectReason(CBlock& block)
+{
+    if (!CheckAuxProofOfWork(block, block.nBits))
+        return "high-hash";
+    if (block.vtx.empty() || !block.vtx[0].IsCoinBase())
+        return "bad-cb-missing";
+    if (block.hashMerkleRoot != block.BuildMerkleTree())
+        return "bad-txnmrklroot";
+    auto mi = mapBlockIndex.find(block.hashPrevBlock);
+    if (mi != mapBlockIndex.end())
+    {
+        const CBlockIndex* pindexPrev = mi->second;
+        if (block.nBits != GetNextWorkRequiredForHeader(pindexPrev, &block))
+            return "bad-diffbits";
+        if (block.GetBlockTime() <= pindexPrev->GetMedianTimePast())
+            return "time-too-old";
+    }
+    if (block.GetBlockTime() > GetAdjustedTime() + 2 * 60 * 60)
+        return "time-too-new";
+    return "rejected";
+}
+
 Value getblocktemplate(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() > 1)
@@ -2724,7 +2859,9 @@ Value getblocktemplate(const Array& params, bool fHelp)
             "  \"sizelimit\" : limit of block size\n"
             "  \"bits\" : compressed target of next block\n"
             "  \"height\" : height of the next block\n"
-            "If [params] does contain a \"data\" key, tries to solve the block and returns null if it was successful (and \"rejected\" if not)\n"
+            "If [params] does contain a \"data\" key, tries to solve the block and returns null if it was successful (and why not otherwise)\n"
+            "Long poll (BIP 22): with {\"longpollid\": <the one of the last template>} the call returns once there is a new best block,\n"
+            "or after a minute when the memory pool has changed, or after ten minutes.\n"
             "See https://en.bitcoin.it/wiki/BIP_0022 for full specification.");
 
     Object oparam;
@@ -2765,16 +2902,16 @@ Value getblocktemplate(const Array& params, bool fHelp)
         if (pindexPrev != pindexBest ||
             (nTransactionsUpdated != nTransactionsUpdatedLast && GetTime() - nStart > 5))
         {
+            // Create the new block first: a failure used to leave the old one deleted and the pointer null, so the next call
+            // (which finds the tip unchanged and keeps the block) dereferenced it
+            CBlock* pnew = CreateNewBlock(reservekey);
+            if (!pnew)
+                throw JSONRPCError(-7, "Out of memory");
+            delete pblock;
+            pblock = pnew;
             nTransactionsUpdatedLast = nTransactionsUpdated;
             pindexPrev = pindexBest;
             nStart = GetTime();
-
-            // Create new block
-            if(pblock)
-                delete pblock;
-            pblock = CreateNewBlock(reservekey);
-            if (!pblock)
-                throw JSONRPCError(-7, "Out of memory");
         }
 
         // Update nTime
@@ -2784,6 +2921,10 @@ Value getblocktemplate(const Array& params, bool fHelp)
         Array transactions;
         map<uint256, int64_t> setTxIndex;
         int i = 0;
+        // The earliest time a miner may stamp the block with. A transaction with a time-based nLockTime and a non-final input is
+        // in the template because it is final at the template's time; a miner that moves the time back (it is mutable) to below
+        // its locktime would make the block invalid, so mintime may not be lower than the locktime plus one.
+        int64_t nMinTime = (int64_t)pindexPrev->GetMedianTimePast() + 1;
         CTxDB txdb("r");
         for (CTransaction& tx : pblock->vtx)
         {
@@ -2792,6 +2933,16 @@ Value getblocktemplate(const Array& params, bool fHelp)
 
             if (tx.IsCoinBase())
                 continue;
+
+            if (tx.nLockTime >= (unsigned int)LOCKTIME_THRESHOLD)
+            {
+                bool fAllFinal = true;
+                for (const CTxIn& txin : tx.vin)
+                    if (!txin.IsFinal())
+                        fAllFinal = false;
+                if (!fAllFinal)
+                    nMinTime = std::max<int64_t>(nMinTime, (int64_t)tx.nLockTime + 1);
+            }
 
             Object entry;
 
@@ -2844,7 +2995,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
         result.emplace_back("coinbaseaux", aux);
         result.emplace_back("coinbasevalue", (int64_t)pblock->vtx[0].vout[0].nValue);
         result.emplace_back("target", hashTarget.GetHex());
-        result.emplace_back("mintime", (int64_t)pindexPrev->GetMedianTimePast()+1);
+        result.emplace_back("mintime", nMinTime);
         result.emplace_back("mutable", aMutable);
         result.emplace_back("noncerange", "00000000ffffffff");
         result.emplace_back("sigoplimit", (int64_t)MAX_BLOCK_SIGOPS);
@@ -2852,6 +3003,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
         result.emplace_back("curtime", (int64_t)pblock->nTime);
         result.emplace_back("bits", HexBits(pblock->nBits));
         result.emplace_back("height", (int64_t)(pindexPrev->nHeight+1));
+        result.emplace_back("longpollid", pindexPrev->GetBlockHash().GetHex() + strprintf("%u", nTransactionsUpdatedLast));
 
         return result;
     }
@@ -2876,9 +3028,9 @@ Value getblocktemplate(const Array& params, bool fHelp)
         if (mapBlockIndex.count(pblock.GetHash()))
             return "duplicate";
 
-        bool fAccepted = ProcessBlock(nullptr, &pblock);
-
-        return fAccepted ? Value::null : "rejected";
+        if (ProcessBlock(nullptr, &pblock))
+            return Value::null;
+        return BlockRejectReason(pblock);
     }
 
     throw JSONRPCError(-8, "Invalid mode");
@@ -2892,7 +3044,8 @@ Value submitblock(const Array& params, bool fHelp)
             "Attempts to submit a new block to the network. <hexdata> is the serialized block, hex-encoded\n"
             "(with its AuxPoW proof after the header, for a merged-mined block). The second argument is\n"
             "accepted and ignored, for compatibility with BIP 22 callers.\n"
-            "Returns null if the block was accepted, \"duplicate\" if it is already known, or \"rejected\".");
+            "Returns null if the block was accepted, \"duplicate\" if it is already known, or why it was not (BIP 22:\n"
+            "\"high-hash\", \"bad-txnmrklroot\", \"bad-diffbits\", \"time-too-old\", \"time-too-new\", ... or \"rejected\").");
 
     RPCTypeCheck(params, {str_type, obj_type});
 
@@ -2913,7 +3066,9 @@ Value submitblock(const Array& params, bool fHelp)
     if (mapBlockIndex.count(block.GetHash()))
         return "duplicate";
 
-    return ProcessBlock(nullptr, &block) ? Value::null : Value("rejected");
+    if (ProcessBlock(nullptr, &block))
+        return Value::null;
+    return BlockRejectReason(block);
 }
 
 // Pending aux blocks handed out by createauxblock/getauxblock, keyed by block
@@ -2971,7 +3126,10 @@ static Object AuxMiningCreateBlock(const CScript& scriptPubKey)
         auto itBlock = mapAuxBlocks.find(cached.hash);
         if (itBlock != mapAuxBlocks.end() && cached.nTransactionsUpdated == nTransactionsUpdated &&
             GetTime() - cached.nTime < AUX_TEMPLATE_SECONDS)
+        {
+            ++nAuxWorkReused;
             return AuxWorkObject(itBlock->second);
+        }
         mapAuxTemplates.erase(itCached);
     }
 
@@ -3007,6 +3165,7 @@ static Object AuxMiningCreateBlock(const CScript& scriptPubKey)
     uint256 hash = pblock->GetHash();
     mapAuxBlocks[hash] = pblock;
     mapAuxTemplates[scriptPubKey] = CAuxTemplate{hash, nTransactionsUpdated, GetTime()};
+    ++nAuxWorkBuilt;
 
     return AuxWorkObject(pblock);
 }
@@ -3043,9 +3202,15 @@ static bool AuxMiningSubmitBlock(const string& strHash, const string& strAuxPow,
     uint256 hash;
     hash.SetHex(strHash);
 
+    ++nAuxSubmitted;
     auto it = mapAuxBlocks.find(hash);
     if (it == mapAuxBlocks.end())
+    {
+        // Counted, then refused as before: pool software tells stale work apart from a rejected proof by this error
+        ++nAuxStale;
+        LogPrintf("submitauxblock : %s unknown (expired or never created)\n", hash.ToString().substr(0,20).c_str());
         throw JSONRPCError(-8, "block hash unknown (expired or never created)");
+    }
     CBlock* pblock = it->second;
 
     if (!IsHex(strAuxPow))
@@ -3065,6 +3230,7 @@ static bool AuxMiningSubmitBlock(const string& strHash, const string& strAuxPow,
     bool fAccepted = CheckWork(pblock, *pwalletMain, reservekey);
     if (fAccepted)
     {
+        ++nAuxAccepted;
         // Block was consumed by the chain; drop it from the pending set
         mapAuxBlocks.erase(it);
         vAuxBlocks.erase(std::remove(vAuxBlocks.begin(), vAuxBlocks.end(), pblock), vAuxBlocks.end());
@@ -3129,7 +3295,10 @@ Value getauxblock(const Array& params, bool fHelp)
     if (params.size() == 0)
     {
         CScript scriptPubKey;
-        scriptPubKey.SetDestination(reservekey.GetReservedKey().GetID());
+        const CPubKey pubkeyAux = reservekey.GetReservedKey();
+        if (!pubkeyAux.IsValid())
+            throw JSONRPCError(-12, "Error: Keypool ran out, please call keypoolrefill first");
+        scriptPubKey.SetDestination(pubkeyAux.GetID());
         return AuxMiningCreateBlock(scriptPubKey);
     }
     return AuxMiningSubmitBlock(params[0].get_str(), params[1].get_str(), reservekey);
@@ -3175,6 +3344,57 @@ Value getrawmempool(const Array& params, bool fHelp)
         a.push_back(hash.ToString());
 
     return a;
+}
+
+Value getmempoolentry(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() != 1)
+        throw runtime_error(
+            "getmempoolentry <txid>\n"
+            "Returns what the memory pool holds about one of its transactions: size, fee, modifiedfee (with\n"
+            "prioritisetransaction), time, height when it arrived, and the pool transactions it spends (depends)\n"
+            "and that spend it (spentby).");
+
+    RPCTypeCheck(params, {str_type});
+    const std::string strHash = params[0].get_str();
+    if (!IsHex(strHash) || strHash.size() != 64)
+        throw JSONRPCError(-8, "txid must be 64 hex characters");
+    uint256 hash;
+    hash.SetHex(strHash);
+
+    LOCK(mempool.cs);
+    auto itTx = mempool.mapTx.find(hash);
+    auto itEntry = mempool.mapEntry.find(hash);
+    if (itTx == mempool.mapTx.end() || itEntry == mempool.mapEntry.end())
+        throw JSONRPCError(-5, "Transaction not in the memory pool");
+
+    Object obj;
+    obj.emplace_back("size", (uint64_t)itEntry->second.nSize);
+    if (itEntry->second.fFeeKnown)
+    {
+        double dPriorityDelta = 0;
+        int64 nFeeDelta = 0;
+        mempool.ApplyDeltas(hash, dPriorityDelta, nFeeDelta);
+        obj.emplace_back("fee", ValueFromAmount(itEntry->second.nFee));
+        obj.emplace_back("modifiedfee", ValueFromAmount(itEntry->second.nFee + nFeeDelta));
+    }
+    obj.emplace_back("time", (int64_t)itEntry->second.nTime);
+    obj.emplace_back("height", (int64_t)itEntry->second.nHeight);
+
+    std::set<uint256> setDepends, setSpentBy;
+    for (const CTxIn& txin : itTx->second.vin)
+        if (mempool.mapTx.count(txin.prevout.hash))
+            setDepends.insert(txin.prevout.hash);
+    for (auto it = mempool.mapNextTx.lower_bound(COutPoint(hash, 0)); it != mempool.mapNextTx.end() && it->first.hash == hash; ++it)
+        setSpentBy.insert(it->second.ptx->GetHash());
+    Array depends, spentby;
+    for (const uint256& h : setDepends)
+        depends.push_back(h.GetHex());
+    for (const uint256& h : setSpentBy)
+        spentby.push_back(h.GetHex());
+    obj.emplace_back("depends", depends);
+    obj.emplace_back("spentby", spentby);
+    return obj;
 }
 
 Value getmempoolinfo(const Array& params, bool fHelp)
@@ -3235,7 +3455,7 @@ Value verifychain(const Array& params, bool fHelp)
         CBlock block;
         if (!block.ReadFromDisk(pindex))
         {
-            LogPrintf("verifychain: *** cannot read block %d (%s) from disk\n", pindex->nHeight, pindex->GetBlockHash().ToString().c_str());
+            LogPrintf("verifychain: *** block %d (%s) cannot be read from disk\n", pindex->nHeight, pindex->GetBlockHash().ToString().c_str());
             fOk = false;
             continue;
         }
@@ -3547,6 +3767,7 @@ Value sethdseed(const Array& params, bool fHelp)
     r.emplace_back("mnemonic", bip39::NormaliseMnemonic(mnemonic)); // the phrase as stored, not as typed
     r.emplace_back("hdseedid", pwalletMain->GetHDSeedId().GetHex());
     r.emplace_back("warning", "Write this recovery phrase down and keep it safe — it backs up all HD keys.");
+    AutoBackupWallet(*pwalletMain, "seed");
     return r;
 }
 
@@ -3790,6 +4011,37 @@ Value getchaintxstats(const Array& params, bool fHelp)
 //
 
 
+// the answer of both: the tip as it is now
+static Object TipObject()
+{
+    Object r;
+    r.emplace_back("hash", pindexBest ? pindexBest->GetBlockHash().GetHex() : std::string());
+    r.emplace_back("height", nBestHeight);
+    return r;
+}
+
+Value waitfornewblock(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() > 1)
+        throw runtime_error(
+            "waitfornewblock [timeout]\n"
+            "Waits until the tip of the best chain changes, or [timeout] milliseconds have passed (0, the default: no limit of its own).\n"
+            "The node waits ten minutes at most, whatever the timeout; call again to keep waiting.\n"
+            "Returns {hash, height} of the tip at that moment.");
+    return TipObject();
+}
+
+Value waitforblockheight(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() < 1 || params.size() > 2)
+        throw runtime_error(
+            "waitforblockheight <height> [timeout]\n"
+            "Waits until the best chain is <height> blocks high or higher, or [timeout] milliseconds have passed (0, the\n"
+            "default: no limit of its own). The node waits ten minutes at most, whatever the timeout; call again to keep waiting.\n"
+            "Returns {hash, height} of the tip at that moment.");
+    return TipObject();
+}
+
 static const CRPCCommand vRPCCommands[] =
 { //  name                      function                 safe mode?
   //  ------------------------  -----------------------  ----------
@@ -3797,6 +4049,8 @@ static const CRPCCommand vRPCCommands[] =
     { "stop",                   &stop,                   true },
     { "getblockcount",          &getblockcount,          true },
     { "getbestblockhash",       &getbestblockhash,       true },
+    { "waitfornewblock",        &waitfornewblock,        true },
+    { "waitforblockheight",     &waitforblockheight,     true },
     { "getconnectioncount",     &getconnectioncount,     true },
     { "getpeerinfo",            &getpeerinfo,            true },
     { "ping",                   &ping,                   true },
@@ -3808,6 +4062,7 @@ static const CRPCCommand vRPCCommands[] =
     { "addnode",                &addnode,                true },
     { "getaddednodeinfo",       &getaddednodeinfo,       true },
     { "getnodeaddresses",       &getnodeaddresses,       true },
+    { "getmempoolentry",        &getmempoolentry,        true },
     { "getmempoolinfo",         &getmempoolinfo,         true },
     { "verifychain",            &verifychain,            true },
     { "invalidateblock",        &invalidateblock,        true },
@@ -3958,7 +4213,13 @@ string rfc1123Time()
     char buffer[64];
     time_t now;
     time(&now);
-    struct tm* now_gmt = gmtime(&now);
+    struct tm tmNow;
+#ifdef WIN32
+    gmtime_s(&tmNow, &now);
+#else
+    gmtime_r(&now, &tmNow);
+#endif
+    struct tm* now_gmt = &tmNow;
     string locale(setlocale(LC_TIME, nullptr));
     setlocale(LC_TIME, "C"); // we want posix (aka "C") weekday/month strings
     strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S +0000", now_gmt);
@@ -4276,7 +4537,7 @@ bool ClientAllowed(const boost::asio::ip::address& address)
         return true;
 
     const string strAddress = address.to_string();
-    const vector<string>& vAllow = mapMultiArgs["-rpcallowip"];
+    const vector<string>& vAllow = GetMultiArgs("-rpcallowip");
     for (string strAllow : vAllow)
         if (strAllow.find('/') != string::npos ? AddressInSubnet(address, strAllow) : WildcardMatch(strAddress, strAllow))
             return true;
@@ -4304,6 +4565,9 @@ public:
     // Give up on a read that gets nothing for this long (0: wait for ever). SO_RCVTIMEO does not do it: asio turns a
     // synchronous read that would block into poll() with no time limit, so the wait is made here, before the read.
     void set_timeout(int nSecondsIn) { nTimeoutSeconds = nSecondsIn; }
+    // A request has this long, from its first byte to its last, in all: three times the no-progress timeout. Without it a
+    // client sending one byte every few seconds was never idle for long enough to be cut off, and kept a connection slot.
+    void begin_request() { nRequestDeadline = 0; }
 
     std::streamsize read(char* s, std::streamsize n)
     {
@@ -4314,7 +4578,9 @@ public:
             // The wait is cut into short slices that look at fShutdown: on Windows, shutdown() from another thread
             // (RPCAbortConnections) does not wake a select() on the socket, so an idle keep-alive client held the node
             // for the whole timeout at exit.
-            const int64 nDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 1000;
+            int64 nDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 1000;
+            if (nRequestDeadline != 0)
+                nDeadline = std::min(nDeadline, nRequestDeadline);
             int nReady = 0;
             while (nReady == 0)
             {
@@ -4338,8 +4604,10 @@ public:
 #endif
             }
         }
-        if (fUseSSL) return stream.read_some(asio::buffer(s, n));
-        return stream.next_layer().read_some(asio::buffer(s, n));
+        const std::streamsize nRead = fUseSSL ? stream.read_some(asio::buffer(s, n)) : stream.next_layer().read_some(asio::buffer(s, n));
+        if (nRead > 0 && nRequestDeadline == 0 && nTimeoutSeconds > 0)
+            nRequestDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 3000;
+        return nRead;
     }
     std::streamsize write(const char* s, std::streamsize n)
     {
@@ -4370,8 +4638,29 @@ private:
     bool fNeedHandshake;
     bool fUseSSL;
     int nTimeoutSeconds = 0;
+    int64 nRequestDeadline = 0;   // 0: no request has started
     asio::ssl::stream<typename Protocol::socket>& stream;
 };
+
+// -rpcunixsocket: not on Windows
+#if defined(BOOST_ASIO_HAS_LOCAL_SOCKETS) && !defined(WIN32)
+#define RPC_UNIX_SOCKET 1
+#endif
+
+static std::string PeerName(const ip::tcp::endpoint& peer) { return peer.address().to_string(); }
+#ifdef RPC_UNIX_SOCKET
+static std::string PeerName(const asio::local::stream_protocol::endpoint&) { return "unix socket"; }
+#endif
+
+// the path -rpcunixsocket names, a relative one inside the data directory; empty without the option
+static std::string RPCSocketPath()
+{
+    const std::string str = GetArg("-rpcunixsocket", "");
+    if (str.empty())
+        return str;
+    const std::filesystem::path path(str);
+    return path.is_absolute() ? str : (std::filesystem::path(GetDataDir()) / path).string();
+}
 
 class AcceptedConnection
 {
@@ -4383,6 +4672,8 @@ public:
     virtual void close() = 0;
     /** Give up on a read or write that makes no progress for this many seconds (0: wait forever). */
     virtual void set_timeout(int nSeconds) = 0;
+    /** The next bytes start a new request: its overall time limit starts with the first of them. */
+    virtual void begin_request() = 0;
     /** Make a read blocked on this connection in another thread return. Safe to call from any thread. */
     virtual void abort() = 0;
 };
@@ -4408,7 +4699,7 @@ public:
 
     virtual std::string peer_address_to_string() const override
     {
-        return peer.address().to_string();
+        return PeerName(peer);
     }
 
     virtual void close() override
@@ -4420,6 +4711,11 @@ public:
     {
         // the stream holds its own copy of the device: set it there
         _stream->set_timeout(nSeconds);
+    }
+
+    virtual void begin_request() override
+    {
+        _stream->begin_request();
     }
 
     virtual void abort() override
@@ -4574,13 +4870,25 @@ void ThreadRPCServer2(void* parg)
     strRPCUserColonPass = mapArgs["-rpcuser"] + ":" + mapArgs["-rpcpassword"];
     vRPCAuth.clear();
     if (mapMultiArgs.count("-rpcauth"))
-        for (const std::string& strAuth : mapMultiArgs["-rpcauth"])
+        for (const std::string& strAuth : GetMultiArgs("-rpcauth"))
         {
             if (!AddRPCAuth(strAuth))
             {
                 uiInterface.ThreadSafeMessageBox(_("-rpcauth is <user>:<salt>$<hash>, the hash being 64 hex digits (contrib/rpcauth.py makes one)"),
                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
+                return;
+            }
+        }
+    mapRPCWhitelist.clear();
+    if (mapMultiArgs.count("-rpcwhitelist"))
+        for (const std::string& strList : mapMultiArgs["-rpcwhitelist"])
+        {
+            if (!AddRPCWhitelist(strList))
+            {
+                uiInterface.ThreadSafeMessageBox(_("-rpcwhitelist is <user>:<method>,<method>..."),
+                    _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
+                StartShutdown(1);
                 return;
             }
         }
@@ -4591,7 +4899,7 @@ void ThreadRPCServer2(void* parg)
         {
             uiInterface.ThreadSafeMessageBox(strprintf(_("Could not write the RPC cookie file %s"), GetCookiePath().string().c_str()),
                 _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-            StartShutdown();
+            StartShutdown(1);
             return;
         }
         LogPrintf("ThreadRPCServer: no rpcuser or rpcpassword set, authenticating with the cookie in %s\n", GetCookiePath().string().c_str());
@@ -4617,7 +4925,7 @@ void ThreadRPCServer2(void* parg)
                 GetConfigFile().string().c_str(),
                 EncodeBase58(&rand_pwd[0],&rand_pwd[0]+32).c_str()),
             _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-        StartShutdown();
+        StartShutdown(1);
         return;
     }
 
@@ -4628,11 +4936,25 @@ void ThreadRPCServer2(void* parg)
             _("The rpcpassword in %s is the example value from corgicoin.conf.example. Anyone who has read the documentation "
               "can log in with it. Set your own (a long random one), and restart."), GetConfigFile().string().c_str()),
             _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-        StartShutdown();
+        StartShutdown(1);
         return;
     }
     if (mapArgs["-rpcpassword"].size() < 16)
         LogPrintf("ThreadRPCServer WARNING: the rpcpassword is shorter than 16 characters\n");
+
+    // A -rpcwhitelist line for a user that cannot log in restricts nobody: most likely a typo in the name, leaving the
+    // user it was meant for able to call everything
+    {
+        std::set<std::string> setLogins;
+        setLogins.insert(mapArgs["-rpcuser"]);
+        setLogins.insert(COOKIE_USER);
+        for (const RPCAuthEntry& e : vRPCAuth)
+            setLogins.insert(e.user);
+        for (const auto& entry : mapRPCWhitelist)
+            if (!setLogins.count(entry.first))
+                LogPrintf("ThreadRPCServer WARNING: -rpcwhitelist names the user %s, which has no login (not the rpcuser, nor any -rpcauth user)\n",
+                          entry.first.c_str());
+    }
 
     // '#' starts a comment anywhere on a line of the config file, so "rpcpassword=ab#cd" is the password "ab" and
     // nothing says so. Refuse to run on a password that was cut short without the operator knowing.
@@ -4652,7 +4974,7 @@ void ThreadRPCServer2(void* parg)
                       "the node would use a shorter one than you wrote. Use a password without '#'."),
                     GetConfigFile().string().c_str()),
                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
                 return;
             }
         }
@@ -4665,7 +4987,8 @@ void ThreadRPCServer2(void* parg)
     ssl::context context(ssl::context::sslv23);
     if (fUseSSL)
     {
-        context.set_options(ssl::context::no_sslv2);
+        // TLS 1.2 and later only: SSLv3, TLS 1.0 and 1.1 are broken or deprecated
+        context.set_options(ssl::context::no_sslv2 | ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
 
         std::filesystem::path pathCertFile(GetArg("-rpcsslcertificatechainfile", "server.cert"));
         if (!pathCertFile.is_absolute()) pathCertFile = std::filesystem::path(GetDataDir()) / pathCertFile;
@@ -4684,7 +5007,7 @@ void ThreadRPCServer2(void* parg)
     // Where to listen. With -rpcbind (repeatable) exactly those addresses; without it, the addresses of a
     // dual IPv6/IPv4 socket: loopback only, unless -rpcallowip is given, which has always meant every interface
     vector<asio::ip::address> vBind;
-    for (const string& strBind : mapMultiArgs["-rpcbind"])
+    for (const string& strBind : GetMultiArgs("-rpcbind"))
     {
         boost::system::error_code ecBind;
         asio::ip::address addr = asio::ip::make_address(strBind, ecBind);
@@ -4692,7 +5015,7 @@ void ThreadRPCServer2(void* parg)
         {
             uiInterface.ThreadSafeMessageBox(strprintf(_("Invalid -rpcbind address: %s (it must be an IP address, not a name)"), strBind.c_str()),
                                  _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-            StartShutdown();
+            StartShutdown(1);
             return;
         }
         vBind.push_back(addr);
@@ -4712,7 +5035,12 @@ void ThreadRPCServer2(void* parg)
             endpoint.address(addr);
             std::shared_ptr<ip::tcp::acceptor> acceptor = std::make_shared<ip::tcp::acceptor>(io_service);
             acceptor->open(endpoint.protocol());
+#ifndef WIN32
+            // Rebind at once after a restart, while old connections are in TIME_WAIT. On Windows SO_REUSEADDR would let
+            // another process bind a port that is in use, so no reuse option is set there, as for the P2P listener
+            // (SO_EXCLUSIVEADDRUSE could refuse to rebind on a quick restart while connections were in TIME_WAIT).
             acceptor->set_option(boost::asio::ip::tcp::acceptor::reuse_address(true));
+#endif
             // Try making the socket dual IPv6/IPv4 (if listening on the "any" address)
             if (addr.is_v6())
                 acceptor->set_option(boost::asio::ip::v6_only(fV6Only), v6OnlyError);
@@ -4743,12 +5071,81 @@ void ThreadRPCServer2(void* parg)
                 ListenOn(loopback ? asio::ip::address(asio::ip::address_v4::loopback()) : asio::ip::address(asio::ip::address_v4::any()), false, ignored);
             }
         }
+
+        const std::string strSocket = RPCSocketPath();
+        if (!strSocket.empty())
+        {
+            std::string strError;
+#ifdef RPC_UNIX_SOCKET
+            typedef asio::local::stream_protocol Local;
+            std::error_code ecStatus;
+            const std::filesystem::file_status status = std::filesystem::symlink_status(strSocket, ecStatus);
+            if (strSocket.size() >= 100)
+                strError = _("the path is too long for a socket");
+            else if (std::filesystem::exists(status) && !std::filesystem::is_socket(status))
+                strError = _("there is a file of that name that is not a socket");
+            else
+            {
+                if (std::filesystem::is_socket(status))
+                {
+                    // left by a node that was killed, unless something still answers on it
+                    Local::socket probe(io_service);
+                    boost::system::error_code ecProbe;
+                    probe.connect(Local::endpoint(strSocket), ecProbe);
+                    if (!ecProbe)
+                        strError = _("another program is listening on it");
+                    else
+                        std::filesystem::remove(strSocket, ecStatus);
+                }
+                if (strError.empty())
+                {
+                    std::shared_ptr<basic_socket_acceptor<Local> > acceptor = std::make_shared<basic_socket_acceptor<Local> >(io_service);
+                    boost::system::error_code ec;
+                    acceptor->open(Local(), ec);
+                    if (!ec)
+                        acceptor->bind(Local::endpoint(strSocket), ec);
+                    if (!ec)
+                    {
+                        // before listen(): nothing can connect until only the owner may
+                        std::filesystem::permissions(strSocket, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ecStatus);
+                        if (ecStatus)
+                            ec = boost::system::error_code(ecStatus.value(), boost::system::system_category());
+                    }
+                    if (!ec)
+                        acceptor->listen(asio::socket_base::max_listen_connections, ec);
+                    if (ec)
+                        strError = ec.message();
+                    else
+                    {
+                        {
+                            LOCK(cs_rpcCookie);
+                            strRPCSocketFile = strSocket;
+                        }
+                        RPCListen(acceptor, context, false);      // no TLS: nothing leaves the machine
+                        std::weak_ptr<basic_socket_acceptor<Local> > weak_acceptor(acceptor);
+                        StopRequests.connect([weak_acceptor]() {
+                            if (auto a = weak_acceptor.lock()) a->close();
+                        });
+                    }
+                }
+            }
+#else
+            strError = _("Unix sockets are not supported on this system");
+#endif
+            if (!strError.empty())
+            {
+                uiInterface.ThreadSafeMessageBox(strprintf(_("-rpcunixsocket %s: %s"), strSocket.c_str(), strError.c_str()),
+                                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
+                StartShutdown(1);
+                return;
+            }
+        }
     }
     catch(boost::system::system_error &e)
     {
         uiInterface.ThreadSafeMessageBox(strprintf(_("An error occured while setting up the RPC port %i for listening: %s"), endpoint.port(), e.what()),
                              _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-        StartShutdown();
+        StartShutdown(1);
         return;
     }
 
@@ -4824,7 +5221,7 @@ void JSONRequest::parse(const Value& valRequest)
         throw JSONRPCError(-32600, "Params must be an array");
 }
 
-static Object JSONRPCExecOne(const Value& req)
+static Object JSONRPCExecOne(const Value& req, const std::string& strUser)
 {
     Object rpc_result;
 
@@ -4832,6 +5229,7 @@ static Object JSONRPCExecOne(const Value& req)
     try {
         jreq.parse(req);
 
+        CheckRPCAllowed(strUser, jreq.strMethod);
         Value result = tableRPC.execute(jreq.strMethod, jreq.params);
         rpc_result = JSONRPCReplyObj(result, Value::null, jreq.id);
     }
@@ -4848,13 +5246,45 @@ static Object JSONRPCExecOne(const Value& req)
     return rpc_result;
 }
 
-static string JSONRPCExecBatch(const Array& vReq)
+// A batch is bounded: at most -rpcmaxbatch requests (default 1000), and once the replies written so far pass
+// -rpcmaxreply bytes (default 64 MB) the requests still waiting are answered with an error instead of being run. A
+// node shutting down stops running them too. Before, 100,000 getblock calls in a 5 MB body built every reply in memory.
+static string JSONRPCExecBatch(const Array& vReq, const std::string& strUser)
 {
-    Array ret;
-    for (const auto& req : vReq)
-        ret.push_back(JSONRPCExecOne(req));
+    const int64_t nMaxBatch = std::max<int64_t>(1, GetArg("-rpcmaxbatch", 1000));
+    const int64_t nMaxReply = std::max<int64_t>(1, GetArg("-rpcmaxreply", 64 * 1024 * 1024));
+    if ((int64_t)vReq.size() > nMaxBatch)
+        return write_string(Value(JSONRPCReplyObj(Value::null,
+                   JSONRPCError(-32600, strprintf("Batch too large: %u requests, the limit is %d (-rpcmaxbatch)", (unsigned)vReq.size(), (int)nMaxBatch)),
+                   Value::null)), false) + "\n";
 
-    return write_string(Value(ret), false) + "\n";
+    string strReply = "[";
+    int64_t nWritten = 0;
+    bool fStopped = false;
+    for (size_t i = 0; i < vReq.size(); i++)
+    {
+        if (!fStopped && (fShutdown || nWritten > nMaxReply))
+            fStopped = true;
+        Object one;
+        if (fStopped)
+        {
+            // Echo the request's id so the client can tell which call was not run.
+            Value id = Value::null;
+            if (vReq[i].type() == obj_type)
+                id = find_value(vReq[i].get_obj(), "id");
+            one = JSONRPCReplyObj(Value::null,
+                      JSONRPCError(-32603, fShutdown ? "Not run: the node is shutting down" : "Not run: the replies already passed -rpcmaxreply"),
+                      id);
+        }
+        else
+            one = JSONRPCExecOne(vReq[i], strUser);
+        const string strOne = write_string(Value(one), false);
+        nWritten += strOne.size();
+        if (i != 0)
+            strReply += ",";
+        strReply += strOne;
+    }
+    return strReply + "]\n";
 }
 
 static CCriticalSection cs_THREAD_RPCHANDLER;
@@ -4918,6 +5348,7 @@ void ThreadRPCServer3(void* parg)
         }
         map<string, string> mapHeaders;
         string strRequest;
+        conn->begin_request();
 
         // The head first, bounded; the body only after the caller has logged in
         int nProto = 0;
@@ -5004,6 +5435,7 @@ void ThreadRPCServer3(void* parg)
             if (valRequest.type() == obj_type) {
                 jreq.parse(valRequest);
 
+                CheckRPCAllowed(HTTPUser(mapHeaders), jreq.strMethod);
                 Value result = tableRPC.execute(jreq.strMethod, jreq.params);
 
                 // Send reply
@@ -5011,7 +5443,7 @@ void ThreadRPCServer3(void* parg)
 
             // array of requests
             } else if (valRequest.type() == array_type)
-                strReply = JSONRPCExecBatch(valRequest.get_array());
+                strReply = JSONRPCExecBatch(valRequest.get_array(), HTTPUser(mapHeaders));
             else
                 throw JSONRPCError(-32700, "Top-level object parse error");
                 
@@ -5052,9 +5484,9 @@ Value exportblocks(const Array& params, bool fHelp)
 
     std::string strFile = params[0].get_str();
     const int nStart = params.size() > 1 ? params[1].get_int() : 0;
-    const int nEnd = params.size() > 2 ? params[2].get_int() : nBestHeight;
+    const int nEnd = params.size() > 2 ? params[2].get_int() : nBestHeight.load();
     if (nStart < 0 || nEnd > nBestHeight || nStart > nEnd)
-        throw JSONRPCError(-8, strprintf("Block range out of bounds: the chain is %d blocks long", nBestHeight));
+        throw JSONRPCError(-8, strprintf("Block range out of bounds: the chain is %d blocks long", nBestHeight.load()));
     if (strFile.empty())
         throw JSONRPCError(-8, "No file name");
     // a relative name is in the data directory (the daemon's working directory is wherever it was started), as for dumpwallet
@@ -5114,6 +5546,11 @@ Value exportblocks(const Array& params, bool fHelp)
             out << FLATDATA(pchMessageStart) << nSize << block;
             nBytes += 4 + 4 + nSize;
         }
+        // a write that failed (a full disk) shows at the flush or the close: the file is then not reported as written
+        FILE* fRaw = out.release();
+        const bool fWritten = fflush(fRaw) == 0 && !ferror(fRaw);
+        if (::fclose(fRaw) != 0 || !fWritten)
+            throw std::runtime_error("The file could not be written in full (is the disk full?)");
     }
     catch (const std::exception& e)
     {
@@ -5249,7 +5686,7 @@ Value getmetrics(const Array& params, bool fHelp)
     auto metric = [&](const char* pszName, const char* pszType, const char* pszHelp, const std::string& strValue, const char* pszLabels = "") {
         s += strprintf("# HELP %s %s\n# TYPE %s %s\n%s%s %s\n", pszName, pszHelp, pszName, pszType, pszName, pszLabels, strValue.c_str());
     };
-    metric("corgicoin_blocks", "gauge", "Height of the best chain", strprintf("%d", nBestHeight));
+    metric("corgicoin_blocks", "gauge", "Height of the best chain", strprintf("%d", nBestHeight.load()));
     metric("corgicoin_difficulty", "gauge", "Difficulty of the best block", strprintf("%.8g", GetDifficulty()));
     metric("corgicoin_initial_block_download", "gauge", "1 while the node is still catching up", IsInitialBlockDownload() ? "1" : "0");
     // one metric, two samples: a second HELP or TYPE line for the same name is an error to a scraper
@@ -5710,6 +6147,71 @@ Value fundrawtransaction(const Array& params, bool fHelp)
     return r;
 }
 
+// getblocktemplate with a longpollid: waits, holding no lock between looks, until the template it names is out of date
+static void WaitForNewWork(const json_spirit::Array& params)
+{
+    if (params.size() != 1 || params[0].type() != obj_type)
+        return;
+    const Object oparam = params[0].get_obj();       // a copy: a reference into what get_obj() returns may not live on
+    const Value val = find_value(oparam, "longpollid");
+    if (val.type() == null_type)
+        return;
+    if (val.type() != str_type || val.get_str().size() <= 64)
+        throw JSONRPCError(-8, "longpollid must be the one of an earlier template");
+    const std::string strPrev = val.get_str().substr(0, 64);
+    const unsigned int nUpdated = strtoul(val.get_str().c_str() + 64, nullptr, 10);
+    const int64 nStart = GetTime();
+    while (!fShutdown)
+    {
+        {
+            LOCK(cs_main);
+            if (!pindexBest || pindexBest->GetBlockHash().GetHex() != strPrev)
+                return;
+            const int64 nWaited = GetTime() - nStart;
+            if (nWaited >= 600 || (nWaited >= 60 && nTransactionsUpdated != nUpdated))
+                return;
+        }
+        Sleep(100);
+    }
+    throw JSONRPCError(-1, "Shutting down");
+}
+
+// waitfornewblock / waitforblockheight: waits holding no lock between looks, like long polling; the command itself then
+// reports the tip. The node waits ten minutes at most, as for a long poll, whatever the timeout (0 included): on a chain
+// with hours between blocks, waits whose clients had gone could otherwise take every -rpcmaxconnections slot.
+static const int64 MAX_BLOCK_WAIT_MILLIS = 10 * 60 * 1000;
+static void WaitForBlock(const std::string& strMethod, const json_spirit::Array& params)
+{
+    const bool fHeight = strMethod == "waitforblockheight";
+    const unsigned int nArgs = fHeight ? 1 : 0;
+    if (params.size() < nArgs || params.size() > nArgs + 1)
+        return;                         // the command says how it is used
+    const int64 nHeight = fHeight ? params[0].get_int64() : 0;
+    const int64 nTimeout = params.size() > nArgs ? params[nArgs].get_int64() : 0;
+    if (nTimeout < 0)
+        throw JSONRPCError(-8, "The timeout may not be negative");
+
+    uint256 hashStart;
+    {
+        LOCK(cs_main);
+        if (pindexBest)
+            hashStart = pindexBest->GetBlockHash();
+    }
+    const int64 nWait = (nTimeout == 0 || nTimeout > MAX_BLOCK_WAIT_MILLIS) ? MAX_BLOCK_WAIT_MILLIS : nTimeout;
+    const int64 nStart = GetTimeMillis();
+    while (!fShutdown && GetTimeMillis() - nStart < nWait)
+    {
+        {
+            LOCK(cs_main);
+            if (pindexBest && (fHeight ? pindexBest->nHeight >= nHeight : pindexBest->GetBlockHash() != hashStart))
+                return;
+        }
+        Sleep(100);
+    }
+    if (fShutdown)
+        throw JSONRPCError(-1, "Shutting down");
+}
+
 json_spirit::Value CRPCTable::execute(const std::string &strMethod, const json_spirit::Array &params) const
 {
     ActiveRPC active(strMethod);
@@ -5727,6 +6229,11 @@ json_spirit::Value CRPCTable::execute(const std::string &strMethod, const json_s
 
     try
     {
+        if (strMethod == "getblocktemplate")
+            WaitForNewWork(params);
+        if (strMethod == "waitfornewblock" || strMethod == "waitforblockheight")
+            WaitForBlock(strMethod, params);
+
         // Execute
         Value result;
         {
@@ -5756,12 +6263,29 @@ Object CallRPC(const string& strMethod, const Array& params)
     bool fUseSSL = GetBoolArg("-rpcssl");
     asio::io_context io_service;
     ssl::context context(ssl::context::sslv23);
-    context.set_options(ssl::context::no_sslv2);
+    context.set_options(ssl::context::no_sslv2 | ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
     asio::ssl::stream<asio::ip::tcp::socket> sslStream(io_service, context);
     SSLIOStreamDevice<asio::ip::tcp> d(sslStream, fUseSSL);
-    iostreams::stream< SSLIOStreamDevice<asio::ip::tcp> > stream(d);
+    iostreams::stream< SSLIOStreamDevice<asio::ip::tcp> > tcpStream(d);
+    std::iostream* pStream = &tcpStream;
+    const std::string strSocket = RPCSocketPath();
+#ifdef RPC_UNIX_SOCKET
+    asio::local::stream_protocol::iostream localStream;
+    if (!strSocket.empty())
+    {
+        localStream.connect(asio::local::stream_protocol::endpoint(strSocket));
+        if (!localStream)
+            throw runtime_error("couldn't connect to server");
+        pStream = &localStream;
+    }
+    else
+#else
+    if (!strSocket.empty())
+        throw runtime_error("-rpcunixsocket: Unix sockets are not supported on this system");
+#endif
     if (!d.connect(GetArg("-rpcconnect", "127.0.0.1"), GetArg("-rpcport", itostr(DefaultRPCPort()))))
         throw runtime_error("couldn't connect to server");
+    std::iostream& stream = *pStream;
 
     // HTTP basic authentication
     string strUserPass64 = EncodeBase64(fCookie ? strCookie : mapArgs["-rpcuser"] + ":" + mapArgs["-rpcpassword"]);
@@ -5861,6 +6385,9 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "listreceivedbyaccount"  && n > 1) ConvertTo<bool>(params[1]);
     if (strMethod == "getbalance"             && n > 1) ConvertTo<int64_t>(params[1]);
     if (strMethod == "getblockhash"           && n > 0) ConvertTo<int64_t>(params[0]);
+    if (strMethod == "waitfornewblock"        && n > 0) ConvertTo<int64_t>(params[0]);
+    if (strMethod == "waitforblockheight"     && n > 0) ConvertTo<int64_t>(params[0]);
+    if (strMethod == "waitforblockheight"     && n > 1) ConvertTo<int64_t>(params[1]);
     if (strMethod == "move"                   && n > 2) ConvertTo<double>(params[2]);
     if (strMethod == "move"                   && n > 3) ConvertTo<int64_t>(params[3]);
     if (strMethod == "sendfrom"               && n > 2) ConvertTo<double>(params[2]);

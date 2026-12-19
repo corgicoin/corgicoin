@@ -14,6 +14,7 @@
 
 #include <QSet>
 #include <QTimer>
+#include "fileperm.h"     // (after the others: it brings windows.h)
 
 WalletModel::WalletModel(CWallet *wallet, OptionsModel *optionsModel, QObject *parent) :
     QObject(parent), wallet(wallet), optionsModel(optionsModel), addressTableModel(0),
@@ -123,6 +124,27 @@ bool WalletModel::validateAddress(const QString &address)
 {
     CBitcoinAddress addressParsed(address.toStdString());
     return addressParsed.IsValid();
+}
+
+qint64 WalletModel::estimateFee(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl)
+{
+    std::vector<std::pair<CScript, int64>> vecSend;
+    for (const SendCoinsRecipient &rcp : recipients)
+    {
+        if(!validateAddress(rcp.address) || rcp.amount <= 0)
+            return -1;
+        CScript scriptPubKey;
+        scriptPubKey.SetDestination(CBitcoinAddress(rcp.address.toStdString()).Get());
+        vecSend.emplace_back(scriptPubKey, rcp.amount);
+    }
+
+    LOCK2(cs_main, wallet->cs_wallet);
+    CWalletTx wtx;
+    CReserveKey keyChange(wallet);       // goes back to the pool when this returns: nothing is committed
+    int64 nFee = 0;
+    if (!wallet->CreateTransaction(vecSend, wtx, keyChange, nFee, coinControl))
+        return -1;
+    return nFee;
 }
 
 WalletModel::SendCoinsReturn WalletModel::sendCoins(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl)
@@ -259,12 +281,22 @@ WalletModel::EncryptionStatus WalletModel::getEncryptionStatus() const
     }
 }
 
-bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphrase)
+bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphrase, bool *pfRewritten)
 {
     if(encrypted)
     {
         // Encrypt
-        return wallet->EncryptWallet(passphrase);
+        bool fRewritten = true;
+        if (!wallet->EncryptWallet(passphrase, &fRewritten))
+            return false;
+        if (pfRewritten)
+            *pfRewritten = fRewritten;
+        // a copy of a file that could not be rewritten could carry the old unencrypted keys in its free space
+        if (fRewritten)
+            AutoBackupWallet(*wallet, "encrypted");
+        else
+            LogPrintf("encryptwallet: no -walletbackupdir copy, the wallet file could not be rewritten\n");
+        return true;
     }
     else
     {
@@ -295,12 +327,19 @@ bool WalletModel::changePassphrase(const SecureString &oldPass, const SecureStri
         wallet->Lock(); // Make sure wallet is locked before attempting pass change
         retval = wallet->ChangeWalletPassphrase(oldPass, newPass);
     }
+    if (retval)
+        AutoBackupWallet(*wallet, "passphrase");
     return retval;
 }
 
 bool WalletModel::backupWallet(const QString &filename)
 {
-    return BackupWallet(*wallet, filename.toLocal8Bit().data());
+    const std::string strDest = filename.toLocal8Bit().data();
+    if (!BackupWallet(*wallet, strDest))
+        return false;
+    if (!RestrictBackupToOwner(strDest, wallet->strWalletFile))
+        LogPrintf("Backup: cannot limit %s to its owner; the folder's permissions apply\n", strDest.c_str());
+    return true;
 }
 
 static std::filesystem::path QStringToPath(const QString &str)
@@ -373,6 +412,7 @@ bool WalletModel::setHDSeed(QString &mnemonic, QString &errorOut)
         return false;
     }
     wallet->NewKeyPool(); // new addresses come from the HD seed
+    AutoBackupWallet(*wallet, "seed");
     return true;
 }
 

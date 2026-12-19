@@ -84,6 +84,9 @@ public:
     // Send coins to a list of recipients
     // Send coins to a list of recipients. With coinControl, spend exactly its
     // selected inputs (if any) and send change to its address (if set).
+    // The fee sendCoins would pay for this, found by building the transaction and throwing it away; -1 if it cannot be
+    // built (sendCoins says why). The wallet has to be unlocked.
+    qint64 estimateFee(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl = nullptr);
     SendCoinsReturn sendCoins(const QList<SendCoinsRecipient> &recipients, const CCoinControl *coinControl = nullptr);
 
     // Coin control
@@ -98,7 +101,8 @@ public:
     bool isMine(const QString &address) const;
 
     // Wallet encryption
-    bool setWalletEncrypted(bool encrypted, const SecureString &passphrase);
+    // *pfRewritten (if given) says whether the wallet file could be rewritten after encrypting (see CWallet::EncryptWallet)
+    bool setWalletEncrypted(bool encrypted, const SecureString &passphrase, bool *pfRewritten = nullptr);
     // Passphrase only needed when unlocking
     bool setWalletLocked(bool locked, const SecureString &passPhrase=SecureString());
     bool changePassphrase(const SecureString &oldPass, const SecureString &newPass);

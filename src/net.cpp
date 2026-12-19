@@ -38,12 +38,8 @@ static constexpr int MAX_OUTBOUND_CONNECTIONS = 8;
 // log files, blk files) and cap the number of peers accordingly.
 int GetMaxConnections()
 {
-#ifdef WIN32
-    return static_cast<int>(GetArg("-maxconnections", 125));
-#else
     static const int nCeiling = FD_SETSIZE - 1 - 150;
     return static_cast<int>(std::min<int64>(GetArg("-maxconnections", 125), nCeiling));
-#endif
 }
 
 void ThreadMessageHandler2(void* parg);
@@ -73,7 +69,7 @@ static bool vfReachable[NET_MAX] = {};
 static bool vfLimited[NET_MAX] = {};
 static std::unique_ptr<CNode> pnodeLocalHost;
 uint64 nLocalHostNonce = 0;
-std::array<int, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
+std::array<std::atomic<int>, static_cast<int>(ThreadId::Max)> vnThreadsRunning;
 static std::vector<SOCKET> vhListenSocket;
 CAddrMan addrman;
 
@@ -599,12 +595,12 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest, int64 nTimeout)
         else
             pnode->AddRef();
 
+        pnode->nTimeConnected = GetTime();      // before the node is visible to the other threads
         {
             LOCK(cs_vNodes);
             vNodes.push_back(pnode);
         }
 
-        pnode->nTimeConnected = GetTime();
         return pnode;
     }
     else
@@ -621,7 +617,10 @@ void CNode::CloseSocketDisconnect()
         LogPrintf("disconnecting node %s\n", addrName.c_str());
         closesocket(hSocket);
         hSocket = INVALID_SOCKET;
-        vRecv.clear();
+        // (the message handler may be reading vRecv: if it is, the buffer is left, and goes with the node)
+        TRY_LOCK(cs_vRecv, lockRecv);
+        if (lockRecv)
+            vRecv.clear();
     }
 }
 
@@ -637,9 +636,9 @@ void CNode::PushVersion()
     CAddress addrYou = (addr.IsRoutable() && !IsProxy(addr) ? addr : CAddress(CService("0.0.0.0",0)));
     CAddress addrMe = GetLocalAddress(&addr);
     GetRandBytes(reinterpret_cast<unsigned char*>(&nLocalHostNonce), sizeof(nLocalHostNonce));
-    LogPrintf("send version message: version %d, blocks=%d, us=%s, them=%s, peer=%s\n", PROTOCOL_VERSION, nBestHeight, addrMe.ToString().c_str(), addrYou.ToString().c_str(), addr.ToString().c_str());
+    LogPrintf("send version message: version %d, blocks=%d, us=%s, them=%s, peer=%s\n", PROTOCOL_VERSION, nBestHeight.load(), addrMe.ToString().c_str(), addrYou.ToString().c_str(), addr.ToString().c_str());
     PushMessage("version", PROTOCOL_VERSION, nLocalServices, nTime, addrYou, addrMe,
-                nLocalHostNonce, FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, std::vector<string>()), nBestHeight);
+                nLocalHostNonce, FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, std::vector<string>()), nBestHeight.load());
 }
 
 
@@ -660,6 +659,14 @@ void CNode::ClearBanned()
 void CNode::Ban(const CNetAddr& ip, int64 nBanUntil, bool fOverwrite)
 {
     LOCK(cs_setBanned);
+    if (setBanned.size() >= MAX_BANNED && !setBanned.count(ip))
+    {
+        auto itSoonest = setBanned.begin();
+        for (auto it = setBanned.begin(); it != setBanned.end(); ++it)
+            if (it->second < itSoonest->second)
+                itSoonest = it;
+        setBanned.erase(itSoonest);
+    }
     int64& t = setBanned[ip];
     if (fOverwrite || t < nBanUntil)
         t = nBanUntil;
@@ -713,11 +720,11 @@ bool CNode::IsBanned(CNetAddr ip)
     bool fResult = false;
     {
         LOCK(cs_setBanned);
-        auto i = setBanned.find(ip);
-        if (i != setBanned.end())
+        // the address itself (setban), or the prefix a misbehaving peer of it was banned by
+        for (const CNetAddr& key : {ip, ip.BanPrefix()})
         {
-            int64 t = (*i).second;
-            if (GetTime() < t)
+            auto i = setBanned.find(key);
+            if (i != setBanned.end() && GetTime() < i->second)
                 fResult = true;
         }
     }
@@ -736,8 +743,11 @@ bool CNode::Misbehaving(int howmuch)
     if (nMisbehavior >= GetArg("-banscore", 100))
     {
         int64 banTime = GetTime()+GetArg("-bantime", 60*60*24);  // Default 24-hour ban
-        Ban(addr, banTime);
-        CloseSocketDisconnect();
+        Ban(addr.BanPrefix(), banTime);
+        // Not CloseSocketDisconnect() here: this runs on the message-handler thread, and closing the descriptor and clearing vRecv under
+        // the socket thread's select() and recv() let a recv() read from a descriptor another connection had already been given. The
+        // flag is enough: the socket thread closes it on its next pass, and the message handler stops reading from the peer at once.
+        fDisconnect = true;
         LogPrintf("Disconnected %s for misbehavior (score=%d)\n", addrName.c_str(), nMisbehavior);
         return true;
     }
@@ -824,8 +834,15 @@ void ThreadSocketHandler2(void* parg)
             vector<CNode*> vNodesCopy = vNodes;
             for (CNode* pnode : vNodesCopy)
             {
-                if (pnode->fDisconnect ||
-                    (pnode->GetRefCount() <= 0 && pnode->vRecv.empty() && pnode->vSend.empty()))
+                // A peer's cs_vSend is only tried under cs_vNodes: the message handler holds it in SendMessages and can take
+                // cs_vNodes there (ResendWalletTransactions -> RelayInventory). Busy counts as not empty: tried on the next pass
+                bool fSendEmpty = false;
+                if (!pnode->fDisconnect && pnode->GetRefCount() <= 0 && pnode->vRecv.empty())
+                {
+                    TRY_LOCK(pnode->cs_vSend, lockSendEmpty);
+                    fSendEmpty = lockSendEmpty && pnode->vSend.empty();
+                }
+                if (pnode->fDisconnect || fSendEmpty)
                 {
                     // remove from vNodes
                     vNodes.erase(remove(vNodes.begin(), vNodes.end(), pnode), vNodes.end());
@@ -1128,8 +1145,12 @@ void ThreadSocketHandler2(void* parg)
             //
             // Inactivity checking
             //
-            if (pnode->vSend.empty())
-                pnode->nLastSendEmpty = GetTime();
+            {
+                // vSend is filled by the message thread under cs_vSend; if it is busy the buffer is not idle anyway
+                TRY_LOCK(pnode->cs_vSend, lockSendIdle);
+                if (lockSendIdle && pnode->vSend.empty())
+                    pnode->nLastSendEmpty = GetTime();
+            }
             if (GetTime() - pnode->nTimeConnected > 60)
             {
                 if (pnode->nLastRecv == 0 || pnode->nLastSend == 0)
@@ -1596,7 +1617,7 @@ void ThreadOpenConnections2(void* parg)
         for (int64 nLoop = 0;; nLoop++)
         {
             ProcessOneShot();
-            for (string strAddr : mapMultiArgs["-connect"])
+            for (string strAddr : GetMultiArgs("-connect"))
             {
                 CAddress addr;
                 OpenNetworkConnection(addr, nullptr, strAddr.c_str());
@@ -1925,6 +1946,8 @@ void ThreadMessageHandler2(void* parg)
         // we're sleeping, but we must always check fShutdown after doing this.
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]--;
         Sleep(100);
+        // fRequestShutdown is only set by the SIGTERM/SIGINT handler: an ordinary stop, which exits 0 (a fatal error asks for
+        // its own non-zero status through StartShutdown(1), and the first non-zero request wins)
         if (fRequestShutdown)
             StartShutdown();
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]++;
@@ -2136,7 +2159,7 @@ void StartNode(void* parg)
     // Initiate outbound connections from -addnode (and later `addnode` RPC calls)
     {
         LOCK(cs_vAddedNodes);
-        vAddedNodes = mapMultiArgs["-addnode"];
+        vAddedNodes = GetMultiArgs("-addnode");
     }
     if (!CreateThread(ThreadOpenAddedConnections, nullptr))
         LogPrintf("Error: CreateThread(ThreadOpenAddedConnections) failed\n");

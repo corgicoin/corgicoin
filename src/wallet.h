@@ -144,6 +144,8 @@ public:
     bool fFileBacked = false;
 
     std::set<int64> setKeyPool;
+    bool fDeferKeySync = false;         // under cs_wallet: a refill of the key pool syncs once at its end, not for each key
+    void SyncKeys();                    // new keys on the disk before they are used
 
     /** Transactions given up with abandontransaction: while unconfirmed they are not tracked again if a peer relays
      *  them, and their inputs stay available. Persisted as "abandoned" records. */
@@ -261,7 +263,9 @@ public:
     // Derive the key for one master key from the passphrase, decrypt the master key and unlock the keystore with it
     bool UnlockWithMasterKey(const SecureString& strWalletPassphrase, const CMasterKey& kMasterKey, CKeyingMaterial& vMasterKeyOut);
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
-    bool EncryptWallet(const SecureString& strWalletPassphrase);
+    /** Encrypt the wallet. The file is then rewritten so that BDB leaves no unencrypted key in slack space; the rewrite can fail
+     *  after the encryption is already committed, and *pfRewritten (if given) says whether it did not. */
+    bool EncryptWallet(const SecureString& strWalletPassphrase, bool* pfRewritten = nullptr);
 
     void MarkDirty();
     bool AddToWallet(const CWalletTx& wtxIn);

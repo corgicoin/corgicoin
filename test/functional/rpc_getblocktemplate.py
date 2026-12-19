@@ -25,9 +25,7 @@ class GetBlockTemplateTest(CorgiTestFramework):
         assert_equal(node.getblocktemplate({})["height"], 1)
         assert_raises_rpc_error(-8, None, node.getblocktemplate, "template")
 
-        # no longpollid: under BIP 22 a client that sees one sends it back and expects the call to wait, and this one
-        # cannot (it would hold cs_main for the whole poll), so those clients would busy-loop on it
-        assert "longpollid" not in t
+        assert t["longpollid"].startswith(t["previousblockhash"])        # what a long poll waits for: rpc_pool_features.py
 
         self.log("submit: duplicate, undecodable data, rejected")
         raw = []
@@ -42,7 +40,7 @@ class GetBlockTemplateTest(CorgiTestFramework):
         assert_raises_rpc_error(-22, None, node.getblocktemplate, {"mode": "submit", "data": "00"})
         assert_raises_rpc_error(-22, None, node.getblocktemplate, {"mode": "submit"})
         corrupt = raw[1][:-8] + ("00000000" if raw[1][-8:] != "00000000" else "ffffffff")
-        assert_equal(node.getblocktemplate({"mode": "submit", "data": corrupt}), "rejected")
+        assert_equal(node.getblocktemplate({"mode": "submit", "data": corrupt}), "bad-txnmrklroot")
 
 
 if __name__ == "__main__":

@@ -188,10 +188,28 @@ bool CWallet::SetHDSeedFromMnemonic(const std::string& mnemonicIn, std::string& 
             strError = "Failed to commit the HD seed to the wallet file";
             return false;
         }
+        SyncKeys();
     }
     else
         SetMinVersion(HDWalletFeature());
     return true;
+}
+
+void CWallet::SyncKeys()
+{
+    if (fFileBacked && !fDeferKeySync && !CWalletDB(strWalletFile).Sync())
+        throw std::runtime_error("CWallet::SyncKeys() : could not write the wallet to disk");
+}
+
+namespace {
+// defers SyncKeys for the keys made while it lives
+struct CDeferKeySync
+{
+    bool& flag;
+    const bool fBefore;
+    CDeferKeySync(bool& flagIn) : flag(flagIn), fBefore(flagIn) { flag = true; }
+    ~CDeferKeySync() { flag = fBefore; }
+};
 }
 
 CPubKey CWallet::GenerateNewKey()
@@ -221,6 +239,7 @@ CPubKey CWallet::GenerateNewKey()
         nHDExternalIndex++;
         if (fFileBacked && !CWalletDB(strWalletFile).WriteHDChain(nHDExternalIndex))
             throw std::runtime_error("CWallet::GenerateNewKey() : could not save the HD index");
+        SyncKeys();
         if (fCompressed)
             SetMinVersion(WalletFeature::FEATURE_COMPRPUBKEY);
         return key.GetPubKey();
@@ -280,8 +299,9 @@ bool CWallet::AddKey(const CKey& key)
         return false;
     if (!fFileBacked)
         return true;
-    if (!IsCrypted())
-        return CWalletDB(strWalletFile).WriteKey(key.GetPubKey(), key.GetPrivKey());
+    if (!IsCrypted() && !CWalletDB(strWalletFile).WriteKey(key.GetPubKey(), key.GetPrivKey()))
+        return false;
+    SyncKeys();
     return true;
 }
 
@@ -645,7 +665,7 @@ bool CWallet::SetMaxVersion(int nVersion)
     return true;
 }
 
-bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
+bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bool* pfRewritten)
 {
     if (IsCrypted())
         return false;
@@ -770,7 +790,11 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
         // Need to completely rewrite the wallet file; if we don't, bdb might keep
         // bits of the unencrypted private key in slack space in the database file.
-        RewriteWalletStorage(strWalletFile);
+        const bool fRewritten = RewriteWalletStorage(strWalletFile);
+        if (!fRewritten)
+            LogPrintf("EncryptWallet() : the wallet is encrypted, but %s could not be rewritten: the old file may still hold unencrypted keys in free space\n", strWalletFile.c_str());
+        if (pfRewritten)
+            *pfRewritten = fRewritten;
 
     }
     NotifyStatusChanged(this);
@@ -1005,16 +1029,10 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
             if (!strCmd.empty())
             {
                 boost::replace_all(strCmd, "%s", hash.GetHex());
-                // a rescan can start thousands of these at once: running out of threads must not throw into AddToWallet's callers
-                try
-                {
-                    std::thread t(runCommand, strCmd);
-                    t.detach();
-                }
-                catch (const std::system_error& e)
-                {
-                    LogPrintf("-walletnotify: could not start the command for %s: %s\n", hash.ToString().c_str(), e.what());
-                }
+                // a rescan can produce thousands of these at once: they are queued and run a few at a time, and a failure
+                // here must not throw into AddToWallet's callers
+                if (!QueueNotifyCommand(strCmd))
+                    LogPrintf("-walletnotify: could not queue the command for %s\n", hash.ToString().c_str());
             }
         }
 #ifndef QT_GUI
@@ -2020,6 +2038,11 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64> >& vecSend, CW
                     {
                         // Reserve a new key pair from key pool
                         CPubKey vchPubKey = reservekey.GetReservedKey();
+                        if (!vchPubKey.IsValid())
+                        {
+                            LogPrintf("CreateTransaction(): no key for the change: the key pool is empty and the wallet has no default key\n");
+                            return false;
+                        }
                         scriptChange.SetDestination(vchPubKey.GetID());
                     }
 
@@ -2431,12 +2454,16 @@ bool CWallet::NewKeyPool()
             return false;
 
         int64 nKeys = max(GetArg("-keypool", 100), static_cast<int64>(0));
-        for (int i = 0; i < nKeys; i++)
         {
-            int64 nIndex = i+1;
-            walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey()));
-            setKeyPool.insert(nIndex);
+            CDeferKeySync defer(fDeferKeySync);
+            for (int i = 0; i < nKeys; i++)
+            {
+                int64 nIndex = i+1;
+                walletdb.WritePool(nIndex, CKeyPool(GenerateNewKey()));
+                setKeyPool.insert(nIndex);
+            }
         }
+        SyncKeys();
         LogPrintf("CWallet::NewKeyPool wrote %" PRI64d " new keys\n", nKeys);
     }
     return true;
@@ -2480,15 +2507,22 @@ bool CWallet::TopUpKeyPool()
 
         // Top up key pool
         unsigned int nTargetSize = max(GetArg("-keypool", 100), 0LL);
-        while (setKeyPool.size() < (nTargetSize + 1))
+        if (setKeyPool.size() < nTargetSize + 1)
         {
-            int64 nEnd = 1;
-            if (!setKeyPool.empty())
-                nEnd = *(--setKeyPool.end()) + 1;
-            if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
-                throw runtime_error("TopUpKeyPool() : writing generated key failed");
-            setKeyPool.insert(nEnd);
-            LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, (int)setKeyPool.size());
+            {
+                CDeferKeySync defer(fDeferKeySync);
+                while (setKeyPool.size() < (nTargetSize + 1))
+                {
+                    int64 nEnd = 1;
+                    if (!setKeyPool.empty())
+                        nEnd = *(--setKeyPool.end()) + 1;
+                    if (!walletdb.WritePool(nEnd, CKeyPool(GenerateNewKey())))
+                        throw runtime_error("TopUpKeyPool() : writing generated key failed");
+                    setKeyPool.insert(nEnd);
+                    LogPrintf("keypool added key %" PRI64d ", size=%d\n", nEnd, (int)setKeyPool.size());
+                }
+            }
+            SyncKeys();
         }
     }
     return true;
@@ -2606,7 +2640,7 @@ CPubKey CReserveKey::GetReservedKey()
             vchPubKey = pwallet->vchDefaultKey;
         }
     }
-    assert(vchPubKey.IsValid());
+    // may be invalid: no key in the pool, nor a default key; the callers say so
     return vchPubKey;
 }
 

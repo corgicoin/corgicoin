@@ -22,7 +22,7 @@
 using namespace std;
 using namespace boost;
 
-unsigned int nWalletDBUpdated;
+std::atomic<unsigned int> nWalletDBUpdated(0);
 
 //
 // CDB
@@ -619,7 +619,7 @@ bool CTxDB::LoadBlockIndex()
     nBestHeight = pindexBest->nHeight;
     bnBestChainWork = pindexBest->bnChainWork;
     LogPrintf("LoadBlockIndex(): hashBestChain=%s  height=%d  date=%s\n",
-      hashBestChain.ToString().substr(0,20).c_str(), nBestHeight,
+      hashBestChain.ToString().substr(0,20).c_str(), nBestHeight.load(),
       DateTimeStrFormat("%x %H:%M:%S", pindexBest->GetBlockTime()).c_str());
 
     // Load bnBestInvalidWork, OK if it doesn't exist
@@ -649,7 +649,9 @@ bool CTxDB::LoadBlockIndex()
         if (fRequestShutdown || pindex->nHeight < nBestHeight-nCheckDepth)
             break;
         CBlock block;
-        if (!block.ReadFromDisk(pindex))
+        // read without the merkle check that ReadFromDisk(pindex) makes: a damaged block is for the checks below to find, so that
+        // the chain can be moved back past it
+        if (!block.ReadFromDisk(pindex->nFile, pindex->nBlockPos) || block.GetHash() != pindex->GetBlockHash())
             return LogError("LoadBlockIndex() : block.ReadFromDisk failed");
         // check level 1: verify block validity
         if (nCheckLevel>0 && !block.CheckBlock())
@@ -756,7 +758,8 @@ bool CTxDB::LoadBlockIndex()
         if (!block.ReadFromDisk(pindexFork))
             return LogError("LoadBlockIndex() : block.ReadFromDisk failed");
         CTxDB txdb;
-        block.SetBestChain(txdb, pindexFork);
+        if (!block.SetBestChain(txdb, pindexFork))
+            return LogError("LoadBlockIndex() : cannot move the best chain back to block %d: the block above it is damaged and cannot be undone. Start with -reindex to rebuild from the block files (the damaged block is left out and fetched again from peers), or restore the block files from a backup", pindexFork->nHeight);
     }
 
     return true;
@@ -1012,6 +1015,25 @@ bool CBanDB::Write(const std::map<CNetAddr, int64>& banMap)
 bool CBanDB::Read(std::map<CNetAddr, int64>& banMap)
 {
     return ReadChecksummedFile(pathBanlist, "banlist.dat", banMap);
+}
+
+//
+// CMempoolDB
+//
+
+CMempoolDB::CMempoolDB()
+{
+    pathMempool = GetDataDir() / "mempool.dat";
+}
+
+bool CMempoolDB::Write(const Contents& contents)
+{
+    return WriteChecksummedFile(pathMempool, "mempool.dat", contents);
+}
+
+bool CMempoolDB::Read(Contents& contents)
+{
+    return ReadChecksummedFile(pathMempool, "mempool.dat", contents);
 }
 
 //

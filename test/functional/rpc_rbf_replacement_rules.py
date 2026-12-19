@@ -15,7 +15,8 @@ from test_framework import CorgiTestFramework, assert_equal, assert_raises_rpc_e
 
 class RBFRulesTest(CorgiTestFramework):
     num_nodes = 2
-    extra_args = [["-mempoolreplacement"], ["-mempoolreplacement=0"]]
+    extra_args = [["-mempoolreplacement", "-limitancestorcount=1000", "-limitdescendantcount=1000"],          # the eviction limit is tested past the chain limits
+                  ["-mempoolreplacement=0"]]
 
     def raw(self, node, coins, outputs, signal=False):
         """A signed transaction spending whole coins (dicts with txid/vout) into outputs {address: amount}; signalling replaceability or not."""
@@ -114,7 +115,7 @@ class RBFRulesTest(CorgiTestFramework):
         self.log("-mempoolreplacement=0: a conflict is never replaced, however much it pays")
         bcoin = [x for x in b.listunspent() if x["amount"] > 100][0]
         first = b.sendrawtransaction(self.spend(b, bcoin, b.getnewaddress(), 2))
-        assert_raises_rpc_error(-22, "txn-mempool-conflict", b.sendrawtransaction, self.spend(b, bcoin, b.getnewaddress(), 1000))
+        assert_raises_rpc_error(-22, "txn-mempool-conflict", b.sendrawtransaction, self.spend(b, bcoin, b.getnewaddress(), 99))    # (the coin may be little over 100: rewards vary)
         assert_equal(b.getrawmempool(), [first])
 
 

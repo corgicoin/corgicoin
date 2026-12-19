@@ -28,6 +28,10 @@ namespace boost {
 #include <filesystem>
 #include <fstream>
 #include <boost/thread.hpp>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <stdarg.h>
@@ -61,11 +65,18 @@ using namespace std;
 
 map<string, string> mapArgs;
 map<string, vector<string> > mapMultiArgs;
+
+const std::vector<std::string>& GetMultiArgs(const std::string& strArg)
+{
+    static const std::vector<std::string> vEmpty;
+    std::map<std::string, std::vector<std::string> >::const_iterator it = mapMultiArgs.find(strArg);
+    return it == mapMultiArgs.end() ? vEmpty : it->second;
+}
 bool fDebug = false;
 bool fDebugNet = false;
 bool fPrintToConsole = false;
 bool fPrintToDebugger = false;
-bool fRequestShutdown = false;
+std::atomic<bool> fRequestShutdown(false);
 std::atomic<bool> fShutdown(false);
 bool fDaemon = false;
 bool fServer = false;
@@ -155,6 +166,7 @@ std::string LogLineToJson(const std::string& strLine, int64 nTime)
 }
 CMedianFilter<int64> vTimeOffsets(200,0);
 bool fReopenDebugLog = false;
+uint64_t nDebugLogMaxBytes = 0;
 
 // Init openssl library multithreading support
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -338,6 +350,18 @@ int OutputDebugStringF(const char* pszFormat, ...)
                 std::filesystem::path pathDebug = GetDataDir() / "debug.log";
                 if (freopen(pathDebug.string().c_str(),"a",fileout) != nullptr)
                     setbuf(fileout, nullptr); // unbuffered
+            }
+
+            // -debuglogmaxkb: closed before it is renamed, which Windows insists on
+            if (nDebugLogMaxBytes && static_cast<uint64_t>(ftell(fileout)) > nDebugLogMaxBytes)
+            {
+                const std::filesystem::path pathDebug = GetDataDir() / "debug.log";
+                fclose(fileout);
+                RenameOver(pathDebug, GetDataDir() / "debug.log.old");
+                fileout = fopen(pathDebug.string().c_str(), "a");
+                if (!fileout)
+                    return ret;
+                setbuf(fileout, nullptr);
             }
 
             // Format first, then stamp: whether a message ended its line has to be read from the text that is
@@ -1314,25 +1338,43 @@ void CreatePidFile(const std::filesystem::path &path, pid_t pid)
     }
 }
 
+#ifndef WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 bool RenameOver(std::filesystem::path src, std::filesystem::path dest)
 {
 #ifdef WIN32
     return MoveFileExA(src.string().c_str(), dest.string().c_str(),
                       MOVEFILE_REPLACE_EXISTING);
 #else
-    int rc = std::rename(src.string().c_str(), dest.string().c_str());
-    return (rc == 0);
+    if (std::rename(src.string().c_str(), dest.string().c_str()) != 0)
+        return false;
+    // the new name is in the directory, which has to reach the disk too
+    const std::filesystem::path dir = dest.has_parent_path() ? dest.parent_path() : std::filesystem::path(".");
+    int fd = open(dir.string().c_str(), O_RDONLY);
+    if (fd >= 0)
+    {
+        fsync(fd);
+        close(fd);
+    }
+    return true;
 #endif /* WIN32 */
 }
 
-void FileCommit(FILE *fileout)
+bool FileCommit(FILE *fileout)
 {
-    fflush(fileout);                // harmless if redundantly called
+    bool fOk = fflush(fileout) == 0;    // harmless if redundantly called
 #ifdef WIN32
-    _commit(_fileno(fileout));
+    fOk = _commit(_fileno(fileout)) == 0 && fOk;
+#elif defined(__APPLE__)
+    // on macOS fsync leaves the data in the drive's cache
+    fOk = (fcntl(fileno(fileout), F_FULLFSYNC, 0) == 0 || fsync(fileno(fileout)) == 0) && fOk;
 #else
-    fsync(fileno(fileout));
+    fOk = fsync(fileno(fileout)) == 0 && fOk;
 #endif
+    return fOk && !ferror(fileout);
 }
 
 int GetFilesize(FILE* file)
@@ -1352,8 +1394,10 @@ void ShrinkDebugFile(uint64_t nMaxBytes)
     std::filesystem::path pathLog = GetDataDir() / "debug.log";
     std::error_code ecSize;
     const uintmax_t nSize = std::filesystem::file_size(pathLog, ecSize);
-    FILE* file = ecSize ? nullptr : fopen(pathLog.string().c_str(), "r");
-    if (file && nSize > nMaxBytes)
+    // opened only when it is to be shrunk: a small log used to be left open for the life of the node, and Windows does not
+    // let a file that is open like that be renamed (-debuglogmaxkb, or an operator moving it aside)
+    FILE* file = ecSize || nSize <= nMaxBytes ? nullptr : fopen(pathLog.string().c_str(), "r");
+    if (file)
     {
         // Restart the file with some of the end
         char pch[200000];
@@ -1583,4 +1627,77 @@ void RenameThread(const char* name)
     // Prevent warnings for unused parameters...
     (void)name;
 #endif
+}
+
+// -blocknotify and -walletnotify commands run on a few worker threads fed by a queue. A rescan or a burst of wallet
+// transactions used to start one thread and one process for each command at once, without a limit.
+namespace {
+class NotifyQueue
+{
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::string> q;
+    int nWorkers = 0;
+    int nIdle = 0;
+    bool fDropLogged = false;
+    static const int MAX_WORKERS = 8;
+    static const size_t MAX_QUEUED = 10000;
+
+    void Worker()
+    {
+        for (;;)
+        {
+            std::string cmd;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                nIdle++;
+                cv.wait(lock, [this] { return !q.empty(); });
+                nIdle--;
+                cmd = std::move(q.front());
+                q.pop_front();
+            }
+            runCommand(cmd);
+        }
+    }
+
+public:
+    bool Push(const std::string& cmd)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (q.size() >= MAX_QUEUED)
+        {
+            if (!fDropLogged)
+                LogPrintf("notify commands: %u are waiting to run, dropping new ones until they catch up\n", (unsigned)q.size());
+            fDropLogged = true;
+            return false;
+        }
+        fDropLogged = false;
+        q.push_back(cmd);
+        if (nIdle == 0 && nWorkers < MAX_WORKERS)
+        {
+            try
+            {
+                std::thread(&NotifyQueue::Worker, this).detach();
+                nWorkers++;
+            }
+            catch (const std::system_error& e)
+            {
+                LogPrintf("notify commands: could not start a worker thread: %s\n", e.what());
+                if (nWorkers == 0)
+                {
+                    q.pop_back();
+                    return false;
+                }
+            }
+        }
+        cv.notify_one();
+        return true;
+    }
+};
+}
+
+bool QueueNotifyCommand(const std::string& strCommand)
+{
+    static NotifyQueue* pQueue = new NotifyQueue;       // never destroyed: its workers run until the process ends
+    return pQueue->Push(strCommand);
 }

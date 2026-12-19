@@ -21,6 +21,7 @@
 #include "zmqnotify.h"
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <boost/interprocess/sync/file_lock.hpp>
 
 #ifndef WIN32
@@ -38,16 +39,28 @@ CClientUIInterface uiInterface;
 // Shutdown
 //
 
+// The status the process exits with. 0 unless a start-up error or a fatal error in a worker thread asked for another
+// (StartShutdown(1), or the failed start in AppInit): the first non-zero request wins, and a later clean "stop" cannot clear it.
+static std::atomic<int> nExitStatus(0);
+
+static void RequestExitStatus(int nStatus)
+{
+    int nExpected = 0;
+    if (nStatus != 0)
+        nExitStatus.compare_exchange_strong(nExpected, nStatus);
+}
+
 void ExitTimeout(void* parg)
 {
 #ifdef WIN32
     Sleep(5000); // Wait 5s for graceful shutdown before forcing process exit
-    ExitProcess(0);
+    ExitProcess(nExitStatus);
 #endif
 }
 
-void StartShutdown()
+void StartShutdown(int nExitCode)
 {
+    RequestExitStatus(nExitCode);
 #ifdef QT_GUI
     // ensure we leave the Qt main loop for a clean GUI exit (Shutdown() is called in bitcoin.cpp afterwards)
     uiInterface.QueueShutdown();
@@ -82,6 +95,7 @@ void Shutdown(void* parg)
         nTransactionsUpdated++;
         bitdb.Flush(false);
         StopNode();
+        DumpMempool();
         ZMQShutdown();
         // the wallet threads that StopNode does not count (flush, key pool top-up, relock timer) must be gone before the
         // wallet is freed and exit() destroys the mutexes they lock
@@ -102,7 +116,7 @@ void Shutdown(void* parg)
         // destructors while threads that StopNode does not count (the external IP lookup, a late log line) may still lock the
         // mutexes being destroyed: an intermittent abort at exit ("mutex lock failed", status -6)
         fflush(nullptr);
-        std::_Exit(0);
+        std::_Exit(nExitStatus);
 #endif
     }
     else
@@ -143,6 +157,7 @@ bool AppInit(int argc, char* argv[])
         if (!std::filesystem::is_directory(GetDataDir(false)))
         {
             fprintf(stderr, "Error: Specified directory does not exist\n");
+            RequestExitStatus(1);   // Shutdown does not return: the status has to be set first
             Shutdown(nullptr);
         }
         ReadConfigFile(mapArgs, mapMultiArgs);
@@ -186,7 +201,13 @@ bool AppInit(int argc, char* argv[])
         fRet = false;
     }
     if (!fRet)
+    {
+        // A start that was refused or failed is an error to whatever started the daemon; a SIGTERM/SIGINT that arrived
+        // during start-up is an ordinary stop (status 0), as it is once the node is running.
+        if (!fRequestShutdown)
+            RequestExitStatus(1);
         Shutdown(nullptr);
+    }
     return fRet;
 }
 
@@ -232,7 +253,61 @@ bool static Bind(const CService &addr, bool fError = true) {
     return true;
 }
 
+// Written beside, synced and renamed into place: a half-written one would stop the node from starting
+static bool WriteReindexPending(const std::filesystem::path& path, const std::string& strStage, const std::string& strFolder)
+{
+    const std::filesystem::path pathNew = path.string() + ".new";
+    FILE* file = fopen(pathNew.string().c_str(), "wb");
+    if (!file)
+        return false;
+    bool fOk = fprintf(file, "%s %s\n", strStage.c_str(), strFolder.c_str()) > 0 && fflush(file) == 0;
+    FileCommit(file);
+    fOk = fclose(file) == 0 && fOk;
+    return fOk && RenameOver(pathNew, path);
+}
+
 // Core-specific options shared between UI and daemon
+// peers.dat, banlist.dat and anchors.dat are written beside, under a name ending in four hex digits, and renamed into place.
+// A node that died in between left that file, and nothing removed it. Called under the data directory lock.
+static void RemoveLeftoverTempFiles()
+{
+    std::error_code ec;
+    std::vector<std::filesystem::path> vLeft;
+    for (std::filesystem::directory_iterator it(GetDataDir(), ec), end; !ec && it != end; it.increment(ec))
+    {
+        const std::string name = it->path().filename().string();
+        for (const char* prefix : {"peers.dat.", "banlist.dat.", "anchors.dat."})
+            if (name.size() == strlen(prefix) + 4 && name.compare(0, strlen(prefix), prefix) == 0 &&
+                name.find_first_not_of("0123456789abcdef", strlen(prefix)) == std::string::npos)
+                vLeft.push_back(it->path());
+    }
+    for (const std::filesystem::path& path : vLeft)
+    {
+        LogPrintf("Removing %s, left by a write that did not finish\n", path.filename().string().c_str());
+        std::filesystem::remove(path, ec);
+    }
+}
+
+// The file "version" in the data directory: the newest release that has run on it. Only reported: it changes nothing.
+static void StampDataDirVersion()
+{
+    const std::filesystem::path path = GetDataDir() / "version";
+    int nSeen = 0;
+    {
+        std::ifstream file(path);
+        file >> nSeen;
+    }
+    if (nSeen > CLIENT_VERSION)
+    {
+        LogPrintf("Warning: this data directory has been used by a newer release (%d, this is %d)\n", nSeen, CLIENT_VERSION);
+        return;
+    }
+    if (nSeen == CLIENT_VERSION)
+        return;
+    std::ofstream file(path, std::ios::trunc);
+    file << CLIENT_VERSION << "\n";
+}
+
 std::string HelpMessage()
 {
     string strUsage = _("Options:") + "\n" +
@@ -241,6 +316,7 @@ std::string HelpMessage()
         "  -gen                   " + _("Generate coins") + "\n" +
         "  -gen=0                 " + _("Don't generate coins") + "\n" +
         "  -datadir=<dir>         " + _("Specify data directory") + "\n" +
+        "  -reindex               " + _("Rebuild the block index and chain state from the block files (the old files are kept in a reindex-<time> folder)") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 25)") + "\n" +
         "  -dbmaxlocks=<n>        " + _("Set the Berkeley DB lock table size, which bounds how big a block or reorganisation can be (default: 537000)") + "\n" +
         "  -dblogsize=<n>         " + _("Set database disk log size in megabytes (default: 100)") + "\n" +
@@ -289,13 +365,18 @@ std::string HelpMessage()
         "  -logformat=<fmt>       " + _("debug.log line format: text (default) or json (one object per line, with time and msg)") + "\n" +
         "  -logips=<0|1>          " + _("Write peers' public IPv4 addresses to the log; 0 replaces them by [ip], keeping private and loopback ones. IPv6 and onion addresses are always written (default: 1)") + "\n" +
         "  -printtoconsole        " + _("Send trace/debug info to console instead of debug.log file") + "\n" +
+        "  -debuglogmaxkb=<n>     " + _("While running, move debug.log to debug.log.old when it passes <n> thousand bytes (default: 0, never)") + "\n" +
 #ifdef WIN32
         "  -printtodebugger       " + _("Send trace/debug info to debugger") + "\n" +
 #endif
         "  -anchors=<0|1>         " + _("Keep up to two outbound peers across a restart (anchors.dat) and connect to them first (default: 1, 0 on regtest)") + "\n" +
+        "  -persistmempool        " + _("Keep the memory pool across a restart (mempool.dat) (default: 0)") + "\n" +
         "  -rpcuser=<user>        " + _("Username for JSON-RPC connections") + "\n" +
         "  -rpcpassword=<pw>      " + _("Password for JSON-RPC connections") + "\n" +
         "  -rpcauth=<u>:<salt>$<hash> " + _("A login for JSON-RPC that holds no password: <hash> is the hex of HMAC-SHA256 of the password with <salt> as key (contrib/rpcauth.py makes the line). May be given more than once") + "\n" +
+        "  -rpcwhitelist=<u>:<m>,... " + _("The only JSON-RPC methods the user <u> may call; users no line names may call all of them. May be given more than once") + "\n" +
+        "  -rpcratelimit=<n>      " + _("Allow each RPC login <n> calls a second, with bursts of twice that (default: 0, no limit)") + "\n" +
+        "  -rpcunixsocket=<path>  " + _("Also serve RPC on a Unix socket only its owner may use; a relative path is inside the data directory, and the client given the same option connects through it (not on Windows)") + "\n" +
         "  -norpccookie           " + _("Without -rpcuser and -rpcpassword, refuse to serve RPC instead of making a cookie file (<datadir>/.cookie) the client reads") + "\n" +
         "  -rpcmaxauthfailures=<n> " + _("Refuse a client address for a minute after <n> failed logins (default: 20)") + "\n" +
         "  -rpcport=<port>        " + _("Listen for JSON-RPC connections on <port> (default: 62555)") + "\n" +
@@ -303,8 +384,11 @@ std::string HelpMessage()
         "  -rpcservertimeout=<n>  " + _("Close a JSON-RPC connection that makes no progress for <n> seconds (default: 30)") + "\n" +
         "  -rpcmaxbody=<n>        " + _("Largest JSON-RPC request body accepted, in bytes (default: 8388608)") + "\n" +
         "  -rpcmaxconnections=<n> " + _("Most JSON-RPC connections served at once; more get HTTP 503 (default: 64)") + "\n" +
+        "  -rpcmaxbatch=<n>       " + _("Most requests in one JSON-RPC batch (default: 1000)") + "\n" +
+        "  -rpcmaxreply=<n>       " + _("Stop running the requests of a batch once its replies pass <n> bytes (default: 67108864)") + "\n" +
         "  -rpcbind=<ip>          " + _("Listen for JSON-RPC connections on this address only (repeatable; default: loopback, or every interface if -rpcallowip is set)") + "\n" +
         "  -rpcconnect=<ip>       " + _("Send commands to node running on <ip> (default: 127.0.0.1)") + "\n" +
+        "  -walletbackupdir=<dir> " + _("Write a copy of an encrypted wallet into <dir> after its passphrase or keys change (earlier copies stay, and open with the passphrase of their time)") + "\n" +
         "  -walletnotify=<cmd>    " + _("Execute command when a wallet transaction is new or changes (%s in cmd is replaced by the transaction id)") + "\n" +
         "  -blockmaxsize=<n>      " + _("Largest block, in bytes, this node makes (default: the most it may, 500000)") + "\n" +
         "  -blockprioritysize=<n> " + _("Bytes of each block it fills with the highest-priority (old, large-valued) transactions before it goes by fee per byte (default: 27000)") + "\n" +
@@ -315,6 +399,8 @@ std::string HelpMessage()
         "  -feefilter=<n>         " + _("Ask peers (protocol 70013) not to announce transactions that pay less than n satoshi per kB; 0 asks nothing (default: 0)") + "\n" +
         "  -coinsvalidate         " + _("Check the inputs of a block against the unspent-output database (chainstate) instead of reading the transactions they spend from the block files (regtest only in this release, default: 0; the database is checked against the index either way, see gettxoutsetinfo)") + "\n" +
         "  -mempoolreplacement    " + _("Let a transaction that pays more replace one in the pool that signalled it can be replaced (BIP 125, see doc/replace-by-fee.md; wallets report bip125-replaceable; default: 0 in this release)") + "\n" +
+        "  -limitancestorcount=<n>   " + _("With -mempoolreplacement, the longest chain of unconfirmed transactions accepted, the new one included (default: 25)") + "\n" +
+        "  -limitdescendantcount=<n> " + _("With -mempoolreplacement, the most unconfirmed transactions that may hang on one, itself included (default: 25)") + "\n" +
         "  -walletrbf             " + _("Send the wallet's transactions as replaceable, so that bumpfee can raise their fee (default: 0)") + "\n" +
         "  -headersfirst          " + _("Download the block headers first, check them, then fetch the blocks from several peers at once (default: 0, the old one-peer getblocks sync)") + "\n" +
         "  -headersynctimeout=<n> " + _("Seconds a peer may take to answer a request for headers before it is dropped and the others are synced with getblocks for a while (headers-first sync; default: 120)") + "\n" +
@@ -326,6 +412,7 @@ std::string HelpMessage()
         "  -zmqpubrawblock=<address>  " + _("Publish each new best block, serialized") + "\n" +
         "  -zmqpubhashtx=<address>    " + _("Publish the txid of each transaction entering the memory pool or a block") + "\n" +
         "  -zmqpubrawtx=<address>     " + _("Publish each such transaction, serialized") + "\n" +
+        "  -wallet=<file>         " + _("Wallet file in the data directory (default: wallet.dat; a name that ends in .sqlite is a SQLite wallet, in a build with SQLite; corgicoin-wallet-migrate writes one from a wallet.dat)") + "\n" +
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
         "  -hdrestoregap=<n>      " + _("How many keys past the last used one sethdseed derives and looks for when restoring a phrase (default: 1000)") + "\n" +
@@ -335,8 +422,10 @@ std::string HelpMessage()
         "  -walletkdf=scrypt      " + _("Derive the wallet passphrase key with scrypt (memory hard) when encrypting or changing the passphrase. Releases before 4.11 cannot open such a wallet; a wallet that has it keeps it (default: the older iterated hash)") + "\n" +
         "  -maxtxfee=<amt>        " + _("Refuse to make a transaction that pays more than <amt> in fees (default: 10000)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
+        "  -salvagewallet         " + _("Recover the keys of a damaged wallet.dat into a new file (the old one is kept as a .bak) and rescan") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-6, default: 1)") + "\n" +
+        "  -checkwallet           " + _("Check the wallet's keys at start-up, as verifywallet does, and warn of problems (default: 0)") + "\n" +
         "  -loadblock=<file>      " + _("Imports blocks from external blk000?.dat file") + "\n" +
         "  -?                     " + _("This help message") + "\n";
 
@@ -523,6 +612,14 @@ bool AppInit2()
         bnMinimumChainWork.SetHex(MAINNET_MINIMUM_CHAIN_WORK);
     }
 
+    if (mapArgs.count("-rpcport"))
+    {
+        // the port is an unsigned 16-bit number further down: 65537 would quietly become 1
+        const int64 nPort = GetArg("-rpcport", 0);
+        if (nPort < 1 || nPort > 65535)
+            return InitError(strprintf(_("-rpcport must be a port number between 1 and 65535, not '%s'"), mapArgs["-rpcport"].c_str()));
+    }
+
     if (mapArgs.count("-maxuploadtarget"))
     {
         const int64 nMiB = GetArg("-maxuploadtarget", 0);
@@ -571,6 +668,9 @@ bool AppInit2()
 
     // With -debug the log is kept for looking through, so it is cut only when it is huge
     ShrinkDebugFile(fDebug ? 1000ULL * 1000000 : 10 * 1000000);
+    nDebugLogMaxBytes = static_cast<uint64_t>(std::max<int64>(0, GetArg("-debuglogmaxkb", 0))) * 1000;
+    RemoveLeftoverTempFiles();
+    StampDataDirVersion();
     LogPrintf("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
     LogPrintf("CorgiCoin version %s (%s)\n", FormatFullVersion().c_str(), CLIENT_DATE.c_str());
 
@@ -591,6 +691,23 @@ bool AppInit2()
     LogPrintf("Startup time: %s\n", DateTimeStrFormat("%x %H:%M:%S", GetTime()).c_str());
     LogPrintf("Default data directory %s\n", GetDefaultDataDir().string().c_str());
     LogPrintf("Used data directory %s\n", GetDataDir().string().c_str());
+    {
+        // corgicoin-wallet-migrate works in a .migrate-<time>-<n> directory of the data directory and removes it; one that was killed (SIGKILL,
+        // a power cut) leaves it, with a copy of the wallet in it, keys and all
+        std::error_code ecMigrate;
+        for (std::filesystem::directory_iterator it(GetDataDir(), ecMigrate), end; !ecMigrate && it != end; it.increment(ecMigrate))
+        {
+            std::error_code ecType;
+            if (it->path().filename().string().rfind(".migrate-", 0) == 0 && it->symlink_status(ecType).type() == std::filesystem::file_type::directory)
+            {
+                LogPrintf("Warning: %s was left by corgicoin-wallet-migrate. It may hold a copy of the wallet, keys and all, and can be deleted\n",
+                          it->path().string().c_str());
+                InitWarning(strprintf(_("%s was left by a run of corgicoin-wallet-migrate that did not finish. It may contain a copy of your wallet "
+                                        "with its keys; it is not used, and can be deleted (the next run of the tool also removes it)."),
+                                      it->path().string().c_str()));
+            }
+        }
+    }
     std::ostringstream strErrors;
 
     if (fDaemon)
@@ -607,7 +724,7 @@ bool AppInit2()
 
     if (mapArgs.count("-onlynet")) {
         std::set<enum Network> nets;
-        for (std::string snet : mapMultiArgs["-onlynet"]) {
+        for (std::string snet : GetMultiArgs("-onlynet")) {
             enum Network net = ParseNetwork(snet);
             if (net == NET_UNROUTABLE)
                 return InitError(strprintf(_("Unknown network specified in -onlynet: '%s'"), snet.c_str()));
@@ -665,7 +782,7 @@ bool AppInit2()
     {
         std::string strError;
         if (mapArgs.count("-bind")) {
-            for (std::string strBind : mapMultiArgs["-bind"]) {
+            for (std::string strBind : GetMultiArgs("-bind")) {
                 CService addrBind;
                 if (!Lookup(strBind.c_str(), addrBind, GetListenPort(), false))
                     return InitError(strprintf(_("Cannot resolve -bind address: '%s'"), strBind.c_str()));
@@ -687,7 +804,7 @@ bool AppInit2()
 
     if (mapArgs.count("-externalip"))
     {
-        for (string strAddr : mapMultiArgs["-externalip"]) {
+        for (string strAddr : GetMultiArgs("-externalip")) {
             CService addrLocal(strAddr, GetListenPort(), fNameLookup);
             if (!addrLocal.IsValid())
                 return InitError(strprintf(_("Cannot resolve -externalip address: '%s'"), strAddr.c_str()));
@@ -695,7 +812,7 @@ bool AppInit2()
         }
     }
 
-    for (string strDest : mapMultiArgs["-seednode"])
+    for (string strDest : GetMultiArgs("-seednode"))
         AddOneShot(strDest);
 
     // ********************************************************* Step 6: load blockchain
@@ -708,11 +825,90 @@ bool AppInit2()
         return false;
     }
 
+    // -reindex rebuilds from the block files. They are moved into a folder of their own and read from there, so nothing is ever
+    // appended to a file that is being read. reindex.pending names that folder until the rebuild has finished, so that one that
+    // was stopped carries on at the next start, with or without -reindex.
+    std::vector<std::filesystem::path> vReindexFiles;
+    const std::filesystem::path pathPending = GetDataDir() / "reindex.pending";
+    std::string strStage, strFolder;
+    {
+        std::ifstream filePending(pathPending);
+        filePending >> strStage >> strFolder;
+    }
+    if (std::filesystem::exists(pathPending) && ((strStage != "moving" && strStage != "replaying") || strFolder.rfind("reindex-", 0) != 0))
+        return InitError(strprintf(_("%s is damaged. Remove it, then start with -reindex"), pathPending.string().c_str()));
+    if (strStage.empty() && GetBoolArg("-reindex"))
+    {
+        if (!std::filesystem::exists(GetDataDir() / "blk0001.dat"))
+            return InitError(_("-reindex: there are no block files (blk0001.dat) in the data directory"));
+        strStage = "moving";
+        strFolder = strprintf("reindex-%" PRI64d, GetTime());
+        if (!WriteReindexPending(pathPending, strStage, strFolder))
+            return InitError(strprintf(_("-reindex: cannot write %s"), pathPending.string().c_str()));
+    }
+    if (!strStage.empty())
+    {
+        const std::filesystem::path pathOld = GetDataDir() / strFolder;
+        std::error_code ec;
+        std::filesystem::create_directory(pathOld, ec);
+        if (ec)
+            return InitError(strprintf(_("Cannot create %s for -reindex: %s"), pathOld.string().c_str(), ec.message().c_str()));
+        for (unsigned int n = 1; n < 100000; n++)
+        {
+            const std::string strName = strprintf("blk%04d.dat", n);
+            const std::filesystem::path from = GetDataDir() / strName;
+            const std::filesystem::path to = pathOld / strName;
+            if (strStage == "moving" && !std::filesystem::exists(to) && std::filesystem::exists(from))
+            {
+                std::filesystem::rename(from, to, ec);
+                if (ec)
+                    return InitError(strprintf(_("Cannot move %s for -reindex: %s"), from.string().c_str(), ec.message().c_str()));
+            }
+            if (!std::filesystem::exists(to))
+                break;
+            vReindexFiles.push_back(to);
+        }
+        if (vReindexFiles.empty())
+            return InitError(strprintf(_("-reindex: there are no block files in %s. Remove %s to start without it"), pathOld.string().c_str(), pathPending.string().c_str()));
+        if (strStage == "moving")
+        {
+            if (!bitdb.Open(GetDataDir()))
+                return InitError(_("-reindex: cannot open the database environment"));
+            // keep a copy of the old index beside the old block files, then drop it so that it is built again
+            {
+                LOCK(bitdb.cs_db);
+                bitdb.CloseDb("blkindex.dat");
+                bitdb.mapFileUseCount.erase("blkindex.dat");
+            }
+            bitdb.Flush(false);
+            // a start stopped between this removal and the new marker comes through here again with nothing left to copy or remove, and
+            // dbremove throws for a missing file rather than returning ENOENT
+            if (std::filesystem::exists(GetDataDir() / "blkindex.dat"))
+            {
+                // the copy is the only one kept: if it could not be made, the index is not removed
+                std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec)
+                {
+                    LogPrintf("-reindex: cannot copy blkindex.dat to %s: %s\n", pathOld.string().c_str(), ec.message().c_str());
+                    return InitError(strprintf(_("-reindex: cannot copy the old block index to %s: %s. It was not removed."), pathOld.string().c_str(), ec.message().c_str()));
+                }
+                int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
+                if (ret != 0)
+                    return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
+            }
+            if (!WriteReindexPending(pathPending, "replaying", strFolder))
+                return InitError(strprintf(_("-reindex: cannot write %s"), pathPending.string().c_str()));
+            LogPrintf("-reindex: %u block file(s) moved to %s, block index removed\n", (unsigned)vReindexFiles.size(), pathOld.string().c_str());
+        }
+        else
+            LogPrintf("-reindex: carrying on with the rebuild from %s\n", pathOld.string().c_str());
+    }
+
     uiInterface.InitMessage(_("Loading block index..."));
     LogPrintf("Loading block index...\n");
     nStart = GetTimeMillis();
     if (!LoadBlockIndex())
-        strErrors << _("Error loading blkindex.dat") << "\n";
+        strErrors << _("Error loading blkindex.dat. Start with -reindex to rebuild it from the block files") << "\n";
     else
     {
         LOCK(cs_main);
@@ -769,31 +965,76 @@ bool AppInit2()
     LogPrintf("Loading wallet...\n");
     nStart = GetTimeMillis();
     bool fFirstRun;
+    const std::string strWalletFile = GetArg("-wallet", "wallet.dat");
+    if (!IsPlainFileName(strWalletFile))
+        return InitError(strprintf(_("Invalid -wallet=<file>: '%s' is not a file name in the data directory"), strWalletFile.c_str()));
+    if (IsReservedWalletFileName(strWalletFile))
+        return InitError(strprintf(_("Invalid -wallet=<file>: '%s' is a file of the data directory that is not a wallet"), strWalletFile.c_str()));
+    if (!WalletStorageAvailable(strWalletFile))
+        return InitError(strprintf(_("-wallet=%s is a SQLite wallet, and this build has no usable SQLite (build with -DUSE_SQLITE=ON; the library must be %s or newer)"),
+                                   strWalletFile.c_str(), SqliteMinimumVersionString()));
+    {
+        // A wallet.sqlite beside a wallet.dat that is opened by default: the wallet was migrated, and wallet.dat is now stale (a release that does not
+        // know SQLite wallets would open it without a word, and the new keys and payments are not in it). Say so, and do not start.
+        std::error_code ecSqlite;
+        if (!mapArgs.count("-wallet") && std::filesystem::exists(GetDataDir() / "wallet.sqlite", ecSqlite))
+            return InitError(_("wallet.sqlite exists in the data directory, and no -wallet is given, so wallet.dat would be opened: that is the old wallet. "
+                               "Start with -wallet=wallet.sqlite, or move wallet.sqlite away if wallet.dat is the wallet to use."));
+    }
     {
         // A wallet rewrite keeps the original as wallet.dat.rewrite-orig until the new file is in place (and builds the new one
-        // as wallet.dat.rewrite). If wallet.dat is missing but one of those is there, the process stopped in the
+        // as wallet.dat.rewrite). If the wallet file is missing but one of those is there, the process stopped in the
         // middle of a rewrite: starting now would create a new, empty wallet.dat next to the real one, and the
         // user would see an empty wallet. Stop and say where the wallet is.
-        const std::filesystem::path pathWallet = GetDataDir() / "wallet.dat";
+        const std::filesystem::path pathWallet = GetDataDir() / strWalletFile;
         std::error_code ec;
         if (!std::filesystem::exists(pathWallet, ec))
             for (const char* pszSuffix : {".rewrite-orig", ".rewrite"})
             {
                 const std::filesystem::path pathOther = pathWallet.string() + pszSuffix;
                 if (std::filesystem::exists(pathOther, ec))
-                    return InitError(strprintf(_("wallet.dat is missing, but %s exists: CorgiCoin stopped in the middle of rewriting the wallet. "
-                                                 "Your keys are in that file. Stop CorgiCoin, copy it to wallet.dat, and start again. "
-                                                 "(Not starting, so that a new empty wallet does not hide it.)"), pathOther.string().c_str()));
+                    return InitError(strprintf(_("%s is missing, but %s exists: CorgiCoin stopped in the middle of rewriting the wallet. "
+                                                 "Your keys are in that file. Stop CorgiCoin, copy it to %s, and start again. "
+                                                 "(Not starting, so that a new empty wallet does not hide it.)"), strWalletFile.c_str(), pathOther.string().c_str(), strWalletFile.c_str()));
             }
+        // -salvagewallet builds the new file as <wallet>.salvage.tmp, then renames the original to <wallet>.<time>.bak and the new file
+        // into place. Stopped between the two renames, the wallet file is missing: say where the keys are rather than make an empty wallet.
+        if (!std::filesystem::exists(pathWallet, ec))
+        {
+            const std::filesystem::path pathSalvageTmp = GetDataDir() / SalvageTempFileName(strWalletFile);
+            std::string strBackups;
+            for (std::filesystem::directory_iterator it(GetDataDir(), ec), end; !ec && it != end; it.increment(ec))
+                if (IsSalvageBackupFileName(strWalletFile, it->path().filename().string()))
+                    strBackups += (strBackups.empty() ? "" : ", ") + it->path().string();
+            std::error_code ecTmp;
+            const bool fSalvageTmp = std::filesystem::exists(pathSalvageTmp, ecTmp);
+            if (fSalvageTmp || !strBackups.empty())
+                return InitError(strprintf(_("%s is missing, but %s exists: CorgiCoin stopped in the middle of -salvagewallet, or the wallet was moved away by one. "
+                                             "Your keys are in that file. Stop CorgiCoin, copy the newest .bak (the original wallet)%s to %s, and start again. "
+                                             "(Not starting, so that a new empty wallet does not hide it.)"),
+                                           strWalletFile.c_str(),
+                                           fSalvageTmp ? (pathSalvageTmp.string() + (strBackups.empty() ? "" : ", " + strBackups)).c_str() : strBackups.c_str(),
+                                           fSalvageTmp ? _(" or the salvaged wallet (.salvage.tmp)").c_str() : "",
+                                           strWalletFile.c_str()));
+        }
     }
-    pwalletMain = std::make_unique<CWallet>("wallet.dat");
+    if (GetBoolArg("-salvagewallet"))
+    {
+        if (IsSqliteWalletFile(strWalletFile))
+            return InitError(_("-salvagewallet is for Berkeley DB wallets; a damaged SQLite wallet is recovered with sqlite3's .recover"));
+        std::string strError;
+        if (!SalvageWalletStorage(strWalletFile, strError))
+            return InitError(strprintf(_("-salvagewallet failed: %s."), strError.c_str()));
+        mapArgs["-rescan"] = "1";       // the transactions were not copied: they are found again
+    }
+    pwalletMain = std::make_unique<CWallet>(strWalletFile);
     int nLoadWalletRet = pwalletMain->LoadWallet(fFirstRun);
     if (nLoadWalletRet != DB_LOAD_OK)
     {
         if (nLoadWalletRet == DB_CORRUPT)
-            strErrors << _("Error loading wallet.dat: Wallet corrupted") << "\n";
+            strErrors << strprintf(_("Error loading %s: Wallet corrupted"), strWalletFile.c_str()) << "\n";
         else if (nLoadWalletRet == DB_TOO_NEW)
-            strErrors << _("Error loading wallet.dat: Wallet requires newer version of CorgiCoin") << "\n";
+            strErrors << strprintf(_("Error loading %s: Wallet requires newer version of CorgiCoin"), strWalletFile.c_str()) << "\n";
         else if (nLoadWalletRet == DB_NEED_REWRITE)
         {
             strErrors << _("Wallet needed to be rewritten: restart CorgiCoin to complete") << "\n";
@@ -801,7 +1042,27 @@ bool AppInit2()
             return InitError(strErrors.str());
         }
         else
-            strErrors << _("Error loading wallet.dat") << "\n";
+            strErrors << strprintf(_("Error loading %s"), strWalletFile.c_str()) << "\n";
+    }
+
+    // -checkwallet: the check of the verifywallet RPC, at every start. It reports and does not stop the node: a damaged
+    // wallet is better open, so that what can be spent or dumped still can.
+    if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK && pwalletMain->IsCrypted() && pwalletMain->IsLocked())
+    {
+        // an encrypted wallet starts locked, and its private keys cannot be checked until it is unlocked: not a problem with it
+        LogPrintf("-checkwallet: wallet is encrypted: run verifywallet after walletpassphrase\n");
+    }
+    else if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK)
+    {
+        int nKeys = 0, nHDKeys = 0;
+        std::vector<std::string> vProblems;
+        if (!pwalletMain->VerifyKeys(nKeys, nHDKeys, vProblems))
+            vProblems.push_back("the check could not be run");
+        for (const std::string& strProblem : vProblems)
+            LogPrintf("-checkwallet: %s\n", strProblem.c_str());
+        LogPrintf("-checkwallet: %d keys and %d HD keys checked, %u problems\n", nKeys, nHDKeys, (unsigned)vProblems.size());
+        if (!vProblems.empty())
+            InitWarning(_("The wallet check found problems: see debug.log, and back up wallet.dat before doing anything else"));
     }
 
     if (GetBoolArg("-upgradewallet", fFirstRun))
@@ -842,11 +1103,13 @@ bool AppInit2()
     RegisterWallet(pwalletMain.get());
 
     CBlockIndex *pindexRescan = pindexBest;
-    if (GetBoolArg("-rescan"))
+    if (!vReindexFiles.empty())
+        ;   // the chain is being rebuilt: the wallet is scanned once it has been
+    else if (GetBoolArg("-rescan"))
         pindexRescan = pindexGenesisBlock;
     else
     {
-        CWalletDB walletdb("wallet.dat");
+        CWalletDB walletdb(pwalletMain->strWalletFile);
         CBlockLocator locator;
         if (walletdb.ReadBestBlock(locator))
             pindexRescan = locator.GetBlockIndex();
@@ -856,19 +1119,52 @@ bool AppInit2()
         uiInterface.InitMessage(_("Rescanning..."));
         LogPrintf("Rescanning last %i blocks (from block %i)...\n", pindexBest->nHeight - pindexRescan->nHeight, pindexRescan->nHeight);
         nStart = GetTimeMillis();
+        LOCK(cs_main);      // the network threads are not running yet, but the lock order and the chain walk are the same as everywhere else
         pwalletMain->ScanForWalletTransactions(pindexRescan, true);
         LogPrintf(" rescan      %15" PRI64d "ms\n", GetTimeMillis() - nStart);
     }
 
     // ********************************************************* Step 8: import blocks
 
+    if (!vReindexFiles.empty())
+    {
+        for (const std::filesystem::path& p : vReindexFiles)
+        {
+            FILE *file = fopen(p.string().c_str(), "rb");
+            if (!file)
+                return InitError(strprintf(_("-reindex: cannot open %s"), p.string().c_str()));
+            LoadExternalBlockFile(file);
+            if (fRequestShutdown)
+                break;
+        }
+        if (!fRequestShutdown && pindexGenesisBlock)
+        {
+            uiInterface.InitMessage(_("Rescanning..."));
+            LogPrintf("-reindex: rebuilt to block %d, rescanning the wallet\n", pindexBest->nHeight);
+            {
+                LOCK(cs_main);      // as the rescan above: the same lock order and chain walk as everywhere else
+                pwalletMain->ScanForWalletTransactions(pindexGenesisBlock, true);
+            }
+            std::error_code ec;
+            std::filesystem::remove(GetDataDir() / "reindex.pending", ec);
+            if (ec)
+                LogPrintf("-reindex: cannot remove reindex.pending: %s\n", ec.message().c_str());
+        }
+    }
+
     if (mapArgs.count("-loadblock"))
     {
-        for (string strFile : mapMultiArgs["-loadblock"])
+        for (string strFile : GetMultiArgs("-loadblock"))
         {
             FILE *file = fopen(strFile.c_str(), "rb");
             if (file)
                 LoadExternalBlockFile(file);
+            else
+            {
+                // It used to be skipped without a word, so a mistyped path looked like an import that found nothing to do
+                LogPrintf("-loadblock: cannot open %s\n", strFile.c_str());
+                InitWarning(strprintf(_("Cannot open the -loadblock file %s"), strFile.c_str()));
+            }
         }
     }
 
@@ -892,6 +1188,7 @@ bool AppInit2()
 
     LoadBanlist();
     LoadAnchors();
+    LoadMempool();
 
     // ********************************************************* Step 10: start node
 
@@ -902,7 +1199,7 @@ bool AppInit2()
 
     //// debug print
     LogPrintf("mapBlockIndex.size() = %d\n",   (int)mapBlockIndex.size());
-    LogPrintf("nBestHeight = %d\n",            nBestHeight);
+    LogPrintf("nBestHeight = %d\n",            nBestHeight.load());
     LogPrintf("setKeyPool.size() = %d\n",      (int)pwalletMain->setKeyPool.size());
     LogPrintf("mapWallet.size() = %d\n",       (int)pwalletMain->mapWallet.size());
     LogPrintf("mapAddressBook.size() = %d\n",  (int)pwalletMain->mapAddressBook.size());
@@ -925,7 +1222,10 @@ bool AppInit2()
     LogPrintf("Done loading\n");
 
     // Add wallet transactions that aren't already in a block to mapTransactions
-    pwalletMain->ReacceptWalletTransactions();
+    {
+        LOCK(cs_main);      // the node threads are running by now: this reads the chain and the pool
+        pwalletMain->ReacceptWalletTransactions();
+    }
 
 #if !defined(QT_GUI)
     // Loop until process is exit()ed from shutdown() function,

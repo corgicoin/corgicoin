@@ -46,6 +46,23 @@ class UnlockTimeoutTest(CorgiTestFramework):
         node.dumpprivkey(addr)                          # still unlocked
         assert node.getwalletinfo()["unlocked_until"] > time.time() + 30
 
+        self.log("a shorter timeout does not shorten the unlock (it only ever extends)")
+        node.walletlock()
+        node.walletpassphrase(PASSPHRASE, 60)
+        node.walletpassphrase(PASSPHRASE, 1)
+        time.sleep(3)
+        node.dumpprivkey(addr)
+
+        self.log("a call that lands just as the first timeout runs out is not undone by the relock")
+        # the second call arrives while the thread of the first is at its end: the wallet must stay unlocked for the second
+        for _ in range(10):
+            node.walletlock()
+            node.walletpassphrase(PASSPHRASE, 1)
+            time.sleep(0.95 + 0.02 * _)
+            node.walletpassphrase(PASSPHRASE, 30)
+            time.sleep(1.5)
+            node.dumpprivkey(addr)
+
         self.log("and it relocks when the last timeout is up")
         node.walletlock()
         node.walletpassphrase(PASSPHRASE, 1)

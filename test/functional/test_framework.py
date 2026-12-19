@@ -32,7 +32,7 @@ SKIP_EXIT_CODE = 77   # a test that did not run exits with this (the automake co
 
 # What a sanitizer or an abort prints on stderr. Matching any of these fails the test, whatever its assertions say.
 STDERR_FAILURE = re.compile(
-    r"runtime error:|AddressSanitizer|LeakSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer"
+    r"runtime error:|POTENTIAL DEADLOCK|AddressSanitizer|LeakSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer"
     r"|SUMMARY: \w*Sanitizer|terminate called|Assertion .* failed|\*\*\* stack smashing|glibc detected")
 
 
@@ -123,7 +123,22 @@ class RPCProxy:
         self._auth = "Basic " + base64.b64encode(("%s:%s" % (RPC_USER, RPC_PASS)).encode()).decode()
         self._id = 0
 
+    # One generate call mines this many blocks at most. A bigger count is split here: regtest block times run
+    # ahead of the clock when thousands are mined in a burst, and one long call can pass the RPC timeout on a
+    # loaded machine.
+    GENERATE_BATCH = 100
+
     def call(self, method, *params):
+        if method == "generate" and params and isinstance(params[0], int) and params[0] > self.GENERATE_BATCH:
+            hashes, left = [], params[0]
+            while left > 0:
+                n = min(left, self.GENERATE_BATCH)
+                hashes += self._call("generate", n, *params[1:])
+                left -= n
+            return hashes
+        return self._call(method, *params)
+
+    def _call(self, method, *params):
         self._id += 1
         body = json.dumps({"version": "1.1", "method": method, "params": list(params), "id": self._id},
                           default=lambda d: float(d) if isinstance(d, Decimal) else str(d))
@@ -376,7 +391,11 @@ class CorgiTestFramework:
         if not os.path.isfile(self.options.corgicoind):
             print("corgicoind not found at %r (use --corgicoind)" % self.options.corgicoind)
             sys.exit(2)
-        self.tmpdir = self.options.tmpdir or tempfile.mkdtemp(prefix="corgi_func_")
+        # CI sets CORGI_TEST_TMPROOT so that the datadirs of failed tests (passing ones are removed) are in one place to upload
+        root = os.environ.get("CORGI_TEST_TMPROOT")
+        if root:
+            os.makedirs(root, exist_ok=True)
+        self.tmpdir = self.options.tmpdir or tempfile.mkdtemp(prefix="corgi_func_", dir=root or None)
         ok = False
         try:
             self.setup_nodes()
@@ -407,6 +426,10 @@ class CorgiTestFramework:
             if os.path.exists(n.debug_log):
                 print("---- node%d debug.log (tail) ----" % n.index)
                 with open(n.debug_log, errors="replace") as f:
+                    print("".join(f.readlines()[-40:]))
+            if os.path.exists(n.stderr_log) and os.path.getsize(n.stderr_log):
+                print("---- node%d stderr (tail) ----" % n.index)
+                with open(n.stderr_log, errors="replace") as f:
                     print("".join(f.readlines()[-40:]))
         sys.exit(1)
 

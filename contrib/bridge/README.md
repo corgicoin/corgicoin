@@ -19,7 +19,7 @@ corgicoind  ──JSON-RPC──▶  bridge.py  ──solana-py──▶  Solana
 Per tick, the bridge:
 
 1. Polls `getblockcount` and walks every block since `state.last_height`,
-   waiting `--confirmations` blocks (default 10) for reorg safety.
+   waiting `--confirmations` blocks (default 50: at least the 30-block coinbase maturity) for reorg safety.
 2. For each tx, calls `decodeburn <scriptPubKey_hex>` on every output —
    the daemon is the authoritative parser, the bridge does not re-implement
    payload parsing.
@@ -119,7 +119,7 @@ From a wallet with CORG, with the bridge running:
 corgicoin-cli burnforpartner 1.0 CORG <your-solana-devnet-address>
 ```
 
-After ~10 blocks + one poll interval, the bridge logs:
+After ~50 blocks (about 50 minutes at the one-minute block time) + one poll interval, the bridge logs:
 
 ```
 dispatched 1.0 CORG -> <your-solana-address> (corg tx ..., sol sig ...)
@@ -173,6 +173,17 @@ auto-rewinds `last_height` to `entry.height - 1` so the bridge re-scans
 the burn's block on next tick.
 
 ## Operations
+
+What to do about each burn state, alerts and a stolen key: [the operator runbook](../../doc/bridge-runbook.md).
+
+**Minimum burn.** `"min_burn_corg"` in a partner's entry: a smaller burn is recorded as `below_minimum` and not paid.
+
+**SOL for fees.** After a reward, a treasury with less than `BRIDGE_MIN_SOL` (default 0.05) SOL raises an alert.
+
+**Which burn a reward paid.** Each reward carries the memo `corg-burn:<txid>:<vout>`. Before paying a `pending`,
+`unconfirmed` or `dispatch_error` burn again, search the treasury's transactions for it.
+
+**One process.** The bridge, `--mark-dispatched` and `--reset` lock `state.json.lock`; stop the bridge before reconciling.
 
 **Alerts.** Set `BRIDGE_ALERT_CMD` to a command; it is run with a message as its last argument whenever something needs a person:
 a burn over a payout limit, a treasury that cannot cover a reward (`treasury_low`), a payment that failed or is unconfirmed, a

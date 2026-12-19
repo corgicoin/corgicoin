@@ -44,6 +44,7 @@ option(BUILD_QT_GUI "Build Qt GUI wallet" ON)
 option(USE_UPNP "Enable UPnP support" ON)
 option(USE_QRCODE "Enable QR code support" OFF)
 option(USE_ZMQ "Enable ZeroMQ notifications (-zmqpub*); needs libzmq. Off by default so release binaries never pick up an accidental libzmq dependency" OFF)
+option(USE_SQLITE "Enable SQLite wallets (-wallet=<name>.sqlite, and the corgicoin-wallet-migrate tool); needs libsqlite3 3.31 or newer. Off by default so release binaries never pick up an accidental libsqlite3 dependency" OFF)
 option(USE_DBUS "Enable D-Bus support for desktop notifications" OFF)
 option(BUILD_TESTS "Build test suite" OFF)
 option(ENABLE_HARDENING "Enable security hardening flags" ON)
@@ -53,6 +54,9 @@ option(ENABLE_WERROR_FORMAT "Make a printf format that does not match its argume
 if(WIN32)
     set(WINDOWS TRUE)
     add_definitions(-DWIN32)
+    # select() takes at most FD_SETSIZE sockets, and winsock's default is 64: with more peers than that the ones past
+    # the 64th were silently never polled. 1024 matches Linux and macOS (see GetMaxConnections).
+    add_definitions(-DFD_SETSIZE=1024)
 elseif(APPLE)
     set(MACOSX TRUE)
     add_definitions(-DMAC_OSX -DMSG_NOSIGNAL=0)
@@ -252,6 +256,7 @@ set(DAEMON_SOURCES
     src/wallet.cpp
     src/walletdb.cpp
     src/walletstorage.cpp
+    src/walletstorage_sqlite.cpp
     src/noui.cpp
 )
 
@@ -286,6 +291,23 @@ if(USE_ZMQ)
         set(ZMQ_LIBRARIES ${ZMQ_LIBRARY})
     else()
         message(STATUS "ZeroMQ not found: -zmqpub* notifications disabled")
+    endif()
+endif()
+
+# Optional SQLite wallets
+set(SQLITE_LIBRARIES "")
+if(USE_SQLITE)
+    find_path(SQLITE_INCLUDE_DIR sqlite3.h)
+    find_library(SQLITE_LIBRARY NAMES sqlite3 libsqlite3)
+    if(SQLITE_INCLUDE_DIR AND SQLITE_LIBRARY)
+        message(STATUS "SQLite found: ${SQLITE_LIBRARY} (SQLite wallets enabled)")
+        add_definitions(-DENABLE_SQLITE)
+        include_directories(${SQLITE_INCLUDE_DIR})
+        set(SQLITE_LIBRARIES ${SQLITE_LIBRARY})
+    else()
+        # asked for and not there: a build that silently lacks SQLite wallets and corgicoin-wallet-migrate would pass for one that has them
+        message(FATAL_ERROR "-DUSE_SQLITE=ON, but SQLite (sqlite3.h and libsqlite3) was not found. Install it (libsqlite3-dev, sqlite), "
+                            "pass -DSQLITE_INCLUDE_DIR=<dir> -DSQLITE_LIBRARY=<file>, or leave -DUSE_SQLITE off.")
     endif()
 endif()
 
@@ -325,6 +347,7 @@ target_link_libraries(corgicoind
     ${BERKELEYDB_LIBRARY}
     ${Boost_LIBRARIES}
     ${ZMQ_LIBRARIES}
+    ${SQLITE_LIBRARIES}
     ${LEVELDB_LIBRARIES}
     Threads::Threads
     ${CMAKE_DL_LIBS}
@@ -340,6 +363,27 @@ endif()
 
 if(USE_UPNP)
     target_link_libraries(corgicoind ${MINIUPNPC_LIBRARY})
+endif()
+
+# corgicoin-wallet-migrate: writes a SQLite wallet from a wallet.dat. A tool of its own, so that corgicoind is never the binary that needs a newer
+# Berkeley DB to read an old wallet (build it in a build directory of its own, against that Berkeley DB). Built whenever SQLite wallets are.
+if(SQLITE_LIBRARIES)
+    set(MIGRATE_SOURCES ${DAEMON_SOURCES})
+    list(REMOVE_ITEM MIGRATE_SOURCES src/init.cpp)
+    add_executable(corgicoin-wallet-migrate src/walletmigrate.cpp ${MIGRATE_SOURCES} ${JSON_SOURCES})
+    add_dependencies(corgicoin-wallet-migrate generate_build_info)
+    target_include_directories(corgicoin-wallet-migrate PRIVATE ${BERKELEYDB_INCLUDE_DIR})
+    target_link_libraries(corgicoin-wallet-migrate ${OPENSSL_LIBRARIES} ${BERKELEYDB_LIBRARY} ${Boost_LIBRARIES} ${ZMQ_LIBRARIES} ${SQLITE_LIBRARIES} ${LEVELDB_LIBRARIES}
+        Threads::Threads ${CMAKE_DL_LIBS})
+    if(LINUX)
+        target_link_libraries(corgicoin-wallet-migrate rt)
+    endif()
+    if(WINDOWS)
+        target_link_libraries(corgicoin-wallet-migrate ws2_32 shlwapi mswsock iphlpapi crypt32 gdi32)
+    endif()
+    if(USE_UPNP)
+        target_link_libraries(corgicoin-wallet-migrate ${MINIUPNPC_LIBRARY})
+    endif()
 endif()
 
 # Qt GUI
@@ -560,6 +604,7 @@ if(BUILD_QT_GUI)
         ${OPENSSL_LIBRARIES}
         ${BERKELEYDB_LIBRARY}
         ${Boost_LIBRARIES}
+        ${SQLITE_LIBRARIES}
         ${ZMQ_LIBRARIES}
         Threads::Threads
         ${CMAKE_DL_LIBS}
@@ -698,6 +743,7 @@ if(BUILD_TESTS)
         ${BERKELEYDB_LIBRARY}
         ${Boost_LIBRARIES}
         ${ZMQ_LIBRARIES}
+        ${SQLITE_LIBRARIES}
         ${LEVELDB_LIBRARIES}
         Threads::Threads
         ${CMAKE_DL_LIBS}

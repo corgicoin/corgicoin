@@ -6,6 +6,9 @@
 # The fingerprint is the part that matters and it must come from somewhere other than the release itself (the project page, a
 # message from the maintainer you trust). A signature that checks against a key you never pinned proves only that somebody
 # signed it. The public key file, if given, is imported into a throwaway keyring for the check and not into yours.
+#
+# A release that was signed once stays signed. To be sure you were not handed an older one, name the version you meant to
+# download: EXPECT_VERSION=v1.2.3 contrib/release/verify-release.sh ...
 set -eu
 DIR=${1:?usage: verify-release.sh <release-dir> <signer-fingerprint> [<public-key-file>]}
 FPR=$(echo "${2:?the fingerprint of the signer is required}" | tr -d ' ' | tr 'a-f' 'A-F')
@@ -38,13 +41,21 @@ if [ "$SIGNED_BY" != "$FPR" ] && [ "$SUBKEY" != "$FPR" ]; then
     exit 1
 fi
 
+RELEASE=$(sed -n 's/^# release: //p' "$DIR/SHA256SUMS" | head -1)
+DATE=$(sed -n 's/^# date: //p' "$DIR/SHA256SUMS" | head -1)
+if [ -n "${EXPECT_VERSION:-}" ] && [ "$RELEASE" != "$EXPECT_VERSION" ]; then
+    echo "FAIL: the signed list is for ${RELEASE:-no named release}, expected $EXPECT_VERSION" >&2
+    exit 1
+fi
+[ -z "$RELEASE" ] || echo "release: $RELEASE, date: $DATE"
+
 cd "$DIR"
 if ! sha256sum --check --strict --quiet SHA256SUMS; then
     echo "FAIL: a file does not match SHA256SUMS" >&2
     exit 1
 fi
 # no file that the manifest does not mention
-awk '{print $2}' SHA256SUMS | sed 's/^\*//' | LC_ALL=C sort > "$GNUPGHOME/listed"
+sed -E -e '/^#/d' -e 's/^[0-9a-fA-F]+ [ *]//' SHA256SUMS | LC_ALL=C sort > "$GNUPGHOME/listed"
 ls -1 | grep -vxF -e SHA256SUMS -e SHA256SUMS.asc | LC_ALL=C sort > "$GNUPGHOME/present"
 EXTRA=$(comm -13 "$GNUPGHOME/listed" "$GNUPGHOME/present" | tr '\n' ' ')
 if [ -n "$EXTRA" ]; then

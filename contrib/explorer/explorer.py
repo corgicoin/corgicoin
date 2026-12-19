@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import sqlite3
 import threading
+from urllib.parse import urlsplit
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -38,7 +40,9 @@ POLL_SECONDS = 10
 # What one client address may ask of the public API in a minute. The explorer fronts a node that a pool may share, so a
 # request must not be able to cost the node much, and none of these is free: /api/address/<a>/utxos reads the database,
 # /api/rawtx makes one node call, /api/broadcast hands a transaction to the node's signature checks.
-RATE_LIMITS = {"broadcast": 10, "rawtx": 120, "api": 240}
+RATE_LIMITS = {"broadcast": 10, "rawtx": 120, "api": 240, "page": 60}
+# The pages that scan a whole table or call the node: limited like the API, and what they showed is shown again for this long
+CACHED_PAGES = {"/richlist": 60, "/charts": 60, "/network": 10}
 MAX_BODY = 250_000                 # bytes: a 100 kB standard transaction is 200 kB as hex, in JSON
 MAX_ADDRESS_ROWS = 500             # outputs listed for one address (the totals cover all of them)
 
@@ -76,6 +80,14 @@ def script_for_address(addr: str):
 # RPC
 
 
+class RPCError(RuntimeError):
+    """The node answered with an error; .code is its JSON-RPC code."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
 class CorgiRPC:
     """Minimal JSON-RPC client. corgicoind returns HTTP 500 for application
     errors (Bitcoin-RPC convention), so parse the body before raising."""
@@ -85,8 +97,17 @@ class CorgiRPC:
         self._id = 0
         # Keep-alive session: the indexer makes ~100k calls on first sync,
         # and one TCP connection per call exhausts ephemeral ports
-        self.session = requests.Session()
-        self.session.auth = (user, password)
+        self._auth = (user, password)
+        self._local = threading.local()
+
+    @property
+    def session(self):
+        # requests does not promise that a Session can be shared: the indexer and each server thread have their own
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = self._local.session = requests.Session()
+            s.auth = self._auth
+        return s
 
     def call(self, method: str, *params):
         self._id += 1
@@ -94,7 +115,8 @@ class CorgiRPC:
         resp = self.session.post(self.url, json=payload, timeout=30)
         body = resp.json()
         if body.get("error"):
-            raise RuntimeError(f"RPC {method}: {body['error']}")
+            err = body["error"]
+            raise RPCError(f"RPC {method}: {err}", err.get("code") if isinstance(err, dict) else None)
         return body["result"]
 
 
@@ -210,6 +232,15 @@ class Indexer(threading.Thread):
         db.commit()
 
     def index_block(self, db: sqlite3.Connection, height: int):
+        # One block is one database transaction: an error part way through leaves nothing of it behind, and the next pass
+        # indexes the block again from the start.
+        try:
+            self._index_block(db, height)
+        except Exception:
+            db.rollback()
+            raise
+
+    def _index_block(self, db: sqlite3.Connection, height: int):
         bhash = self.rpc.call("getblockhash", height)
         blk = self.rpc.call("getblock", bhash)
         db.execute(
@@ -220,9 +251,12 @@ class Indexer(threading.Thread):
         for idx, txid in enumerate(blk["tx"]):
             try:
                 tx = self.rpc.call("getrawtransaction", txid, 1)
-            except RuntimeError:
-                # The genesis coinbase is not in the daemon's tx index;
-                # record the tx with no outputs (it is unspendable anyway)
+            except RPCError as e:
+                # Only the genesis coinbase is missing from the daemon's tx index (-5, no information about the transaction); record
+                # it with no outputs (it is unspendable anyway). Any other error, at any other height, is a node that was busy or
+                # restarting: it used to be stored as a transaction with no outputs for good, so the block's coins vanished.
+                if height != 0 or e.code != -5:
+                    raise
                 log.warning("tx %s at height %d not in tx index; indexing without outputs", txid, height)
                 db.execute("INSERT OR REPLACE INTO txs VALUES (?,?,?,?,?)",
                            (txid, height, idx, blk["time"], 1))
@@ -539,7 +573,13 @@ def svg_line_chart(values, color="#4caf50", w=920, h=220, pad=34, fmt="{:.4g}"):
     )
 
 
-def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, trust_proxy: bool = False) -> Flask:
+HEALTH_MAX_LAG = 5      # blocks the index may trail the node before /api/health says so
+
+
+def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, trust_proxy: bool = False,
+               wallet_only: bool = False, wallet_url: str = "") -> Flask:
+    """wallet_only: serve the web wallet and the calls it makes, nothing else. wallet_url: send /wallet there instead of
+    serving it ("{scheme}" and "{host}" stand for the request's)."""
     app = Flask(__name__)
     if trust_proxy:
         # Behind a reverse proxy every request comes from the proxy: take the client address from the X-Forwarded-For it
@@ -554,15 +594,35 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
     # run with --trust-proxy there, or these limits are shared by every client.)
     hits = defaultdict(int)
     window = {"start": 0}
+    hits_lock = threading.Lock()
+    pages = {}                      # path -> (time rendered, body)
 
     def rate_limited(kind):
-        now = int(time.time() // 60)
-        if now != window["start"]:
-            hits.clear()
-            window["start"] = now
         key = (request.remote_addr, kind)
-        hits[key] += 1
-        return hits[key] > RATE_LIMITS[kind]
+        with hits_lock:
+            now = int(time.time() // 60)
+            if now != window["start"]:
+                hits.clear()
+                window["start"] = now
+            hits[key] += 1
+            return hits[key] > RATE_LIMITS[kind]
+
+    @app.before_request
+    def split_origins():
+        # With the wallet on a port of its own it is another origin to the browser: a script slipped into an explorer page
+        # cannot read what the wallet page holds, or act in it.
+        path = request.path
+        is_wallet = path == "/wallet" or path.startswith("/wallet/")
+        if wallet_only:
+            if path == "/":
+                return redirect("/wallet/")
+            if not (is_wallet or path == "/corgi.png" or path.startswith(("/api/address/", "/api/rawtx/")) or path == "/api/broadcast"):
+                abort(404)
+        elif wallet_url and is_wallet:
+            host = urlsplit("//" + request.host).hostname or "localhost"
+            if ":" in host:
+                host = "[%s]" % host
+            return redirect(wallet_url.replace("{scheme}", request.scheme).replace("{host}", host))
 
     @app.before_request
     def limit_api():
@@ -570,17 +630,31 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
             kind = "broadcast" if request.path == "/api/broadcast" else "rawtx" if request.path.startswith("/api/rawtx/") else "api"
             if rate_limited(kind):
                 return jsonify({"error": "too many requests, slow down"}), 429
+        elif request.path in CACHED_PAGES or request.path == "/search":
+            if rate_limited("page"):
+                return "too many requests, slow down", 429
+            cached = pages.get(request.path)
+            if cached and time.time() - cached[0] < CACHED_PAGES[request.path]:
+                return cached[1]
+
+    @app.after_request
+    def keep_page(resp):
+        if request.path in CACHED_PAGES and resp.status_code == 200:
+            cached = pages.get(request.path)
+            if not cached or time.time() - cached[0] >= CACHED_PAGES[request.path]:
+                pages[request.path] = (time.time(), resp.get_data(as_text=True))
+        return resp
 
     @app.after_request
     def secure_headers(resp):
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         if request.path.startswith("/wallet"):
-            # The wallet page takes a recovery phrase: no inline script, nothing loaded from elsewhere (but the fonts), not
+            # The wallet page takes a recovery phrase: no inline script, nothing loaded from elsewhere, not
             # framed, never cached
             resp.headers["Content-Security-Policy"] = (
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
             resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -794,6 +868,22 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
             out["softforks"] = None
         return jsonify(out)
 
+    # For monitoring: 200 when the node answers and the index is close behind it, 503 otherwise. No addresses or peers.
+    @app.route("/api/health")
+    def api_health():
+        row = db().execute("SELECT MAX(height) h FROM blocks").fetchone()
+        indexed = row["h"]
+        try:
+            node = int(rpc.call("getblockcount"))
+        except Exception:
+            return jsonify({"ok": False, "problem": "the node does not answer", "node_height": None, "index_height": indexed}), 503
+        lag = node - indexed if indexed is not None else node + 1
+        ok = lag <= HEALTH_MAX_LAG
+        body = {"ok": ok, "node_height": node, "index_height": indexed, "lag": lag}
+        if not ok:
+            body["problem"] = "the index is %d blocks behind the node" % lag
+        return jsonify(body), 200 if ok else 503
+
     @app.route("/api/block/<ref>")
     def api_block(ref):
         d = db()
@@ -857,7 +947,7 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
         in satoshis. Capped to keep per-request RPC bounded."""
         d = db()
         rows = d.execute(
-            "SELECT o.txid, o.n, o.value, t.height FROM outputs o JOIN txs t ON t.txid=o.txid "
+            "SELECT o.txid, o.n, o.value, t.height, t.is_coinbase FROM outputs o JOIN txs t ON t.txid=o.txid "
             "WHERE o.address=? AND o.spent_txid IS NULL ORDER BY t.height ASC LIMIT 500",
             (addr,)).fetchall()
         try:
@@ -870,6 +960,7 @@ def create_app(rpc: CorgiRPC, db_path: Path, show_peer_addresses: bool = False, 
             utxos.append({
                 "txid": r["txid"], "vout": r["n"], "value": r["value"],
                 "height": r["height"],
+                "coinbase": bool(r["is_coinbase"]),
                 "confirmations": (tip - r["height"] + 1) if (tip is not None and r["height"] is not None) else None,
                 "scriptPubKey": script_hex,
             })
@@ -941,6 +1032,10 @@ def main():
     ap.add_argument("--db", default="explorer.db")
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--wallet-port", type=int, default=0,
+                    help="serve the web wallet on this port instead, so it is an origin of its own (/wallet redirects there)")
+    ap.add_argument("--wallet-url", default="",
+                    help="where /wallet redirects with --wallet-port, when the wallet is reached through a proxy under another name")
     ap.add_argument("--show-peer-addresses", action="store_true",
                     help="list the node's peers by address on /network (off: they are numbered)")
     ap.add_argument("--dev", action="store_true", help="use Flask's development server instead of waitress")
@@ -958,7 +1053,15 @@ def main():
     db_path = Path(args.db)
     open_db(db_path).close()  # create schema before threads race
     Indexer(rpc, db_path).start()
-    app = create_app(rpc, db_path, show_peer_addresses=args.show_peer_addresses, trust_proxy=args.trust_proxy)
+    wallet_url = ""
+    if args.wallet_port:
+        if args.trust_proxy and not args.wallet_url:
+            # Behind a proxy the Host header comes from outside; a redirect built from it (and cached by the proxy) could
+            # send people to someone else's wallet page, where recovery phrases are typed. Name the wallet's address.
+            raise SystemExit("--wallet-port with --trust-proxy needs --wallet-url (the wallet's public address)")
+        wallet_url = args.wallet_url or "{scheme}://{host}:%d/wallet/" % args.wallet_port
+    app = create_app(rpc, db_path, show_peer_addresses=args.show_peer_addresses, trust_proxy=args.trust_proxy,
+                     wallet_url=wallet_url)
     if args.bind not in ("127.0.0.1", "::1", "localhost"):
         log.warning("Binding to %s: the wallet page takes recovery phrases. Put the explorer behind a reverse proxy over HTTPS "
                     "and keep --bind 127.0.0.1.", args.bind)
@@ -969,10 +1072,22 @@ def main():
         except ImportError:
             log.warning("waitress is not installed (pip install -r requirements.txt): using Flask's development server, which "
                         "is not meant for a public site.")
-    if server is not None:
-        server(app, host=args.bind, port=args.port, threads=8)
-    else:
-        app.run(host=args.bind, port=args.port)
+    def run(application, port):
+        if server is not None:
+            server(application, host=args.bind, port=port, threads=8)
+        else:
+            application.run(host=args.bind, port=port)
+
+    if args.wallet_port:
+        wallet_app = create_app(rpc, db_path, trust_proxy=args.trust_proxy, wallet_only=True)
+        def run_wallet():
+            try:
+                run(wallet_app, args.wallet_port)
+            except Exception:
+                log.exception("The wallet server on port %d stopped", args.wallet_port)
+                os._exit(1)
+        threading.Thread(target=run_wallet, daemon=True).start()
+    run(app, args.port)
 
 
 if __name__ == "__main__":

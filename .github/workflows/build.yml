@@ -58,13 +58,64 @@ jobs:
           mkdir prev && tar xzf prev.tar.gz -C prev
 
       - name: Run functional tests (regtest)
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: CORGICOIND_ALT="$PWD/prev/corgicoin-v4.9.0.0-linux-x64/corgicoind" python3 test/functional/test_runner.py --corgicoind build/corgicoind
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-0
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload Linux daemon
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: corgicoind-linux-x64
           path: build/corgicoind
+
+  build-linux-sqlite:
+    # SQLite wallets (-DUSE_SQLITE=ON, off by default): the daemon is built with them and the wallet tests run, including wallet_sqlite.py,
+    # which skips itself in a build without SQLite.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y \
+            build-essential \
+            cmake \
+            libboost-all-dev \
+            libssl-dev \
+            libdb++-dev \
+            libminiupnpc-dev \
+            libsqlite3-dev
+
+      - name: Build LevelDB (the pinned release, static, the same on every platform)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+
+      - name: Build daemon
+        run: |
+          mkdir build && cd build
+          cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_QT_GUI=OFF -DBUILD_TESTS=ON -DUSE_SQLITE=ON \
+            -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc)
+
+      - name: Check that corgicoin-wallet-migrate was built
+        # (the SQLite functional tests skip themselves without it)
+        run: test -x build/corgicoin-wallet-migrate
+
+      - name: Run tests
+        run: cd build && ./test_corgicoin
+
+      - name: Run the wallet functional tests (regtest)
+        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind wallet_sqlite.py wallet_sqlite_migrate_crash.py wallet_encryption.py wallet_backup.py wallet_rewrite_safety.py wallet_send.py rpc_hex_arguments_backup_safety.py
 
   build-linux-secp256k1:
     # Signature verification with libsecp256k1 (-DUSE_LIBSECP256K1=ON, off by default): the pinned release is built, the unit tests and the
@@ -109,6 +160,25 @@ jobs:
       - name: Run the signature functional tests (regtest)
         run: python3 test/functional/test_runner.py --corgicoind build/corgicoind rpc_standard_signatures.py rpc_sighash_single.py rpc_multisig_limits.py wallet_send.py feature_regtest_basics.py
 
+  contrib-tests:
+    # The bridge, the explorer and the web wallet have tests of their own; nothing ran them before. They need no daemon.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Bridge and explorer (pytest)
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -r contrib/bridge/requirements-dev.txt -r contrib/explorer/requirements.txt
+          /tmp/venv/bin/python -m pytest contrib/bridge/tests contrib/explorer/tests -q
+
+      - name: Web wallet (node --test)
+        working-directory: contrib/webwallet
+        run: |
+          node --version
+          npm test
+
   sanitizers:
     # Unit tests under AddressSanitizer (memory errors, leaks), UBSan (undefined behaviour) and the
     # standard library's assertions (-D_GLIBCXX_ASSERTIONS), which stop on out-of-range vector access
@@ -137,17 +207,26 @@ jobs:
       - name: Run unit tests under the sanitizers
         run: |
           cd build-san
-          # DoS_checkSig asserts on wall-clock timing (cached vs. uncached signature checks), which an
-          # instrumented build makes unreliable: it fails about half the time even on unmodified master.
-          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./test_corgicoin --run_test='!DoS_tests/DoS_checkSig'
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./test_corgicoin
 
       - name: Run the functional tests under the sanitizers
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: |
           # The node's stderr is kept by the test framework, and a test fails on "runtime error:" (UBSan) or
           # "AddressSanitizer" in it, and on a node that does not stop cleanly. Leak detection is off for the daemon: it
           # ends with _Exit after a clean shutdown (no static destructors run), so what is still allocated then is not a leak.
           export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 UBSAN_OPTIONS=print_stacktrace=1
           python3 test/functional/test_runner.py --corgicoind build-san/corgicoind -j 2
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-1
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
   build-linux-ubuntu2604:
     # the same daemon, built on Ubuntu 26.04 (Boost 1.90, OpenSSL 3.5): the 24.04 build links Boost 1.83 and Berkeley DB 5.3,
@@ -227,7 +306,18 @@ jobs:
           mkdir prev && tar xzf prev.tar.gz -C prev
 
       - name: Run functional tests (regtest)
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: CORGICOIND_ALT="$PWD/prev/corgicoin-v4.9.0.0-macos-arm64/corgicoind" python3 test/functional/test_runner.py --corgicoind build/corgicoind
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-2
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Bundle its libraries (runs on a Mac without Homebrew)
         run: |
@@ -452,11 +542,22 @@ jobs:
           make -j$(nproc) corgicoind
 
       - name: Run functional tests (regtest) on Windows
+        env:
+          CORGI_TEST_TMPROOT: ${{ github.workspace }}/test-failures
         run: |
           # feature_zmq.py must not be skipped, so pyzmq is installed here:
           # it is built from source against MSYS2's libzmq. (The Windows Python runs these tests about ten times slower.)
           python3 -m pip install --break-system-packages pyzmq==26.4.0
           CORGICOIND_ALT="$PWD/../prev/build/corgicoind.exe" python3 test/functional/test_runner.py --corgicoind build/corgicoind.exe -j 2
+
+      - name: Keep the logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-failures-3
+          path: test-failures
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload Windows Qt wallet
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -469,3 +570,46 @@ jobs:
         with:
           name: corgicoind-msys2-windows-x64
           path: build/corgicoind.exe
+
+  tsan:
+    # The functional tests against a ThreadSanitizer build of the daemon (gcc, -O1). REPORT ONLY for now: the job is allowed to
+    # fail (continue-on-error) because the daemon still has data races that this job found (see contrib/tsan/README.md for the
+    # list); make it required once that list is empty. The test framework fails a test whose node prints a ThreadSanitizer report.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 install -y build-essential cmake libboost-all-dev libssl-dev libdb++-dev libminiupnpc-dev
+
+      - name: Build LevelDB (the pinned release, static, the same on every platform)
+        run: contrib/build-leveldb.sh "$HOME/leveldb"
+
+      - name: Build the daemon with ThreadSanitizer
+        run: |
+          mkdir build-tsan && cd build-tsan
+          SAN="-fsanitize=thread -O1 -g -fno-omit-frame-pointer"
+          cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="$SAN" -DCMAKE_C_FLAGS="$SAN" -DCMAKE_EXE_LINKER_FLAGS="$SAN" -DBUILD_QT_GUI=OFF -DBUILD_TESTS=OFF -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
+          make -j$(nproc) corgicoind
+
+      - name: Run the functional tests under ThreadSanitizer
+        run: |
+          # ThreadSanitizer cannot start with the kernel's default address randomisation on the runner image
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          export TSAN_OPTIONS="halt_on_error=0:second_deadlock_stack=1:history_size=4:suppressions=$GITHUB_WORKSPACE/contrib/tsan/tsan.supp"
+          python3 test/functional/test_runner.py --corgicoind build-tsan/corgicoind -j 3
+
+      - name: Keep the node logs of the failed tests (the full ThreadSanitizer reports are in the stderr files)
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tsan-datadirs
+          path: |
+            /tmp/corgi_func_*/node*/stderr.log
+            /tmp/corgi_func_*/node*/regtest/debug.log
+          if-no-files-found: ignore
+          retention-days: 14

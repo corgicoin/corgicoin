@@ -14,7 +14,9 @@ from test_framework import CorgiTestFramework, assert_equal, assert_raises_rpc_e
 class RBFTest(CorgiTestFramework):
     num_nodes = 2
     # node 0 sends replaceable transactions, and always pays a fee (a coin old enough sends for nothing, and a fee of 0 cannot be bumped "to the old one"); node 1 does not
-    extra_args = [["-walletrbf", "-paytxfee=0.001", "-mempoolreplacement"], ["-mempoolreplacement"]]   # replacement is off by default
+    # replacement is off by default; the chain limits are raised: the eviction limit is tested past them
+    extra_args = [["-walletrbf", "-paytxfee=0.001", "-mempoolreplacement", "-limitancestorcount=1000", "-limitdescendantcount=1000"],
+                  ["-mempoolreplacement", "-limitancestorcount=1000", "-limitdescendantcount=1000"]]
 
     def spend(self, node, coin, dest, fee, signal):
         """A signed transaction spending the whole coin to dest, paying fee; signalling replaceability or not."""
@@ -137,8 +139,10 @@ class RBFTest(CorgiTestFramework):
         for vin in raw["vin"]:
             total_in += Decimal(str(a.getrawtransaction(vin["txid"], 1)["vout"][vin["vout"]]["value"]))
         spent_fee = total_in - sum(Decimal(str(o["value"])) for o in raw["vout"])
+        # which coins the wallet picked is chance: a small one does not leave 20 to give away
+        paid = total_in - spent_fee
         outside = a.signrawtransaction(a.createrawtransaction([{"txid": v["txid"], "vout": v["vout"]} for v in raw["vin"]],
-                                                              {a.getnewaddress(): total_in - spent_fee - 20}))
+                                                              {a.getnewaddress(): paid - min(Decimal(20), paid / 2)}))
         assert outside["complete"]
         replacement = a.sendrawtransaction(outside["hex"])
         assert_equal(a.getrawmempool(), [replacement])
@@ -170,8 +174,12 @@ class RBFTest(CorgiTestFramework):
         sent = a.sendtoaddress(b.getnewaddress(), 5)
         old_fee = -a.gettransaction(sent)["fee"]
         assert_raises_rpc_error(-8, "more than the old one", a.bumpfee, sent, old_fee)
-        again = a.bumpfee(sent, old_fee + Decimal(7))
-        assert_equal(again["fee"], old_fee + Decimal(7))
+        # The raise comes out of the change, whose size depends on the coin the wallet chose: ask for no more than half of it
+        change = sum(Decimal(str(o["value"])) for o in a.decoderawtransaction(a.getrawtransaction(sent))["vout"]) - 5
+        raise_by = min(Decimal(7), (change / 2).quantize(Decimal("0.01")))
+        assert raise_by > 0, "the send has no change to bump out of"
+        again = a.bumpfee(sent, old_fee + raise_by)
+        assert_equal(again["fee"], old_fee + raise_by)
         a.generate(1)
         assert_raises_rpc_error(-8, "mined", a.bumpfee, again["txid"])
 

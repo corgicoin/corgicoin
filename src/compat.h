@@ -12,6 +12,9 @@
 #ifdef WIN32
 #define _WIN32_WINNT 0x0501
 #define WIN32_LEAN_AND_MEAN 1
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 1024  // winsock's default is 64: peers past the 64th would never be polled by select()
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif

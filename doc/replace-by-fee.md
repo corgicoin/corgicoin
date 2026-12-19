@@ -7,6 +7,9 @@ A transaction in a node's pool that spends a coin another transaction spends is 
   fee for its own size, and at a higher fee rate than each conflicting transaction;
 - it does not spend an output of what it replaces, and adds no unconfirmed input the replaced transaction did not have;
 - it pushes out at most 100 transactions;
+- it keeps the chain limits: with replacement on, at most 25 unconfirmed transactions may hang on one (itself included), and a
+  chain of unconfirmed ancestors is at most 25 long (`-limitdescendantcount`, `-limitancestorcount`). Without them, 101 cheap children
+  on a transaction would make it impossible to replace;
 - the pool knows the fee of everything pushed out, and the newcomer's inputs are checked (a transaction put back after a
   reorganisation, or resubmitted by the wallet, never replaces anything).
 

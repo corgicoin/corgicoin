@@ -36,6 +36,11 @@ bool ExportEncryptedBackup(CWallet* pwallet, const std::filesystem::path& path, 
 bool ImportEncryptedBackup(CWallet* pwallet, const std::filesystem::path& path, const std::string& strPass, bool fAdoptPhrase,
                            int& nKeysAdded, int& nLabels, bool& fPhraseAdopted, std::string& strError);
 
+/** With -walletbackupdir=<dir>, write a copy of an encrypted wallet there, named for the time and strWhy. Called after its
+ *  keys or passphrase have changed. Nothing for an unencrypted wallet: the copy would hold its keys in clear text. A failure
+ *  is logged and does not undo the change. */
+void AutoBackupWallet(const CWallet& wallet, const std::string& strWhy);
+
 std::string EncodeDumpString(const std::string& str);
 std::string DecodeDumpString(const std::string& str);
 
