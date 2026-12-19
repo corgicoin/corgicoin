@@ -50,8 +50,28 @@ class AutoBackupTest(CorgiTestFramework):
         if os.name != "nt":
             assert_equal([os.stat(p).st_mode & 0o077 for p in copies()], [0] * 4)
 
+        self.log("and a new recovery phrase, a dump file's keys and an encrypted export's")
+        before = len(copies("seed"))
+        node.sethdseed()
+        assert_equal(len(copies("seed")), before + 1)
+        dump = os.path.join(node.datadir, "other.dump")
+        export = os.path.join(node.datadir, "other.export")
+        dumped = other.getnewaddress()
+        other.dumpwallet(dump)
+        imported = len(copies("import"))
+        node.importwallet(dump)
+        assert_equal(len(copies("import")), imported + 1)
+        node.importwallet(dump)
+        assert_equal(len(copies("import")), imported + 1)      # nothing new in it
+        other.getnewaddress()
+        other.keypoolrefill()
+        other.exportwalletencrypted(export, "a passphrase for the export")
+        node.importwalletencrypted(export, "a passphrase for the export")
+        assert_equal(len(copies("import")), imported + 2)
+        assert node.validateaddress(dumped)["ismine"]
+
         self.log("the newest copy, put in place of wallet.dat, has the keys and the passphrase")
-        newest = max(copies("import"), key=os.path.getmtime_ns)
+        newest = max(copies("import"), key=lambda p: os.stat(p).st_mtime_ns)
         other.stop()
         other.process.wait(timeout=60)
         shutil.copyfile(newest, os.path.join(other.datadir, "regtest", "wallet.dat"))
