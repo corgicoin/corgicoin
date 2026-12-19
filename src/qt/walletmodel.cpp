@@ -14,6 +14,7 @@
 
 #include <QSet>
 #include <QTimer>
+#include "fileperm.h"     // (after the others: it brings windows.h)
 
 WalletModel::WalletModel(CWallet *wallet, OptionsModel *optionsModel, QObject *parent) :
     QObject(parent), wallet(wallet), optionsModel(optionsModel), addressTableModel(0),
@@ -300,7 +301,12 @@ bool WalletModel::changePassphrase(const SecureString &oldPass, const SecureStri
 
 bool WalletModel::backupWallet(const QString &filename)
 {
-    return BackupWallet(*wallet, filename.toLocal8Bit().data());
+    const std::string strDest = filename.toLocal8Bit().data();
+    if (!BackupWallet(*wallet, strDest))
+        return false;
+    if (!RestrictBackupToOwner(strDest, wallet->strWalletFile))
+        LogPrintf("Backup: cannot limit %s to its owner; the folder's permissions apply\n", strDest.c_str());
+    return true;
 }
 
 static std::filesystem::path QStringToPath(const QString &str)
