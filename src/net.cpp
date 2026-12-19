@@ -834,8 +834,15 @@ void ThreadSocketHandler2(void* parg)
             vector<CNode*> vNodesCopy = vNodes;
             for (CNode* pnode : vNodesCopy)
             {
-                if (pnode->fDisconnect ||
-                    (pnode->GetRefCount() <= 0 && pnode->vRecv.empty() && pnode->SendBufferBytes() == 0))
+                // A peer's cs_vSend is only tried under cs_vNodes: the message handler holds it in SendMessages and can take
+                // cs_vNodes there (ResendWalletTransactions -> RelayInventory). Busy counts as not empty: tried on the next pass
+                bool fSendEmpty = false;
+                if (!pnode->fDisconnect && pnode->GetRefCount() <= 0 && pnode->vRecv.empty())
+                {
+                    TRY_LOCK(pnode->cs_vSend, lockSendEmpty);
+                    fSendEmpty = lockSendEmpty && pnode->vSend.empty();
+                }
+                if (pnode->fDisconnect || fSendEmpty)
                 {
                     // remove from vNodes
                     vNodes.erase(remove(vNodes.begin(), vNodes.end(), pnode), vNodes.end());

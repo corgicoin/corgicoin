@@ -4854,8 +4854,8 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         static int64 nLastRebroadcast;
         if (!IsInitialBlockDownload() && (GetTime() - nLastRebroadcast > 24 * 60 * 60))
         {
-            // Outside cs_vNodes: this thread holds pto's cs_vSend, and cs_vNodes is taken before a peer's cs_vSend elsewhere, so it is only tried:
-            // when it is busy the refresh is made on the next pass
+            // Outside cs_vNodes, which is only tried (this thread holds pto's cs_vSend; see TryCopyNodesAddRef): when it is busy the
+            // refresh is made on the next pass
             std::vector<CNode*> vNodesCopy;
             if (TryCopyNodesAddRef(vNodesCopy))
             {
