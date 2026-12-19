@@ -286,6 +286,11 @@ public:
     double dGetBlocksTokens;      // the same bucket for getblocks (MAX_GETBLOCKS_BURST)
     int64 nGetBlocksTokensTime;
     bool fGetBlocksThrottleLogged;  // the first refusal is logged, not every one
+    // The newest getblocks refused for want of a token (its locator and hashStop): answered by SendMessages once a token is
+    // back, since the peer does not ask the same thing again and its sync would stall until the next block
+    bool fGetBlocksPending;
+    std::vector<uint256> vGetBlocksPendingHave;
+    uint256 hashGetBlocksPendingStop;
     std::map<uint256, CRequestTracker> mapRequests;
     CCriticalSection cs_mapRequests;
     uint256 hashContinue;
@@ -366,9 +371,11 @@ public:
         nMisbehavior = 0;
         dGetHeadersTokens = 100;
         nGetHeadersTokensTime = 0;
-        dGetBlocksTokens = 10;
+        dGetBlocksTokens = 100;     // MAX_GETBLOCKS_BURST
         nGetBlocksTokensTime = 0;
         fGetBlocksThrottleLogged = false;
+        fGetBlocksPending = false;
+        hashGetBlocksPendingStop = 0;
         nSendBytes = 0;
         nRecvBytes = 0;
         nPingNonceSent = 0;

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""getblocks is rate limited per peer, like getheaders: a burst of 10, then one a second.
+"""getblocks is rate limited per peer, like getheaders: a burst of 100, then one a second.
 
 Each answer walks up to 500 blocks and queues their announcements, and the request was logged every time, so thousands
-of them in one write kept the message thread busy and filled the log. Excess requests are not answered, are not scored,
-and only the first is logged.
+of them in one write kept the message thread busy and filled the log. Excess requests are not answered at once and are
+not scored, and only the first refusal is logged; the newest refused one is answered when a token is back.
 """
 import struct
 
@@ -34,7 +34,7 @@ class GetblocksFloodTest(CorgiTestFramework):
         assert_equal(node.getblockcount(), 20)          # the node is still answering
         assert_equal(len(node.getpeerinfo()), 1)        # and the peer was not scored away
         text = log()
-        assert_equal(text.count("getblocks from"), 1)   # logged once, not 290 times
+        assert_equal(text.count("getblocks from"), 1)   # logged once, not 200 times
         assert "getblocks 1 to" not in text and "getblocks 0 to" not in text   # the per-request line is a debug one now
         p.close()
 

@@ -3902,6 +3902,52 @@ static void ProcessGetData(CNode* pfrom)
 // The longest user agent (in bytes) a version message may carry before the peer is turned away; what is kept is cut to 256 by SanitizeString.
 static const unsigned int MAX_SUBVER_READ = 4096;
 
+// getblocks: each answer walks up to 500 blocks and queues their announcements. A peer gets a burst of MAX_GETBLOCKS_BURST
+// and one more a second; the newest request beyond that is kept on the peer and answered when a token is back (an honest
+// node does not repeat an identical getblocks, so a dropped one would stall its sync). Not scored, like getheaders. Before,
+// 6,000 of them in one write kept the message thread busy for seconds. Called with cs_main held.
+static bool TakeGetBlocksToken(CNode* pfrom)
+{
+    const int64 nNowBlocks = GetTime();
+    if (pfrom->nGetBlocksTokensTime == 0)
+        pfrom->nGetBlocksTokensTime = nNowBlocks;
+    pfrom->dGetBlocksTokens = std::min<double>(MAX_GETBLOCKS_BURST, pfrom->dGetBlocksTokens + (double)(nNowBlocks - pfrom->nGetBlocksTokensTime));
+    pfrom->nGetBlocksTokensTime = nNowBlocks;
+    if (pfrom->dGetBlocksTokens < 1)
+        return false;
+    pfrom->dGetBlocksTokens -= 1;
+    return true;
+}
+
+static void AnswerGetBlocks(CNode* pfrom, CBlockLocator locator, const uint256& hashStop)   // (a copy: GetBlockIndex is not const)
+{
+    // Find the last block the caller has in the main chain
+    CBlockIndex* pindex = locator.GetBlockIndex();
+
+    // Send the rest of the chain
+    if (pindex)
+        pindex = pindex->pnext;
+    int nLimit = 500;
+    if (fDebug) LogPrintf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
+    for (; pindex; pindex = pindex->pnext)
+    {
+        if (pindex->GetBlockHash() == hashStop)
+        {
+            if (fDebug) LogPrintf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+            break;
+        }
+        pfrom->PushInventory(CInv(static_cast<int>(MsgType::Block), pindex->GetBlockHash()));
+        if (--nLimit <= 0)
+        {
+            // When this block is requested, we'll send an inv that'll make them
+            // getblocks the next batch of inventory.
+            if (fDebug) LogPrintf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
+            pfrom->hashContinue = pindex->GetBlockHash();
+            break;
+        }
+    }
+}
+
 bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 {
     static map<CService, CPubKey> mapReuseKey;
@@ -4261,50 +4307,21 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             return LogError("getblocks locator size = %u", (unsigned)locator.Size());
         }
 
+        if (!TakeGetBlocksToken(pfrom))
         {
-            // Each answer walks up to 500 blocks and queues their announcements. A peer gets a burst of 10 and one more a second
-            // (an honest node asks once per batch of 500, after the last one has been requested); the rest are not answered and not
-            // scored, like getheaders. Before, 6,000 of them in one write kept the message thread busy for seconds.
-            const int64 nNowBlocks = GetTime();
-            if (pfrom->nGetBlocksTokensTime == 0)
-                pfrom->nGetBlocksTokensTime = nNowBlocks;
-            pfrom->dGetBlocksTokens = std::min<double>(MAX_GETBLOCKS_BURST, pfrom->dGetBlocksTokens + (double)(nNowBlocks - pfrom->nGetBlocksTokensTime));
-            pfrom->nGetBlocksTokensTime = nNowBlocks;
-            if (pfrom->dGetBlocksTokens < 1)
-            {
-                if (!pfrom->fGetBlocksThrottleLogged)
-                    LogPrintf("getblocks from %s not answered: too many too fast (further ones are not logged)\n", pfrom->addr.ToString().c_str());
-                pfrom->fGetBlocksThrottleLogged = true;
-                return true;
-            }
-            pfrom->dGetBlocksTokens -= 1;
+            // kept, not dropped: the newest refused request is answered when a token is back (see SendMessages)
+            pfrom->fGetBlocksPending = true;
+            pfrom->vGetBlocksPendingHave = locator.GetHave();
+            pfrom->hashGetBlocksPendingStop = hashStop;
+            if (!pfrom->fGetBlocksThrottleLogged)
+                LogPrintf("getblocks from %s not answered yet: too many too fast (further ones are not logged)\n", pfrom->addr.ToString().c_str());
+            pfrom->fGetBlocksThrottleLogged = true;
+            return true;
         }
-
-        // Find the last block the caller has in the main chain
-        CBlockIndex* pindex = locator.GetBlockIndex();
-
-        // Send the rest of the chain
-        if (pindex)
-            pindex = pindex->pnext;
-        int nLimit = 500;
-        if (fDebug) LogPrintf("getblocks %d to %s limit %d\n", (pindex ? pindex->nHeight : -1), hashStop.ToString().substr(0,20).c_str(), nLimit);
-        for (; pindex; pindex = pindex->pnext)
-        {
-            if (pindex->GetBlockHash() == hashStop)
-            {
-                if (fDebug) LogPrintf("  getblocks stopping at %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
-                break;
-            }
-            pfrom->PushInventory(CInv(static_cast<int>(MsgType::Block), pindex->GetBlockHash()));
-            if (--nLimit <= 0)
-            {
-                // When this block is requested, we'll send an inv that'll make them
-                // getblocks the next batch of inventory.
-                if (fDebug) LogPrintf("  getblocks stopping at limit %d %s\n", pindex->nHeight, pindex->GetBlockHash().ToString().substr(0,20).c_str());
-                pfrom->hashContinue = pindex->GetBlockHash();
-                break;
-            }
-        }
+        // an answered request is newer than one still waiting: that one is moot
+        pfrom->fGetBlocksPending = false;
+        pfrom->vGetBlocksPendingHave.clear();
+        AnswerGetBlocks(pfrom, locator, hashStop);
     }
 
 
@@ -4795,6 +4812,15 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
             return true;
 
         HeadersFirstSendMessages(pto);
+
+        // A getblocks that was refused for want of a token is answered once one is back
+        if (pto->fGetBlocksPending && TakeGetBlocksToken(pto))
+        {
+            pto->fGetBlocksPending = false;
+            CBlockLocator locator(pto->vGetBlocksPendingHave);
+            pto->vGetBlocksPendingHave.clear();
+            AnswerGetBlocks(pto, locator, pto->hashGetBlocksPendingStop);
+        }
 
         // Ping: BIP31-capable peers get a nonce'd ping every
         // PING_INTERVAL_SECONDS (or on demand via the `ping` RPC) so we can
