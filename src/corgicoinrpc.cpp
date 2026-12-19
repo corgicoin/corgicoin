@@ -3125,7 +3125,7 @@ static Object AuxMiningCreateBlock(const CScript& scriptPubKey)
             GetTime() - cached.nTime < AUX_TEMPLATE_SECONDS)
         {
             ++nAuxWorkReused;
-                return AuxWorkObject(itBlock->second);
+            return AuxWorkObject(itBlock->second);
         }
         mapAuxTemplates.erase(itCached);
     }
@@ -3203,10 +3203,10 @@ static bool AuxMiningSubmitBlock(const string& strHash, const string& strAuxPow,
     auto it = mapAuxBlocks.find(hash);
     if (it == mapAuxBlocks.end())
     {
-        // false, not an error: work goes stale in normal operation, and a pool takes an error for a fault of its own
+        // Counted, then refused as before: pool software tells stale work apart from a rejected proof by this error
         ++nAuxStale;
         LogPrintf("submitauxblock : %s unknown (expired or never created)\n", hash.ToString().substr(0,20).c_str());
-        return false;
+        throw JSONRPCError(-8, "block hash unknown (expired or never created)");
     }
     CBlock* pblock = it->second;
 

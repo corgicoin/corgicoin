@@ -98,9 +98,9 @@ class CreateAuxBlockTest(CorgiTestFramework):
         self.sync_blocks()
         assert_equal(n1.getbestblockhash(), work["hash"])
 
-        self.log("a submitted block cannot be reused, and unknown hashes answer false")
-        assert_equal(n0.submitauxblock(work["hash"], "00"), False)
-        assert_equal(n0.submitauxblock("00" * 32, "00"), False)
+        self.log("a submitted block cannot be reused, and unknown hashes are refused")
+        assert_raises_rpc_error(-8, "block hash unknown", n0.submitauxblock, work["hash"], "00")
+        assert_raises_rpc_error(-8, "block hash unknown", n0.submitauxblock, "00" * 32, "00")
 
         self.log("the same work is handed out again while nothing changes, and blocks created in the same second for different payout scripts are distinct (extra nonce)")
         first = n0.createauxblock(addr)
