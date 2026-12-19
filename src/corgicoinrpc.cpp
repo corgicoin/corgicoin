@@ -43,6 +43,7 @@
 #else
 #include <io.h>
 #include <sys/stat.h>
+#include "fileperm.h"     // (after the others: it brings windows.h)
 #endif
 
 using namespace std;
@@ -183,6 +184,8 @@ static bool GenerateAuthCookie(std::string& strUserPassRet)
         return false;
 #else
     std::ofstream file(path.string().c_str(), std::ios::out | std::ios::trunc | std::ios::binary);
+    if (file && !RestrictToOwner(path))
+        LogPrintf("Cannot limit %s to its owner; the folder's permissions apply\n", path.string().c_str());
     file << strUserPassRet;
     file.close();
     if (!file)
@@ -2195,6 +2198,8 @@ Value backupwallet(const Array& params, bool fHelp)
     // the result was ignored, so a backup that failed (no such directory, disk full) was reported as done
     if (!BackupWallet(*pwalletMain, strDest))
         throw JSONRPCError(-4, "Error: Wallet backup failed (see debug.log)");
+    if (!RestrictBackupToOwner(strDest, pwalletMain->strWalletFile))
+        LogPrintf("backupwallet: cannot limit the copy in %s to its owner; the folder's permissions apply\n", strDest.c_str());
 
     return Value::null;
 }

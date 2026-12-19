@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <vector>
+#include "fileperm.h"     // (after the others: it brings windows.h)
 
 using namespace std;
 using namespace json_spirit;
@@ -94,6 +95,8 @@ bool DumpWalletToFile(CWallet* pwallet, const std::filesystem::path& path, bool 
         strError = "Cannot open wallet dump file";
         return false;
     }
+    if (!RestrictToOwner(pathTmp))        // before anything secret is written
+        LogPrintf("wallet dump: cannot limit %s to its owner; the folder's permissions apply\n", path.string().c_str());
     auto Abort = [&](const std::string& strWhy) {
         file.close();
         std::error_code ec;
@@ -459,6 +462,8 @@ bool ExportEncryptedBackup(CWallet* pwallet, const std::filesystem::path& path, 
             strError = "Cannot create the backup file";
             return false;
         }
+        if (!RestrictToOwner(pathTmp))
+            LogPrintf("encrypted export: cannot limit %s to its owner; the folder's permissions apply\n", path.string().c_str());
         file.write((const char*)vchFile.data(), (std::streamsize)vchFile.size());
         file.close();
         if (file.fail()) {
