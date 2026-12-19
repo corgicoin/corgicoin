@@ -39,6 +39,7 @@ TESTS = [
     "wallet_import_range.py",
     "wallet_encryption.py",
     "wallet_autobackup.py",
+    "wallet_owner_only.py",
     "wallet_accounting.py",
     "wallet_sqlite.py",
     "wallet_sqlite_migrate_crash.py",
