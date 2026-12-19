@@ -43,8 +43,8 @@
 #else
 #include <io.h>
 #include <sys/stat.h>
-#include "fileperm.h"     // (after the others: it brings windows.h)
 #endif
+#include "fileperm.h"     // (after the others: it brings windows.h)
 
 using namespace std;
 using namespace boost;
