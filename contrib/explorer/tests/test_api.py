@@ -140,6 +140,26 @@ def test_wallet_page_has_a_content_security_policy(client):
     assert r.headers["X-Content-Type-Options"] == "nosniff"
 
 
+def test_wallet_on_a_port_of_its_own(client):
+    wallet = explorer.create_app(client.rpc, client.tmp / "e.db", wallet_only=True).test_client()
+    assert wallet.get("/wallet/").status_code == 200
+    assert "Content-Security-Policy" in wallet.get("/wallet/").headers
+    assert wallet.get("/wallet/app.js").status_code == 200
+    assert wallet.get("/corgi.png").status_code == 200
+    assert wallet.get("/api/address/" + ADDR).status_code == 200
+    assert wallet.get("/").headers["Location"].endswith("/wallet/")
+    for path in ("/richlist", "/network", "/search?q=1", "/api/chaininfo", "/api/health", "/tx/" + TXID):
+        assert wallet.get(path).status_code == 404, path
+
+    main = explorer.create_app(client.rpc, client.tmp / "e.db", wallet_url="{scheme}://{host}:8081/wallet/").test_client()
+    for path in ("/wallet", "/wallet/", "/wallet/app.js"):
+        r = main.get(path, base_url="http://node.example:8080")
+        assert (r.status_code, r.headers["Location"]) == (302, "http://node.example:8081/wallet/"), path
+    r = main.get("/wallet/", base_url="http://[::1]:8080")
+    assert r.headers["Location"] == "http://[::1]:8081/wallet/"
+    assert main.get("/richlist").status_code == 200
+
+
 def test_wallet_page_loads_nothing_from_elsewhere(client):
     r = client.get("/wallet/")
     assert "//fonts." not in r.get_data(as_text=True) and "https://" not in r.headers["Content-Security-Policy"]
