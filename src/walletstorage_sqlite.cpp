@@ -6,6 +6,7 @@
 
 #ifdef ENABLE_SQLITE
 
+#include "fileperm.h"
 #include "logging.h"
 #include "util.h"
 
@@ -15,6 +16,10 @@
 
 #include <cstring>
 #include <filesystem>
+#ifndef WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // A SQLite wallet is one file (wallet.sqlite) with one table of (key, value) records, the same records, as bytes, that a wallet.dat holds. The keys
 // are compared as bytes, as Berkeley DB compares them, so the cursor walks them in the same order.
@@ -361,11 +366,48 @@ bool BackupSqliteWallet(const std::string& strFile, const std::string& strDest)
     if (std::filesystem::is_directory(pathDest))
         pathDest /= strFile;
 
+    // Written beside the destination (so a failure part way does not destroy the previous backup), in a file created here and only here,
+    // never through a symlink, the owner's alone before a byte of the wallet is in it; then synced, renamed into place, and the directory synced
+    const std::filesystem::path pathTmp = pathDest.string() + ".tmp";
+    std::error_code ec;
+    for (const char* suffix : {"", "-journal", "-wal", "-shm"})
+        std::filesystem::remove(pathTmp.string() + suffix, ec);     // leftovers of a failed backup (a symlink is removed, not followed)
+#ifndef WIN32
+    {
+        const int fd = open(pathTmp.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0)
+        {
+            LogPrintf("error copying %s to %s: cannot create %s\n", strFile.c_str(), pathDest.string().c_str(), pathTmp.string().c_str());
+            return false;
+        }
+        close(fd);
+    }
+#else
+    {
+        HANDLE hFile = CreateFileW(pathTmp.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE)
+        {
+            LogPrintf("error copying %s to %s: cannot create %s\n", strFile.c_str(), pathDest.string().c_str(), pathTmp.string().c_str());
+            return false;
+        }
+        CloseHandle(hFile);
+        if (!RestrictToOwner(pathTmp))
+            LogPrintf("backupwallet: cannot limit %s to its owner; the folder's permissions apply\n", pathTmp.string().c_str());
+    }
+#endif
+
     sqlite3* src = OpenConnection(WalletPath(strFile), SQLITE_OPEN_READONLY);
     if (!src)
+    {
+        std::filesystem::remove(pathTmp, ec);
         return false;
+    }
     sqlite3* dest = nullptr;
-    bool fOk = sqlite3_open_v2(pathDest.string().c_str(), &dest, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK;
+    int nOpenFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    nOpenFlags |= SQLITE_OPEN_NOFOLLOW;     // (3.31: the minimum version)
+#endif
+    bool fOk = sqlite3_open_v2(pathTmp.string().c_str(), &dest, nOpenFlags, nullptr) == SQLITE_OK;
     if (fOk)
     {
         // The backup interface copies a consistent snapshot, whatever else is writing, page by page, in one go
@@ -380,8 +422,44 @@ bool BackupSqliteWallet(const std::string& strFile, const std::string& strDest)
         fOk = fOk && Exec(dest, "PRAGMA journal_mode=DELETE");
     }
     if (dest)
-        sqlite3_close(dest);
+        fOk = sqlite3_close(dest) == SQLITE_OK && fOk;
     sqlite3_close(src);
+    if (fOk)
+    {
+#ifndef WIN32
+        const int fd = open(pathTmp.string().c_str(), O_RDWR | O_NOFOLLOW);
+        fOk = fd >= 0 && fsync(fd) == 0;
+        if (fd >= 0)
+            close(fd);
+#else
+        HANDLE hFile = CreateFileW(pathTmp.wstring().c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        fOk = hFile != INVALID_HANDLE_VALUE && FlushFileBuffers(hFile);
+        if (hFile != INVALID_HANDLE_VALUE)
+            CloseHandle(hFile);
+#endif
+    }
+    if (fOk)
+    {
+        std::filesystem::rename(pathTmp, pathDest, ec);
+        fOk = !ec;
+    }
+#ifndef WIN32
+    if (fOk)
+    {
+        std::filesystem::path dir = pathDest.parent_path();
+        if (dir.empty())
+            dir = ".";
+        const int fd = open(dir.string().c_str(), O_RDONLY);
+        if (fd >= 0)
+        {
+            fsync(fd);
+            close(fd);
+        }
+    }
+#endif
+    if (!fOk)
+        for (const char* suffix : {"", "-journal", "-wal", "-shm"})
+            std::filesystem::remove(pathTmp.string() + suffix, ec);
     if (fOk)
         LogPrintf("copied %s to %s\n", strFile.c_str(), pathDest.string().c_str());
     else

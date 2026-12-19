@@ -157,6 +157,7 @@ bool AppInit(int argc, char* argv[])
         if (!std::filesystem::is_directory(GetDataDir(false)))
         {
             fprintf(stderr, "Error: Specified directory does not exist\n");
+            RequestExitStatus(1);   // Shutdown does not return: the status has to be set first
             Shutdown(nullptr);
         }
         ReadConfigFile(mapArgs, mapMultiArgs);
@@ -687,6 +688,23 @@ bool AppInit2()
     LogPrintf("Startup time: %s\n", DateTimeStrFormat("%x %H:%M:%S", GetTime()).c_str());
     LogPrintf("Default data directory %s\n", GetDefaultDataDir().string().c_str());
     LogPrintf("Used data directory %s\n", GetDataDir().string().c_str());
+    {
+        // corgicoin-wallet-migrate works in a .migrate-<time>-<n> directory of the data directory and removes it; one that was killed (SIGKILL,
+        // a power cut) leaves it, with a copy of the wallet in it, keys and all
+        std::error_code ecMigrate;
+        for (std::filesystem::directory_iterator it(GetDataDir(), ecMigrate), end; !ecMigrate && it != end; it.increment(ecMigrate))
+        {
+            std::error_code ecType;
+            if (it->path().filename().string().rfind(".migrate-", 0) == 0 && it->symlink_status(ecType).type() == std::filesystem::file_type::directory)
+            {
+                LogPrintf("Warning: %s was left by corgicoin-wallet-migrate. It may hold a copy of the wallet, keys and all, and can be deleted\n",
+                          it->path().string().c_str());
+                InitWarning(strprintf(_("%s was left by a run of corgicoin-wallet-migrate that did not finish. It may contain a copy of your wallet "
+                                        "with its keys; it is not used, and can be deleted (the next run of the tool also removes it)."),
+                                      it->path().string().c_str()));
+            }
+        }
+    }
     std::ostringstream strErrors;
 
     if (fDaemon)
@@ -860,11 +878,17 @@ bool AppInit2()
                 bitdb.mapFileUseCount.erase("blkindex.dat");
             }
             bitdb.Flush(false);
-            std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
-            // a start stopped between this removal and the new marker comes through here again with nothing left to remove, and
+            // a start stopped between this removal and the new marker comes through here again with nothing left to copy or remove, and
             // dbremove throws for a missing file rather than returning ENOENT
             if (std::filesystem::exists(GetDataDir() / "blkindex.dat"))
             {
+                // the copy is the only one kept: if it could not be made, the index is not removed
+                std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec)
+                {
+                    LogPrintf("-reindex: cannot copy blkindex.dat to %s: %s\n", pathOld.string().c_str(), ec.message().c_str());
+                    return InitError(strprintf(_("-reindex: cannot copy the old block index to %s: %s. It was not removed."), pathOld.string().c_str(), ec.message().c_str()));
+                }
                 int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
                 if (ret != 0)
                     return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
@@ -970,6 +994,26 @@ bool AppInit2()
                                                  "Your keys are in that file. Stop CorgiCoin, copy it to %s, and start again. "
                                                  "(Not starting, so that a new empty wallet does not hide it.)"), strWalletFile.c_str(), pathOther.string().c_str(), strWalletFile.c_str()));
             }
+        // -salvagewallet builds the new file as <wallet>.salvage.tmp, then renames the original to <wallet>.<time>.bak and the new file
+        // into place. Stopped between the two renames, the wallet file is missing: say where the keys are rather than make an empty wallet.
+        if (!std::filesystem::exists(pathWallet, ec))
+        {
+            const std::filesystem::path pathSalvageTmp = GetDataDir() / SalvageTempFileName(strWalletFile);
+            std::string strBackups;
+            for (std::filesystem::directory_iterator it(GetDataDir(), ec), end; !ec && it != end; it.increment(ec))
+                if (IsSalvageBackupFileName(strWalletFile, it->path().filename().string()))
+                    strBackups += (strBackups.empty() ? "" : ", ") + it->path().string();
+            std::error_code ecTmp;
+            const bool fSalvageTmp = std::filesystem::exists(pathSalvageTmp, ecTmp);
+            if (fSalvageTmp || !strBackups.empty())
+                return InitError(strprintf(_("%s is missing, but %s exists: CorgiCoin stopped in the middle of -salvagewallet, or the wallet was moved away by one. "
+                                             "Your keys are in that file. Stop CorgiCoin, copy the newest .bak (the original wallet)%s to %s, and start again. "
+                                             "(Not starting, so that a new empty wallet does not hide it.)"),
+                                           strWalletFile.c_str(),
+                                           fSalvageTmp ? (pathSalvageTmp.string() + (strBackups.empty() ? "" : ", " + strBackups)).c_str() : strBackups.c_str(),
+                                           fSalvageTmp ? _(" or the salvaged wallet (.salvage.tmp)").c_str() : "",
+                                           strWalletFile.c_str()));
+        }
     }
     if (GetBoolArg("-salvagewallet"))
     {
@@ -977,7 +1021,7 @@ bool AppInit2()
             return InitError(_("-salvagewallet is for Berkeley DB wallets; a damaged SQLite wallet is recovered with sqlite3's .recover"));
         std::string strError;
         if (!SalvageWalletStorage(strWalletFile, strError))
-            return InitError(strprintf(_("-salvagewallet failed: %s. The wallet was left as it is."), strError.c_str()));
+            return InitError(strprintf(_("-salvagewallet failed: %s."), strError.c_str()));
         mapArgs["-rescan"] = "1";       // the transactions were not copied: they are found again
     }
     pwalletMain = std::make_unique<CWallet>(strWalletFile);
@@ -1000,7 +1044,12 @@ bool AppInit2()
 
     // -checkwallet: the check of the verifywallet RPC, at every start. It reports and does not stop the node: a damaged
     // wallet is better open, so that what can be spent or dumped still can.
-    if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK)
+    if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK && pwalletMain->IsCrypted() && pwalletMain->IsLocked())
+    {
+        // an encrypted wallet starts locked, and its private keys cannot be checked until it is unlocked: not a problem with it
+        LogPrintf("-checkwallet: wallet is encrypted: run verifywallet after walletpassphrase\n");
+    }
+    else if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK)
     {
         int nKeys = 0, nHDKeys = 0;
         std::vector<std::string> vProblems;
@@ -1089,7 +1138,10 @@ bool AppInit2()
         {
             uiInterface.InitMessage(_("Rescanning..."));
             LogPrintf("-reindex: rebuilt to block %d, rescanning the wallet\n", pindexBest->nHeight);
-            pwalletMain->ScanForWalletTransactions(pindexGenesisBlock, true);
+            {
+                LOCK(cs_main);      // as the rescan above: the same lock order and chain walk as everywhere else
+                pwalletMain->ScanForWalletTransactions(pindexGenesisBlock, true);
+            }
             std::error_code ec;
             std::filesystem::remove(GetDataDir() / "reindex.pending", ec);
             if (ec)

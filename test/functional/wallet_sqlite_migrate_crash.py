@@ -6,6 +6,8 @@
   fixtures  the v4.7.0.0 wallets of data/wallets (HD, HD and encrypted with plaintext keys left beside, encrypted with PBKDF2) are
             migrated as they are, never opened by this build first: every address is still the wallet's own and exports the key it
             exports from the wallet.dat, and no plaintext key record stays in an encrypted one.
+  killed    a node is killed (SIGKILL) right after getnewaddress, its wallet flush off: the new key may be only in the log. The migration
+            replays the log into its copy, and the new address is in the migrated wallet.
 Skipped by a build without SQLite.
 """
 import hashlib
@@ -133,8 +135,33 @@ class MigrateCrashTest(CorgiTestFramework):
                 con.close()
         assert_equal(keys["sqlite"], keys["dat"])
 
+    def killed(self):
+        node = TestNode(len(self.nodes), self.options.corgicoind, os.path.join(self.tmpdir, "killed"), ["-flushwallet=0"])
+        self.nodes.append(node)
+        node.start()
+        node.stop()                         # a wallet.dat that a node closed cleanly once
+        node.start()
+        old = node.getnewaddress("before")
+        new = node.getnewaddress("just made")
+        key = node.dumpprivkey(new)
+        node.kill()                         # SIGKILL: no flush, no checkpoint, no LSN reset
+        d = os.path.join(node.datadir, "regtest")
+        sha = sha256_file(os.path.join(d, "wallet.dat"))
+        self.migrate(node.datadir)
+        assert_equal(sha256_file(os.path.join(d, "wallet.dat")), sha, "wallet.dat changed")
+        assert not any(n.startswith(".migrate-") for n in os.listdir(d)), "the scratch directory was left"
+        node.extra_args = ["-wallet=wallet.sqlite"]
+        node.start()
+        for addr in (old, new):
+            assert node.validateaddress(addr)["ismine"], addr
+        assert_equal(node.dumpprivkey(new), key)
+        assert_equal(node.getaccount(new), "just made")
+        node.stop()
+
     def run_test(self):
         self.crash()
+        self.log("a node killed right after getnewaddress: the migration recovers the new key from the log")
+        self.killed()
         for name in ("v47-hd", "v47-hd-encrypted", "v47-encrypted"):
             self.log("fixture %s, migrated as the old release left it" % name)
             self.fixture(name)

@@ -305,7 +305,9 @@ if(USE_SQLITE)
         include_directories(${SQLITE_INCLUDE_DIR})
         set(SQLITE_LIBRARIES ${SQLITE_LIBRARY})
     else()
-        message(STATUS "SQLite not found: SQLite wallets disabled")
+        # asked for and not there: a build that silently lacks SQLite wallets and corgicoin-wallet-migrate would pass for one that has them
+        message(FATAL_ERROR "-DUSE_SQLITE=ON, but SQLite (sqlite3.h and libsqlite3) was not found. Install it (libsqlite3-dev, sqlite), "
+                            "pass -DSQLITE_INCLUDE_DIR=<dir> -DSQLITE_LIBRARY=<file>, or leave -DUSE_SQLITE off.")
     endif()
 endif()
 

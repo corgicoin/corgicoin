@@ -11,7 +11,8 @@
 // permissions of a private file (umask 077), it is copied into a new directory of its own inside the data directory (mode 0700, removed on every way
 // out), and everything (the Berkeley DB environment, the new wallet) is made there. Only the finished, compared wallet is put in the data directory,
 // and that atomically: written beside the destination, synced, renamed, and the directory synced. So nothing in the data directory changes but that
-// one file, and it is there complete or not at all.
+// one file, and it is there complete or not at all. A wallet.dat that a killed node left is copied with the log of its environment, which is
+// replayed into the copy (DB_RECOVER), as the node's next start would. Interrupted (SIGINT, SIGTERM) or failing, the run removes its copy.
 
 #include "db.h"
 #include "init.h"
@@ -23,9 +24,15 @@
 
 #include <boost/interprocess/sync/file_lock.hpp>
 
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -33,17 +40,37 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#include <windows.h>
 #endif
 
-// What init.cpp defines, which this tool does not link
+// What init.cpp defines, which this tool does not link. Only called on a failure (a write that failed): thrown, not exit(), so that the
+// scratch directory (a copy of the wallet, keys and all) is removed on the way out; main catches it and exits 1.
 CClientUIInterface uiInterface;
 std::unique_ptr<CWallet> pwalletMain;
-void Shutdown(void* parg) { exit(0); }
-void StartShutdown(int) { exit(1); }    // only called on a failure (a write that failed): not a migration that succeeded
+void Shutdown(void* parg) { throw std::runtime_error("shutdown requested during the migration"); }
+void StartShutdown(int) { throw std::runtime_error("a write failed during the migration"); }
 
 namespace fs = std::filesystem;
 
 namespace {
+
+/** Set by SIGINT/SIGTERM: the run stops at the next step, and returns through the scratch directory's destructor, which removes it. A second
+ *  signal ends the process at once. */
+volatile std::sig_atomic_t fInterrupted = 0;
+
+extern "C" void HandleInterrupt(int nSignal)
+{
+    fInterrupted = 1;
+    std::signal(nSignal, SIG_DFL);
+}
+
+bool Interrupted()
+{
+    if (fInterrupted)
+        fprintf(stderr, "Error: interrupted; nothing was written, and the copy of the wallet is removed\n");
+    return fInterrupted != 0;
+}
 
 /** Removes what earlier runs left: directories named as CScratchDir names them. */
 void RemoveStaleScratchDirs(const fs::path& dirParent)
@@ -132,20 +159,115 @@ bool SyncDirectory(const fs::path& dir)
 #endif
 }
 
-/** True if the wallet file still has a log sequence number: a clean close of a Berkeley DB file resets it (lsn_reset, at shutdown) to file 0, offset 1,
- *  so a file number that is not zero belongs to a node that was killed or crashed, or is still running. What its log holds is not in the file, and a copy of the file alone
- *  would silently lack the newest keys. (The first 8 bytes of the first page of a Berkeley DB file are its LSN: a file number, then an offset.) */
-bool HasLogSequenceNumber(const fs::path& pathWallet, bool& fReadable)
+/** The newest log sequence number on any page of a Berkeley DB file. A clean close resets the LSN of every page (lsn_reset, at shutdown)
+ *  to file 0, so a file number that is not zero, on any page, belongs to a node that was killed or crashed: what its log holds is not all in
+ *  the file, and a copy of the file alone would silently lack the newest keys. (The first 8 bytes of every page are its LSN: a file number,
+ *  then an offset, in the byte order of the machine that wrote the file, which the magic number of the meta page, at offset 12, tells; the
+ *  page size is at offset 20.) False if the file cannot be read as one. */
+bool ReadNewestPageLSN(const fs::path& pathWallet, uint32_t& nFile, uint32_t& nOffset)
 {
-    fReadable = false;
-    FILE* fp = fopen(pathWallet.string().c_str(), "rb");
-    if (!fp)
+    nFile = nOffset = 0;
+    std::ifstream file(pathWallet, std::ios::binary);
+    if (!file)
         return false;
-    unsigned char buf[8] = {0};
-    fReadable = fread(buf, 1, sizeof(buf), fp) == sizeof(buf);
-    fclose(fp);
-    // (the file number is the first four bytes, in either byte order: all zero is zero)
-    return buf[0] || buf[1] || buf[2] || buf[3];
+    unsigned char meta[24];
+    if (!file.read(reinterpret_cast<char*>(meta), sizeof(meta)))
+        return false;
+    auto Little = [](const unsigned char* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
+    auto Big = [](const unsigned char* p) { return uint32_t(p[3]) | uint32_t(p[2]) << 8 | uint32_t(p[1]) << 16 | uint32_t(p[0]) << 24; };
+    static const uint32_t BTREE_MAGIC = 0x053162, HASH_MAGIC = 0x061561;
+    bool fLittle;
+    if (Little(meta + 12) == BTREE_MAGIC || Little(meta + 12) == HASH_MAGIC)
+        fLittle = true;
+    else if (Big(meta + 12) == BTREE_MAGIC || Big(meta + 12) == HASH_MAGIC)
+        fLittle = false;
+    else
+        return false;
+    auto U32 = [&](const unsigned char* p) { return fLittle ? Little(p) : Big(p); };
+    const uint32_t nPageSize = U32(meta + 20);
+    if (nPageSize < 512 || nPageSize > 65536 || (nPageSize & (nPageSize - 1)) != 0)
+        return false;
+    file.seekg(0);
+    std::vector<unsigned char> page(nPageSize);
+    while (true)
+    {
+        file.read(reinterpret_cast<char*>(page.data()), nPageSize);
+        const std::streamsize n = file.gcount();
+        if (n == 0)
+            break;
+        if (n != static_cast<std::streamsize>(nPageSize))
+            return false;           // a partial page: not a whole Berkeley DB file
+        const uint32_t nPageFile = U32(&page[0]), nPageOffset = U32(&page[4]);
+        if (nPageFile > nFile || (nPageFile == nFile && nPageOffset > nOffset))
+        {
+            nFile = nPageFile;
+            nOffset = nPageOffset;
+        }
+    }
+    return file.eof();
+}
+
+/** The log files of the environment (database/log.NNNNNNNNNN) */
+std::vector<fs::path> ListLogFiles(const fs::path& dirLog)
+{
+    std::vector<fs::path> vLogs;
+    std::error_code ec;
+    for (fs::directory_iterator it(dirLog, ec), end; !ec && it != end; it.increment(ec))
+    {
+        const std::string strName = it->path().filename().string();
+        if (strName.size() == 14 && strName.compare(0, 4, "log.") == 0 && strName.find_first_not_of("0123456789", 4) == std::string::npos &&
+            it->symlink_status(ec).type() == fs::file_type::regular)
+            vLogs.push_back(it->path());
+    }
+    return vLogs;
+}
+
+/** Renames pathFrom to pathTo only if pathTo does not exist, in one step: never over a file that appeared meanwhile. */
+bool RenameNoReplace(const fs::path& pathFrom, const fs::path& pathTo, std::string& strError)
+{
+#ifndef WIN32
+    if (link(pathFrom.string().c_str(), pathTo.string().c_str()) == 0)
+    {
+        unlink(pathFrom.string().c_str());
+        return true;
+    }
+    const int nErr = errno;
+    if (nErr == EEXIST)
+    {
+        strError = pathTo.string() + " appeared meanwhile; it is never overwritten";
+        return false;
+    }
+    if (nErr != EPERM && nErr != ENOTSUP && nErr != EOPNOTSUPP && nErr != EXDEV && nErr != EMLINK)
+    {
+        strError = "cannot move the new wallet to " + pathTo.string() + ": " + strerror(nErr);
+        return false;
+    }
+    // A file system without hard links (FAT, some network shares): checked, then renamed. Under the data directory's lock no node and
+    // no other run of this writes there.
+    std::error_code ec;
+    if (fs::exists(pathTo, ec))
+    {
+        strError = pathTo.string() + " appeared meanwhile; it is never overwritten";
+        return false;
+    }
+    fs::rename(pathFrom, pathTo, ec);
+    if (ec)
+    {
+        strError = "cannot move the new wallet to " + pathTo.string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+#else
+    // without MOVEFILE_REPLACE_EXISTING the move fails if the target exists
+    if (MoveFileExW(pathFrom.wstring().c_str(), pathTo.wstring().c_str(), MOVEFILE_WRITE_THROUGH))
+        return true;
+    const DWORD nErr = GetLastError();
+    if (nErr == ERROR_ALREADY_EXISTS || nErr == ERROR_FILE_EXISTS)
+        strError = pathTo.string() + " appeared meanwhile; it is never overwritten";
+    else
+        strError = strprintf("cannot move the new wallet to %s (error %u)", pathTo.string().c_str(), (unsigned int)nErr);
+    return false;
+#endif
 }
 
 int MigrateWallet()
@@ -206,19 +328,57 @@ int MigrateWallet()
         fprintf(stderr, "Error: %s is in use: a node (or another run of this) has the data directory. Stop it first.\n", dirReal.string().c_str());
         return 1;
     }
-    bool fReadable = false;
-    if (HasLogSequenceNumber(pathFrom, fReadable) || !fReadable)
+    // A wallet that was not closed cleanly is copied with the log of the environment, and the environment of the scratch directory is opened
+    // with DB_RECOVER, which replays what was committed and is not in the file yet: what a node does at its next start. Not closed cleanly:
+    // a page still has a log sequence number, or the log was written after the wallet file was (a node that was killed may not have written
+    // its newest pages to the file at all; a clean stop resets the wallet's LSNs last, after every write to the log). The log is not copied
+    // otherwise: a tool built against a newer Berkeley DB cannot read an older one's log, and after a clean stop it holds nothing the file lacks.
+    // A wallet whose pages refer to a log file that is not there is refused: what that log held is lost to the copy.
+    uint32_t nLogFile = 0, nLogOffset = 0;
+    if (!ReadNewestPageLSN(pathFrom, nLogFile, nLogOffset))
     {
-        fprintf(stderr, "Error: %s %s: the node that used it did not stop cleanly, and what is in its log is not in the file. "
-                        "Start the node (the version that used it) and stop it again, normally, and then run this.\n",
-                pathFrom.string().c_str(), fReadable ? "has a log sequence number" : "cannot be read");
+        fprintf(stderr, "Error: %s cannot be read as a Berkeley DB file\n", pathFrom.string().c_str());
         return 1;
     }
+    const fs::path dirLog = dirReal / "database";
+    std::vector<fs::path> vLogs = ListLogFiles(dirLog);
+    bool fLogNewer = false;
+    {
+        const fs::file_time_type timeWallet = fs::last_write_time(pathFrom, ec);
+        for (const fs::path& pathLog : vLogs)
+        {
+            std::error_code ecLog;
+            const fs::file_time_type timeLog = fs::last_write_time(pathLog, ecLog);
+            if (!ec && !ecLog && timeLog > timeWallet)
+                fLogNewer = true;
+        }
+        ec.clear();
+    }
+    if (nLogFile == 0 && !fLogNewer)
+        vLogs.clear();
+    else if (nLogFile != 0)
+    {
+        const fs::path pathNeeded = dirLog / strprintf("log.%010u", (unsigned int)nLogFile);
+        const bool fHaveLog = fs::is_regular_file(pathNeeded, ec) && fs::file_size(pathNeeded, ec) > nLogOffset && !ec;
+        if (!fHaveLog)
+        {
+            fprintf(stderr, "Error: %s has a log sequence number (log file %u): the node that used it did not stop cleanly, and %s, the log "
+                            "that holds what is not in the file, is not there. Start the node (the version that used it) and stop it again, "
+                            "normally, and then run this.\n",
+                    pathFrom.string().c_str(), (unsigned int)nLogFile, pathNeeded.string().c_str());
+            return 1;
+        }
+    }
+    if (!vLogs.empty())
+        printf("%s was not closed cleanly: what its log holds is recovered from %u log file(s), in the copy\n", pathFrom.string().c_str(),
+               (unsigned int)vLogs.size());
 
     // A run that was killed could not remove its scratch directory, which holds a copy of the wallet, keys and all. Under the
     // lock no other run is using one.
     RemoveStaleScratchDirs(dirReal);
 
+    if (Interrupted())
+        return 1;
     CScratchDir scratch;
     if (!scratch.Create(dirReal))
     {
@@ -231,14 +391,40 @@ int MigrateWallet()
         fprintf(stderr, "Error: cannot copy %s to %s: %s\n", pathFrom.string().c_str(), scratch.path.string().c_str(), ec.message().c_str());
         return 1;
     }
+    if (!vLogs.empty())
+    {
+        fs::create_directory(scratch.path / "database", ec);
+        for (const fs::path& pathLog : vLogs)
+        {
+            if (!ec)
+                fs::copy_file(pathLog, scratch.path / "database" / pathLog.filename(), ec);
+        }
+        if (ec)
+        {
+            fprintf(stderr, "Error: cannot copy the log of %s to %s: %s\n", dirLog.string().c_str(), scratch.path.string().c_str(), ec.message().c_str());
+            return 1;
+        }
+    }
+    if (Interrupted())
+        return 1;
 
     // From here on the process works in the scratch directory alone
     mapArgs["-datadir"] = scratch.path.string();
     mapArgs.erase("-regtest");
     mapArgs.erase("-testnet");
+    // GetDataDir remembers its first answer: had anything asked it before (a log line), the environment would be opened in the real data
+    // directory, on the wallet itself
+    if (!fs::equivalent(GetDataDir(), scratch.path, ec))
+    {
+        fprintf(stderr, "Error: the data directory was already fixed at %s, not the scratch directory %s; nothing was done\n",
+                GetDataDir().string().c_str(), scratch.path.string().c_str());
+        return 1;
+    }
     std::string strError;
     bool fOk = MigrateWalletStorage(strFrom, strTo, strError);
     bitdb.Flush(true);
+    if (fOk && Interrupted())
+        return 1;
 
     if (fOk)
     {
@@ -253,19 +439,10 @@ int MigrateWallet()
             strError = "cannot write the new wallet beside " + pathTo.string() + (ec ? ": " + ec.message() : std::string());
             fOk = false;
         }
-        else if (fs::exists(pathTo, ec))
-        {
-            strError = pathTo.string() + " appeared meanwhile; it is never overwritten";
-            fOk = false;
-        }
         else
         {
-            fs::rename(pathTmp, pathTo, ec);
-            if (ec)
-            {
-                strError = "cannot move the new wallet to " + pathTo.string() + ": " + ec.message();
+            if (!RenameNoReplace(pathTmp, pathTo, strError))
                 fOk = false;
-            }
             else if (!SyncDirectory(dirReal))
             {
                 strError = "cannot sync " + dirReal.string() + " after writing " + pathTo.string();
@@ -278,6 +455,9 @@ int MigrateWallet()
     if (!fOk)
     {
         fprintf(stderr, "Error: %s\n", strError.c_str());
+        if (!vLogs.empty())
+            fprintf(stderr, "(The log of %s was replayed into the copy. If it was written by another Berkeley DB version, start the node that "
+                            "used the wallet and stop it again, normally, and then run this.)\n", dirLog.string().c_str());
         return 1;
     }
     printf("Wrote %s from %s (%s was only read, from a copy, and is as it was). Start with -wallet=%s to use it.\n",
@@ -293,6 +473,8 @@ int main(int argc, char* argv[])
     umask(077);     // before anything is created: the scratch directory, the new wallet
 #endif
     ParseParameters(argc, argv);
+    std::signal(SIGINT, HandleInterrupt);
+    std::signal(SIGTERM, HandleInterrupt);
     if (mapArgs.count("-?") || mapArgs.count("--help") || mapArgs.count("-help"))
     {
         printf("corgicoin-wallet-migrate: write a SQLite wallet from a wallet.dat.\n\n"
