@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 
-from test_framework import CorgiTestFramework, JSONRPCException, RPC_PASS, RPC_USER, assert_equal
+from test_framework import AssertionFailed, CorgiTestFramework, JSONRPCException, RPC_PASS, RPC_USER, assert_equal
 
 SKIP_EXIT = 77
 
@@ -39,6 +39,16 @@ def over_socket(path, method, password=RPC_PASS):
 
 class RpcLimitsTest(CorgiTestFramework):
     num_nodes = 1
+
+    def refused(self, node, why):
+        try:
+            node.start(["-rpcunixsocket=rpc.sock"])
+        except AssertionFailed:
+            log = open(node.debug_log, errors="replace").read()
+            assert why in log[log.rfind("CorgiCoin version"):], why
+            node.stop()
+            return
+        raise AssertionFailed("the node started: " + why)
 
     def run_test(self):
         node = self.nodes[0]
@@ -92,6 +102,20 @@ class RpcLimitsTest(CorgiTestFramework):
         node.stop()
         node.process.wait(timeout=60)
         assert not os.path.exists(path)
+
+        self.log("a file of that name that is not a socket is left alone, and so is a socket another program answers on")
+        with open(path, "w") as f:
+            f.write("mine")
+        self.refused(node, "not a socket")
+        assert_equal(open(path).read(), "mine")
+        os.remove(path)
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        other.bind(path)
+        other.listen(1)
+        self.refused(node, "another program")
+        assert os.path.exists(path)
+        other.close()
+        os.remove(path)
         node.start()
 
 
