@@ -105,10 +105,14 @@ void AskPassphraseDialog::accept()
         {
             if(newpass1 == newpass2)
             {
-                if(model->setWalletEncrypted(true, newpass1))
+                bool fRewritten = true;
+                if(model->setWalletEncrypted(true, newpass1, &fRewritten))
                 {
                     QMessageBox::warning(this, tr("Wallet encrypted"),
                                          tr("CorgiCoin will close now to finish the encryption process. Remember that encrypting your wallet cannot fully protect your corgicoins from being stolen by malware infecting your computer."));
+                    if(!fRewritten)
+                        QMessageBox::warning(this, tr("Wallet file not rewritten"),
+                                             tr("The wallet file could not be rewritten after encryption (see debug.log), so it may still hold your old unencrypted keys in free space, and so may any copy of wallet.dat made before. After restarting, send your coins to a new address, and destroy the old copies."));
                     QApplication::quit();
                 }
                 else

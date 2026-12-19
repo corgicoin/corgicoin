@@ -47,6 +47,8 @@ class BatchLimitTest(CorgiTestFramework):
         assert "-rpcmaxreply" in cut[0]["error"]["message"]
         # the ones that ran come first, in order
         assert all(x["error"] is None for x in r[:len(ran)])
+        # every reply carries its request's id, the cut ones too
+        assert_equal([x["id"] for x in r], list(range(50)))
 
 
 if __name__ == "__main__":

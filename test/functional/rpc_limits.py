@@ -46,6 +46,8 @@ class RpcLimitsTest(CorgiTestFramework):
         except AssertionFailed:
             log = open(node.debug_log, errors="replace").read()
             assert why in log[log.rfind("CorgiCoin version"):], why
+            node.process.wait(timeout=30)
+            assert_equal(node.process.returncode, 1)     # a refused start exits non-zero
             node.stop()
             return
         raise AssertionFailed("the node started: " + why)

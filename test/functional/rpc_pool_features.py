@@ -56,14 +56,14 @@ class PoolFeaturesTest(CorgiTestFramework):
         assert_equal(reasons[-1], "bad-txnmrklroot")
         assert_equal(tmpl["height"], node.getblockcount() + 1)
 
-        self.log("stale merged-mining work answers false, and is counted")
+        self.log("stale merged-mining work is refused as unknown, and is counted")
         addr = node.getnewaddress()
         before = node.getmininginfo()["auxwork"]
         work = node.createauxblock(addr)
         assert_equal(node.createauxblock(addr)["hash"], work["hash"])
         node.generate(1)
         node.createauxblock(addr)                    # the tip moved: the old work is dropped
-        assert_equal(node.submitauxblock(work["hash"], "00"), False)
+        assert_raises_rpc_error(-8, "block hash unknown", node.submitauxblock, work["hash"], "00")
         after = node.getmininginfo()["auxwork"]
         assert_equal([after[k] - before[k] for k in ("built", "reused", "submitted", "accepted", "stale")], [2, 1, 1, 0, 1])
 

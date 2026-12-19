@@ -281,14 +281,21 @@ WalletModel::EncryptionStatus WalletModel::getEncryptionStatus() const
     }
 }
 
-bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphrase)
+bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphrase, bool *pfRewritten)
 {
     if(encrypted)
     {
         // Encrypt
-        if (!wallet->EncryptWallet(passphrase))
+        bool fRewritten = true;
+        if (!wallet->EncryptWallet(passphrase, &fRewritten))
             return false;
-        AutoBackupWallet(*wallet, "encrypted");
+        if (pfRewritten)
+            *pfRewritten = fRewritten;
+        // a copy of a file that could not be rewritten could carry the old unencrypted keys in its free space
+        if (fRewritten)
+            AutoBackupWallet(*wallet, "encrypted");
+        else
+            LogPrintf("encryptwallet: no -walletbackupdir copy, the wallet file could not be rewritten\n");
         return true;
     }
     else

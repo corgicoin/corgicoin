@@ -251,8 +251,9 @@ static QString SecretCommand(const QString &cmd)
 {
     QString name = cmd.trimmed().section(QRegularExpression("\\s+"), 0, 0);
     name.remove('"').remove('\'').remove('\\');     // the parser drops these, so "walletpassphrase" is the same command
-    static const QStringList secret = {"encryptwallet", "importprivkey", "sethdseed", "signrawtransaction",
-                                       "walletpassphrase", "walletpassphrasechange"};
+    // the commands whose arguments can hold a passphrase, a private key or a recovery phrase
+    static const QStringList secret = {"encryptwallet", "exportwalletencrypted", "importprivkey", "importwalletencrypted",
+                                       "sethdseed", "signrawtransaction", "walletpassphrase", "walletpassphrasechange"};
     return secret.contains(name) ? name : QString();
 }
 

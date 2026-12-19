@@ -2446,8 +2446,12 @@ Value encryptwallet(const Array& params, bool fHelp)
 
     // BDB seems to have a bad habit of writing old data into
     // slack space in .dat files; that is bad if the old data is
-    // unencrypted private keys.  So:
-    AutoBackupWallet(*pwalletMain, "encrypted");
+    // unencrypted private keys.  So the file is rewritten, and a -walletbackupdir copy is made only when that worked: a
+    // copy of a file that was not rewritten could carry the old unencrypted keys in its free space.
+    if (fRewritten)
+        AutoBackupWallet(*pwalletMain, "encrypted");
+    else
+        LogPrintf("encryptwallet: no -walletbackupdir copy, the wallet file could not be rewritten\n");
     StartShutdown();
     if (!fRewritten)
         return "wallet encrypted; CorgiCoin server stopping, restart to run with encrypted wallet. WARNING: the wallet file could not be "
@@ -2640,8 +2644,8 @@ Value getworkex(const Array& params, bool fHelp)
     }
     else
     {
-        // Parse parameters
-        if (!IsHex(params[0].get_str()) || (params.size() == 2 && !IsHex(params[1].get_str())))
+        // Parse parameters. An empty coinbase is allowed: it means the stored one (IsHex("") is false)
+        if (!IsHex(params[0].get_str()) || (params.size() == 2 && !params[1].get_str().empty() && !IsHex(params[1].get_str())))
             throw JSONRPCError(-8, "Invalid parameter: hex strings expected");
         vector<unsigned char> vchData = ParseHex(params[0].get_str());
         vector<unsigned char> coinbase;
@@ -3125,7 +3129,7 @@ static Object AuxMiningCreateBlock(const CScript& scriptPubKey)
             GetTime() - cached.nTime < AUX_TEMPLATE_SECONDS)
         {
             ++nAuxWorkReused;
-                return AuxWorkObject(itBlock->second);
+            return AuxWorkObject(itBlock->second);
         }
         mapAuxTemplates.erase(itCached);
     }
@@ -3203,10 +3207,10 @@ static bool AuxMiningSubmitBlock(const string& strHash, const string& strAuxPow,
     auto it = mapAuxBlocks.find(hash);
     if (it == mapAuxBlocks.end())
     {
-        // false, not an error: work goes stale in normal operation, and a pool takes an error for a fault of its own
+        // Counted, then refused as before: pool software tells stale work apart from a rejected proof by this error
         ++nAuxStale;
         LogPrintf("submitauxblock : %s unknown (expired or never created)\n", hash.ToString().substr(0,20).c_str());
-        return false;
+        throw JSONRPCError(-8, "block hash unknown (expired or never created)");
     }
     CBlock* pblock = it->second;
 
@@ -4022,7 +4026,8 @@ Value waitfornewblock(const Array& params, bool fHelp)
     if (fHelp || params.size() > 1)
         throw runtime_error(
             "waitfornewblock [timeout]\n"
-            "Waits until the tip of the best chain changes, or [timeout] milliseconds have passed (0, the default: no limit).\n"
+            "Waits until the tip of the best chain changes, or [timeout] milliseconds have passed (0, the default: no limit of its own).\n"
+            "The node waits ten minutes at most, whatever the timeout; call again to keep waiting.\n"
             "Returns {hash, height} of the tip at that moment.");
     return TipObject();
 }
@@ -4033,7 +4038,8 @@ Value waitforblockheight(const Array& params, bool fHelp)
         throw runtime_error(
             "waitforblockheight <height> [timeout]\n"
             "Waits until the best chain is <height> blocks high or higher, or [timeout] milliseconds have passed (0, the\n"
-            "default: no limit). Returns {hash, height} of the tip at that moment.");
+            "default: no limit of its own). The node waits ten minutes at most, whatever the timeout; call again to keep waiting.\n"
+            "Returns {hash, height} of the tip at that moment.");
     return TipObject();
 }
 
@@ -4883,7 +4889,7 @@ void ThreadRPCServer2(void* parg)
             {
                 uiInterface.ThreadSafeMessageBox(_("-rpcwhitelist is <user>:<method>,<method>..."),
                     _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
                 return;
             }
         }
@@ -4936,6 +4942,20 @@ void ThreadRPCServer2(void* parg)
     }
     if (mapArgs["-rpcpassword"].size() < 16)
         LogPrintf("ThreadRPCServer WARNING: the rpcpassword is shorter than 16 characters\n");
+
+    // A -rpcwhitelist line for a user that cannot log in restricts nobody: most likely a typo in the name, leaving the
+    // user it was meant for able to call everything
+    {
+        std::set<std::string> setLogins;
+        setLogins.insert(mapArgs["-rpcuser"]);
+        setLogins.insert(COOKIE_USER);
+        for (const RPCAuthEntry& e : vRPCAuth)
+            setLogins.insert(e.user);
+        for (const auto& entry : mapRPCWhitelist)
+            if (!setLogins.count(entry.first))
+                LogPrintf("ThreadRPCServer WARNING: -rpcwhitelist names the user %s, which has no login (not the rpcuser, nor any -rpcauth user)\n",
+                          entry.first.c_str());
+    }
 
     // '#' starts a comment anywhere on a line of the config file, so "rpcpassword=ab#cd" is the password "ab" and
     // nothing says so. Refuse to run on a password that was cut short without the operator knowing.
@@ -5016,14 +5036,10 @@ void ThreadRPCServer2(void* parg)
             endpoint.address(addr);
             std::shared_ptr<ip::tcp::acceptor> acceptor = std::make_shared<ip::tcp::acceptor>(io_service);
             acceptor->open(endpoint.protocol());
-#ifdef WIN32
-            // SO_REUSEADDR on Windows lets another process bind a port that is in use, so a second daemon (or anything else)
-            // could take it over and quietly share or steal the RPC traffic. Take the port exclusively instead.
-            {
-                const int nExclusive = 1;
-                setsockopt(acceptor->native_handle(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&nExclusive), sizeof(nExclusive));
-            }
-#else
+#ifndef WIN32
+            // Rebind at once after a restart, while old connections are in TIME_WAIT. On Windows SO_REUSEADDR would let
+            // another process bind a port that is in use, so no reuse option is set there, as for the P2P listener
+            // (SO_EXCLUSIVEADDRUSE could refuse to rebind on a quick restart while connections were in TIME_WAIT).
             acceptor->set_option(boost::asio::ip::tcp::acceptor::reuse_address(true));
 #endif
             // Try making the socket dual IPv6/IPv4 (if listening on the "any" address)
@@ -5121,7 +5137,7 @@ void ThreadRPCServer2(void* parg)
             {
                 uiInterface.ThreadSafeMessageBox(strprintf(_("-rpcunixsocket %s: %s"), strSocket.c_str(), strError.c_str()),
                                      _("Error"), CClientUIInterface::OK | CClientUIInterface::MODAL);
-                StartShutdown();
+                StartShutdown(1);
                 return;
             }
         }
@@ -5252,9 +5268,15 @@ static string JSONRPCExecBatch(const Array& vReq, const std::string& strUser)
             fStopped = true;
         Object one;
         if (fStopped)
+        {
+            // Echo the request's id so the client can tell which call was not run.
+            Value id = Value::null;
+            if (vReq[i].type() == obj_type)
+                id = find_value(vReq[i].get_obj(), "id");
             one = JSONRPCReplyObj(Value::null,
                       JSONRPCError(-32603, fShutdown ? "Not run: the node is shutting down" : "Not run: the replies already passed -rpcmaxreply"),
-                      Value::null);
+                      id);
+        }
         else
             one = JSONRPCExecOne(vReq[i], strUser);
         const string strOne = write_string(Value(one), false);
@@ -6156,7 +6178,9 @@ static void WaitForNewWork(const json_spirit::Array& params)
 }
 
 // waitfornewblock / waitforblockheight: waits holding no lock between looks, like long polling; the command itself then
-// reports the tip. A timeout of 0 waits for as long as it takes.
+// reports the tip. The node waits ten minutes at most, as for a long poll, whatever the timeout (0 included): on a chain
+// with hours between blocks, waits whose clients had gone could otherwise take every -rpcmaxconnections slot.
+static const int64 MAX_BLOCK_WAIT_MILLIS = 10 * 60 * 1000;
 static void WaitForBlock(const std::string& strMethod, const json_spirit::Array& params)
 {
     const bool fHeight = strMethod == "waitforblockheight";
@@ -6174,8 +6198,9 @@ static void WaitForBlock(const std::string& strMethod, const json_spirit::Array&
         if (pindexBest)
             hashStart = pindexBest->GetBlockHash();
     }
+    const int64 nWait = (nTimeout == 0 || nTimeout > MAX_BLOCK_WAIT_MILLIS) ? MAX_BLOCK_WAIT_MILLIS : nTimeout;
     const int64 nStart = GetTimeMillis();
-    while (!fShutdown && (nTimeout == 0 || GetTimeMillis() - nStart < nTimeout))
+    while (!fShutdown && GetTimeMillis() - nStart < nWait)
     {
         {
             LOCK(cs_main);
