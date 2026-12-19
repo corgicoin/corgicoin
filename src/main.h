@@ -171,6 +171,7 @@ bool LoadExternalBlockFile(FILE* fileIn);
 void LoadMempool();
 void DumpMempool();
 void GenerateBitcoins(bool fGenerate, CWallet* pwallet);
+extern std::atomic<bool> fGenerateBitcoins;     // the built-in miner is on (written by setgenerate, read by the miner threads)
 CBlock* CreateNewBlock(CReserveKey& reservekey);
 void IncrementExtraNonce(CBlock* pblock, CBlockIndex* pindexPrev, unsigned int& nExtraNonce);
 void FormatHashBuffers(CBlock* pblock, char* pmidstate, char* pdata, char* phash1);

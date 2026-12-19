@@ -5482,9 +5482,10 @@ bool CheckWork(CBlock* pblock, CWallet& wallet, CReserveKey& reservekey)
 
 void static ThreadBitcoinMiner(void* parg);
 
-bool fGenerateBitcoins = false;
-static bool fLimitProcessors = false;
-static int nLimitProcessors = -1;
+// written by setgenerate (GenerateBitcoins) while the miner threads read them
+std::atomic<bool> fGenerateBitcoins(false);
+static std::atomic<bool> fLimitProcessors(false);
+static std::atomic<int> nLimitProcessors(-1);
 
 void static BitcoinMiner(CWallet *pwallet)
 {
@@ -5620,7 +5621,7 @@ void static BitcoinMiner(CWallet *pwallet)
                 return;
             if (!fGenerateBitcoins)
                 return;
-            if (fLimitProcessors && vnThreadsRunning[static_cast<int>(ThreadId::Miner)] > nLimitProcessors)
+            if (fLimitProcessors && vnThreadsRunning[static_cast<int>(ThreadId::Miner)] > nLimitProcessors.load())
                 return;
             if (vNodes.empty() && !fRegTest)
                 break;
@@ -5673,7 +5674,7 @@ void static ThreadBitcoinMiner(void* parg)
 void GenerateBitcoins(bool fGenerate, CWallet* pwallet)
 {
     fGenerateBitcoins = fGenerate;
-    nLimitProcessors = GetArg("-genproclimit", -1);
+    nLimitProcessors = (int)GetArg("-genproclimit", -1);
     if (nLimitProcessors == 0)
         fGenerateBitcoins = false;
     fLimitProcessors = (nLimitProcessors != -1);
