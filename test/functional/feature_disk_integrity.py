@@ -7,7 +7,7 @@ spends it is not connected; with the file repaired the node follows that chain, 
 import os
 from decimal import Decimal
 
-from test_framework import CorgiTestFramework, assert_equal, assert_raises_rpc_error, wait_until
+from test_framework import AssertionFailed, CorgiTestFramework, assert_equal, assert_raises_rpc_error, wait_until
 
 
 class DiskIntegrityTest(CorgiTestFramework):
@@ -67,6 +67,30 @@ class DiskIntegrityTest(CorgiTestFramework):
         other.generate(1)
         self.sync_blocks()
         assert_equal(node.getbestblockhash(), other.getbestblockhash())
+
+        self.log("damage in a recent block is found by the start-up check, which names the block and tries to move back past it")
+        height = node.getblockcount()
+        tip = node.getblock(node.getbestblockhash())["tx"][0]
+        tip_raw = bytes.fromhex(node.getrawtransaction(tip))
+        node.stop()
+        with open(path, "rb") as f:
+            data = f.read()
+        last = data.index(tip_raw) + len(tip_raw) - 5
+        self.patch(path, last, bytes([data[last] ^ 0x01]))
+        try:
+            node.start(["-checkblocks=6"])
+        except AssertionFailed as e:
+            assert "exited during startup" in str(e), str(e)
+        else:
+            raise AssertionFailed("the node started on a damaged tip block")
+        with open(log, errors="replace") as f:
+            text = f.read()
+        text = text[text.rfind("Verifying last"):]
+        assert "found bad block at %d" % height in text, text[:600]
+        assert "cannot move the best chain back" in text, text[-600:]
+        self.patch(path, last, bytes([data[last]]))
+        node.start()
+        assert_equal(node.getblockcount(), height)
 
 
 if __name__ == "__main__":
