@@ -123,6 +123,9 @@ class SoakTest(CorgiTestFramework):
         return "load"
 
     # -- invariants ---------------------------------------------------------
+    def knows(self, index, method):
+        return any(line.split()[:1] == [method] for line in self.nodes[index].help().splitlines())
+
     def heal_and_check(self, everyone, deep):
         for i in everyone:
             assert self.nodes[i].process.poll() is None, "node%d is not running" % i
@@ -137,14 +140,16 @@ class SoakTest(CorgiTestFramework):
             self.slowest = took
         if took > 30:
             self.log("slow to agree: %.0f s, from heights %s" % (took, heights))
-        first = self.nodes[0].gettxoutsetinfo()
-        for i in everyone[1:]:
+        # an earlier release does not have every check: its nodes are held to the tip alone (sync_blocks above)
+        able = [i for i in everyone if self.knows(i, "gettxoutsetinfo")]
+        first = self.nodes[able[0]].gettxoutsetinfo()
+        for i in able[1:]:
             other = self.nodes[i].gettxoutsetinfo()
             for key in ("height", "bestblock", "txouts", "total_amount", "hash_serialized"):
                 if key in first:
                     assert_equal(other.get(key), first[key])
         if deep:
-            for i in everyone:
+            for i in [i for i in everyone if self.knows(i, "verifychain")]:
                 assert_equal(self.nodes[i].verifychain(2, 100), True)
 
     def run_test(self):
