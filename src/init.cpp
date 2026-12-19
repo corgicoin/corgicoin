@@ -157,6 +157,7 @@ bool AppInit(int argc, char* argv[])
         if (!std::filesystem::is_directory(GetDataDir(false)))
         {
             fprintf(stderr, "Error: Specified directory does not exist\n");
+            RequestExitStatus(1);   // Shutdown does not return: the status has to be set first
             Shutdown(nullptr);
         }
         ReadConfigFile(mapArgs, mapMultiArgs);
