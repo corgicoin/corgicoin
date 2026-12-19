@@ -7,12 +7,35 @@ import os
 import shutil
 import subprocess
 
-from test_framework import CorgiTestFramework, JSONRPCException, assert_equal, assert_raises_rpc_error
+from test_framework import AssertionFailed, CorgiTestFramework, JSONRPCException, assert_equal, assert_raises_rpc_error
+
+PAGE = 4096
 
 
 def digest(path):
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def key_record(pubkey_hex):
+    """The start of the key of a plaintext "key" record: the type as a serialized string, then the public key."""
+    pub = bytes.fromhex(pubkey_hex)
+    return b"\x03key" + bytes([len(pub)]) + pub
+
+
+def pages_with(data, needle):
+    pages, i = set(), data.find(needle)
+    while i >= 0:
+        pages.add(i // PAGE)
+        i = data.find(needle, i + 1)
+    return pages
+
+
+def plaintext_key_records(path):
+    """How many plaintext "key" records (a compressed or an uncompressed public key after the type) the file holds."""
+    with open(path, "rb") as f:
+        data = f.read()
+    return data.count(b"\x03key\x21") + data.count(b"\x03key\x41")
 
 
 class SalvageTest(CorgiTestFramework):
@@ -43,29 +66,37 @@ class SalvageTest(CorgiTestFramework):
             node.start(extra_args=["-salvagewallet"])
             assert_equal(node.getbalance(), balance)
 
-        self.log("a partly damaged wallet: pages wiped one at a time. It never crashes, and what is left is recovered")
+        self.log("a partly damaged wallet: pages wiped one at a time. It never crashes, and every key with a copy on a page that is left is recovered")
         node.stop()
         node.start()
         addrs = [node.getnewaddress() for _ in range(30)]
         keys = {a: node.dumpprivkey(a) for a in addrs}
+        pubkeys = {a: node.validateaddress(a)["pubkey"] for a in addrs}
         node.stop()
         shutil.copytree(d, d + ".whole")
-        pages = os.path.getsize(wallet) // 4096
+        with open(wallet, "rb") as f:
+            whole = f.read()
+        key_pages = {a: pages_with(whole, key_record(pubkeys[a])) for a in addrs}
+        assert all(key_pages.values()), "a key record was not found in the file: the check below would prove nothing"
+        pages = len(whole) // PAGE
         started = 0
         for page in range(1, pages, 4):
             shutil.rmtree(d)
             shutil.copytree(d + ".whole", d)
             with open(wallet, "r+b") as f:
-                f.seek(page * 4096)
-                f.write(bytes(4096))
+                f.seek(page * PAGE)
+                f.write(bytes(PAGE))
+            # a key whose record (or an old copy of it, which the aggressive pass reads) is on a page that was not wiped must come back
+            expected = sorted(a for a in addrs if key_pages[a] - {page})
             node.start(extra_args=["-salvagewallet"])
-            kept = 0
-            for a, k in keys.items():
+            lost = []
+            for a in expected:
                 try:
-                    kept += node.dumpprivkey(a) == k
+                    if node.dumpprivkey(a) != keys[a]:
+                        lost.append(a)
                 except JSONRPCException:
-                    pass
-            assert kept >= 15, "page %d: only %d of %d keys" % (page, kept, len(keys))
+                    lost.append(a)
+            assert not lost, "page %d: %d of the %d keys on pages left were not recovered: %s" % (page, len(lost), len(expected), lost)
             started += 1
             node.stop()
         assert started >= 3, pages
@@ -81,9 +112,33 @@ class SalvageTest(CorgiTestFramework):
         assert_raises_rpc_error(-13, None, node.dumpprivkey, addr)
         node.walletpassphrase("salvage passphrase", 60)
         assert_equal(node.dumpprivkey(addr), key)
+        node.stop()
+        assert_equal(plaintext_key_records(wallet), 0, "a plaintext key record is in the salvaged file of an encrypted wallet")
+
+        self.log("an encrypted wallet whose master key's page is lost: still no plaintext key comes back")
+        with open(wallet, "rb") as f:
+            data = f.read()
+        mkey_pages = pages_with(data, b"\x04mkey") - {0}       # (never the meta page)
+        if mkey_pages:
+            shutil.copy(wallet, wallet + ".before-mkey-loss")
+            with open(wallet, "r+b") as f:
+                for page in mkey_pages:
+                    f.seek(page * PAGE)
+                    f.write(bytes(PAGE))
+            backups = len(glob.glob(wallet + ".*.bak"))
+            try:
+                node.start(extra_args=["-salvagewallet"])
+                node.stop()
+            except AssertionFailed:
+                pass                    # a wallet with keys it cannot unlock may be refused; what matters is what was written
+            if len(glob.glob(wallet + ".*.bak")) > backups:
+                assert_equal(plaintext_key_records(wallet), 0, "with the mkey lost, plaintext keys came back beside the encrypted ones")
+            shutil.copy(wallet + ".before-mkey-loss", wallet)
+            os.remove(wallet + ".before-mkey-loss")
+        else:
+            self.log("(no mkey record found in the file: case skipped)")
 
         self.log("nothing to read: the start fails and the file is as it was")
-        node.stop()
         with open(wallet, "wb") as f:
             f.write(os.urandom(65536))
         sha = digest(wallet)
@@ -93,6 +148,24 @@ class SalvageTest(CorgiTestFramework):
         assert r.returncode != 0, r
         assert b"EXCEPTION" not in r.stderr, r       # it says why, it does not crash
         assert_equal(digest(wallet), sha)
+
+        self.log("the wallet file missing beside a salvage's .bak, or its .salvage.tmp (a salvage stopped between its renames): no empty wallet")
+        cmd = [os.path.abspath(self.options.corgicoind), "-datadir=" + node.datadir, "-regtest",
+               "-listen=0", "-port=%d" % node.p2p_port, "-rpcport=%d" % node.rpc_port]
+        os.remove(wallet)
+        assert glob.glob(wallet + ".*.bak")
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        assert r.returncode != 0, r
+        assert b"salvagewallet" in r.stderr, r
+        assert not os.path.exists(wallet), "a new, empty wallet was made beside the salvage's backup"
+        for bak in glob.glob(wallet + ".*.bak"):
+            os.remove(bak)
+        with open(wallet + ".salvage.tmp", "wb") as f:
+            f.write(b"x")
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        assert r.returncode != 0, r
+        assert b"salvage.tmp" in r.stderr, r
+        assert not os.path.exists(wallet)
 
 
 if __name__ == "__main__":

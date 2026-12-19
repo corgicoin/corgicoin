@@ -60,10 +60,17 @@ public:
  *  space that is no longer used. Nothing else may have the storage open. False if it failed (the old file is then as it was). */
 bool RewriteWalletStorage(const std::string& strFile, const char* pszSkip = nullptr);
 
-/** -salvagewallet, for a Berkeley DB wallet that no longer loads: the file is kept as <name>.<time>.bak, and a new one is made from the
- *  records that can still be read and that keys are made of (keys, the recovery phrase, address book, scripts; transactions come back by
- *  a rescan). Nothing may have the wallet open. False, with strError, leaves the wallet as it was. */
+/** -salvagewallet, for a Berkeley DB wallet that no longer loads: a new file is made, as <name>.salvage.tmp, from the records that can
+ *  still be read in the wallet file (which is only read) and that keys are made of (keys, the recovery phrase, address book, scripts;
+ *  transactions come back by a rescan). Only when it is complete is the wallet file renamed to <name>.<time>.bak and the new one renamed
+ *  into its place. Nothing may have the wallet open. False, with strError (which says whether the wallet was left as it was). */
 bool SalvageWalletStorage(const std::string& strFile, std::string& strError);
+
+/** The name of the file a salvage of strFile builds before it is moved into place: <file>.salvage.tmp. */
+std::string SalvageTempFileName(const std::string& strFile);
+
+/** Whether strName is a name a salvage of strFile keeps the original under: <file>.<time>.bak or <file>.<time>.<n>.bak. */
+bool IsSalvageBackupFileName(const std::string& strFile, const std::string& strName);
 
 /** Which kind of storage a wallet file name selects: a name that ends in ".sqlite" is a SQLite wallet, anything else (wallet.dat) a Berkeley DB file. */
 bool IsSqliteWalletFile(const std::string& strFile);

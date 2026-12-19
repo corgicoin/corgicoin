@@ -976,6 +976,26 @@ bool AppInit2()
                                                  "Your keys are in that file. Stop CorgiCoin, copy it to %s, and start again. "
                                                  "(Not starting, so that a new empty wallet does not hide it.)"), strWalletFile.c_str(), pathOther.string().c_str(), strWalletFile.c_str()));
             }
+        // -salvagewallet builds the new file as <wallet>.salvage.tmp, then renames the original to <wallet>.<time>.bak and the new file
+        // into place. Stopped between the two renames, the wallet file is missing: say where the keys are rather than make an empty wallet.
+        if (!std::filesystem::exists(pathWallet, ec))
+        {
+            const std::filesystem::path pathSalvageTmp = GetDataDir() / SalvageTempFileName(strWalletFile);
+            std::string strBackups;
+            for (std::filesystem::directory_iterator it(GetDataDir(), ec), end; !ec && it != end; it.increment(ec))
+                if (IsSalvageBackupFileName(strWalletFile, it->path().filename().string()))
+                    strBackups += (strBackups.empty() ? "" : ", ") + it->path().string();
+            std::error_code ecTmp;
+            const bool fSalvageTmp = std::filesystem::exists(pathSalvageTmp, ecTmp);
+            if (fSalvageTmp || !strBackups.empty())
+                return InitError(strprintf(_("%s is missing, but %s exists: CorgiCoin stopped in the middle of -salvagewallet, or the wallet was moved away by one. "
+                                             "Your keys are in that file. Stop CorgiCoin, copy the newest .bak (the original wallet)%s to %s, and start again. "
+                                             "(Not starting, so that a new empty wallet does not hide it.)"),
+                                           strWalletFile.c_str(),
+                                           fSalvageTmp ? (pathSalvageTmp.string() + (strBackups.empty() ? "" : ", " + strBackups)).c_str() : strBackups.c_str(),
+                                           fSalvageTmp ? _(" or the salvaged wallet (.salvage.tmp)").c_str() : "",
+                                           strWalletFile.c_str()));
+        }
     }
     if (GetBoolArg("-salvagewallet"))
     {
@@ -983,7 +1003,7 @@ bool AppInit2()
             return InitError(_("-salvagewallet is for Berkeley DB wallets; a damaged SQLite wallet is recovered with sqlite3's .recover"));
         std::string strError;
         if (!SalvageWalletStorage(strWalletFile, strError))
-            return InitError(strprintf(_("-salvagewallet failed: %s. The wallet was left as it is."), strError.c_str()));
+            return InitError(strprintf(_("-salvagewallet failed: %s."), strError.c_str()));
         mapArgs["-rescan"] = "1";       // the transactions were not copied: they are found again
     }
     pwalletMain = std::make_unique<CWallet>(strWalletFile);
