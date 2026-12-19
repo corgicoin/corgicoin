@@ -860,11 +860,17 @@ bool AppInit2()
                 bitdb.mapFileUseCount.erase("blkindex.dat");
             }
             bitdb.Flush(false);
-            std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
-            // a start stopped between this removal and the new marker comes through here again with nothing left to remove, and
+            // a start stopped between this removal and the new marker comes through here again with nothing left to copy or remove, and
             // dbremove throws for a missing file rather than returning ENOENT
             if (std::filesystem::exists(GetDataDir() / "blkindex.dat"))
             {
+                // the copy is the only one kept: if it could not be made, the index is not removed
+                std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec)
+                {
+                    LogPrintf("-reindex: cannot copy blkindex.dat to %s: %s\n", pathOld.string().c_str(), ec.message().c_str());
+                    return InitError(strprintf(_("-reindex: cannot copy the old block index to %s: %s. It was not removed."), pathOld.string().c_str(), ec.message().c_str()));
+                }
                 int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
                 if (ret != 0)
                     return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
@@ -1089,7 +1095,10 @@ bool AppInit2()
         {
             uiInterface.InitMessage(_("Rescanning..."));
             LogPrintf("-reindex: rebuilt to block %d, rescanning the wallet\n", pindexBest->nHeight);
-            pwalletMain->ScanForWalletTransactions(pindexGenesisBlock, true);
+            {
+                LOCK(cs_main);      // as the rescan above: the same lock order and chain walk as everywhere else
+                pwalletMain->ScanForWalletTransactions(pindexGenesisBlock, true);
+            }
             std::error_code ec;
             std::filesystem::remove(GetDataDir() / "reindex.pending", ec);
             if (ec)
