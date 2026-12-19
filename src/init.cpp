@@ -1006,7 +1006,12 @@ bool AppInit2()
 
     // -checkwallet: the check of the verifywallet RPC, at every start. It reports and does not stop the node: a damaged
     // wallet is better open, so that what can be spent or dumped still can.
-    if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK)
+    if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK && pwalletMain->IsCrypted() && pwalletMain->IsLocked())
+    {
+        // an encrypted wallet starts locked, and its private keys cannot be checked until it is unlocked: not a problem with it
+        LogPrintf("-checkwallet: wallet is encrypted: run verifywallet after walletpassphrase\n");
+    }
+    else if (GetBoolArg("-checkwallet", false) && nLoadWalletRet == DB_LOAD_OK)
     {
         int nKeys = 0, nHDKeys = 0;
         std::vector<std::string> vProblems;

@@ -23,6 +23,18 @@ class CheckWalletTest(CorgiTestFramework):
         assert "-checkwallet: %d keys and %d HD keys checked, 0 problems" % (checked["keys_checked"], checked["hd_keys_checked"]) in self.log_text()
         assert_equal(node.getblockcount(), 5)
 
+        self.log("an encrypted wallet starts locked: -checkwallet says to run verifywallet after unlocking, and does not warn")
+        node.encryptwallet("check passphrase")
+        node.process.wait(timeout=60)
+        log_before = len(self.log_text())
+        node.start(extra_args=["-checkwallet"])
+        new_log = self.log_text()[log_before:]
+        assert "-checkwallet: wallet is encrypted: run verifywallet after walletpassphrase" in new_log
+        assert "The wallet check found problems" not in new_log
+        assert "the check could not be run" not in new_log
+        node.walletpassphrase("check passphrase", 60)
+        assert_equal(node.verifywallet()["ok"], True)
+
 
 if __name__ == "__main__":
     CheckWalletTest().main()
