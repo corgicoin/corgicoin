@@ -5252,9 +5252,15 @@ static string JSONRPCExecBatch(const Array& vReq, const std::string& strUser)
             fStopped = true;
         Object one;
         if (fStopped)
+        {
+            // Echo the request's id so the client can tell which call was not run.
+            Value id = Value::null;
+            if (vReq[i].type() == obj_type)
+                id = find_value(vReq[i].get_obj(), "id");
             one = JSONRPCReplyObj(Value::null,
                       JSONRPCError(-32603, fShutdown ? "Not run: the node is shutting down" : "Not run: the replies already passed -rpcmaxreply"),
-                      Value::null);
+                      id);
+        }
         else
             one = JSONRPCExecOne(vReq[i], strUser);
         const string strOne = write_string(Value(one), false);
