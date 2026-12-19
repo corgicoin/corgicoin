@@ -125,6 +125,7 @@ TESTS = [
     "wallet_hdseed_index.py",
     "wallet_hdseed_atomic.py",
     "rpc_http_auth.py",
+    "rpc_limits.py",
     "rpc_http_refused_body.py",
     "rpc_http_limits.py",
     "rpc_batch_limit.py",

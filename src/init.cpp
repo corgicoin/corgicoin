@@ -371,6 +371,8 @@ std::string HelpMessage()
         "  -rpcpassword=<pw>      " + _("Password for JSON-RPC connections") + "\n" +
         "  -rpcauth=<u>:<salt>$<hash> " + _("A login for JSON-RPC that holds no password: <hash> is the hex of HMAC-SHA256 of the password with <salt> as key (contrib/rpcauth.py makes the line). May be given more than once") + "\n" +
         "  -rpcwhitelist=<u>:<m>,... " + _("The only JSON-RPC methods the user <u> may call; users no line names may call all of them. May be given more than once") + "\n" +
+        "  -rpcratelimit=<n>      " + _("Allow each RPC login <n> calls a second, with bursts of twice that (default: 0, no limit)") + "\n" +
+        "  -rpcunixsocket=<path>  " + _("Also serve RPC on a Unix socket only its owner may use; a relative path is inside the data directory, and the client given the same option connects through it (not on Windows)") + "\n" +
         "  -norpccookie           " + _("Without -rpcuser and -rpcpassword, refuse to serve RPC instead of making a cookie file (<datadir>/.cookie) the client reads") + "\n" +
         "  -rpcmaxauthfailures=<n> " + _("Refuse a client address for a minute after <n> failed logins (default: 20)") + "\n" +
         "  -rpcport=<port>        " + _("Listen for JSON-RPC connections on <port> (default: 62555)") + "\n" +
