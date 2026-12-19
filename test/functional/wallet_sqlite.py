@@ -162,17 +162,31 @@ class WalletSqliteTest(CorgiTestFramework):
         sha = sha256_file(os.path.join(d, "wallet.dat"))
         listing = sorted(os.listdir(d))
 
-        self.log("a wallet.dat with a log sequence number (a node that did not stop cleanly): refused")
+        self.log("a wallet.dat with a log sequence number in a log file that is not there (a node that did not stop cleanly, its log gone): refused")
         with open(os.path.join(d, "wallet.dat"), "rb") as f:
             original = f.read()
         assert_equal(original[:4], b"\0" * 4, "a stopped node resets the LSN of wallet.dat to log file 0")
         with open(os.path.join(d, "wallet.dat"), "r+b") as f:
-            f.write(b"\x01\0\0\0\x10\0\0\0")
+            f.write(b"\xff\xff\0\0\x10\0\0\0")       # log file 65535 (little-endian, as the node wrote the file): never there
         r = self.run_tool(bdb)
         assert r.returncode != 0 and "did not stop cleanly" in r.stderr, r.stdout + r.stderr
         assert not os.path.exists(os.path.join(d, "wallet.sqlite"))
         with open(os.path.join(d, "wallet.dat"), "r+b") as f:
             f.write(original[:8])
+        assert_equal(sha256_file(os.path.join(d, "wallet.dat")), sha)
+
+        self.log("the same on a page after the first: every page's LSN is read")
+        page_size = int.from_bytes(original[20:24], "little")
+        assert len(original) >= 2 * page_size, len(original)
+        with open(os.path.join(d, "wallet.dat"), "r+b") as f:
+            f.seek(page_size)
+            f.write(b"\xff\xff\0\0\x10\0\0\0")
+        r = self.run_tool(bdb)
+        assert r.returncode != 0 and "did not stop cleanly" in r.stderr, r.stdout + r.stderr
+        assert not os.path.exists(os.path.join(d, "wallet.sqlite"))
+        with open(os.path.join(d, "wallet.dat"), "r+b") as f:
+            f.seek(page_size)
+            f.write(original[page_size:page_size + 8])
         assert_equal(sha256_file(os.path.join(d, "wallet.dat")), sha)
 
         self.log("-wallet and -migrateto are names of wallet files, not of the other files of the directory")

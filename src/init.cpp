@@ -688,6 +688,23 @@ bool AppInit2()
     LogPrintf("Startup time: %s\n", DateTimeStrFormat("%x %H:%M:%S", GetTime()).c_str());
     LogPrintf("Default data directory %s\n", GetDefaultDataDir().string().c_str());
     LogPrintf("Used data directory %s\n", GetDataDir().string().c_str());
+    {
+        // corgicoin-wallet-migrate works in a .migrate-<time>-<n> directory of the data directory and removes it; one that was killed (SIGKILL,
+        // a power cut) leaves it, with a copy of the wallet in it, keys and all
+        std::error_code ecMigrate;
+        for (std::filesystem::directory_iterator it(GetDataDir(), ecMigrate), end; !ecMigrate && it != end; it.increment(ecMigrate))
+        {
+            std::error_code ecType;
+            if (it->path().filename().string().rfind(".migrate-", 0) == 0 && it->symlink_status(ecType).type() == std::filesystem::file_type::directory)
+            {
+                LogPrintf("Warning: %s was left by corgicoin-wallet-migrate. It may hold a copy of the wallet, keys and all, and can be deleted\n",
+                          it->path().string().c_str());
+                InitWarning(strprintf(_("%s was left by a run of corgicoin-wallet-migrate that did not finish. It may contain a copy of your wallet "
+                                        "with its keys; it is not used, and can be deleted (the next run of the tool also removes it)."),
+                                      it->path().string().c_str()));
+            }
+        }
+    }
     std::ostringstream strErrors;
 
     if (fDaemon)
