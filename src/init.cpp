@@ -202,7 +202,10 @@ bool AppInit(int argc, char* argv[])
     }
     if (!fRet)
     {
-        RequestExitStatus(1);   // a start that was refused or failed is an error to whatever started the daemon
+        // A start that was refused or failed is an error to whatever started the daemon; a SIGTERM/SIGINT that arrived
+        // during start-up is an ordinary stop (status 0), as it is once the node is running.
+        if (!fRequestShutdown)
+            RequestExitStatus(1);
         Shutdown(nullptr);
     }
     return fRet;
