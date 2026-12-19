@@ -138,8 +138,10 @@ void SendCoinsDialog::on_sendButton_clicked()
         qint64 nTotal = nFee;
         for (const SendCoinsRecipient &rcp : recipients)
             nTotal += rcp.amount;
-        question += "<br><br>" + tr("Transaction fee: %1").arg(BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, nFee)) +
-                    "<br>" + tr("Total: <b>%1</b>").arg(BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, nTotal));
+        // Estimated: sendCoins builds the transaction again after this dialog, and the coins it picks then (the wallet may
+        // have changed meanwhile) can make the fee differ
+        question += "<br><br>" + tr("Estimated fee: %1").arg(BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, nFee)) +
+                    "<br>" + tr("Estimated total: <b>%1</b>").arg(BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, nTotal));
     }
     QMessageBox::StandardButton retval = QMessageBox::question(this, tr("Confirm send coins"),
                           question,
