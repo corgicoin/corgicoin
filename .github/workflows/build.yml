@@ -107,11 +107,15 @@ jobs:
             -DLEVELDB_INCLUDE_DIR=$HOME/leveldb/include -DLEVELDB_LIBRARY=$HOME/leveldb/lib/libleveldb.a
           make -j$(nproc)
 
+      - name: Check that corgicoin-wallet-migrate was built
+        # (the SQLite functional tests skip themselves without it)
+        run: test -x build/corgicoin-wallet-migrate
+
       - name: Run tests
         run: cd build && ./test_corgicoin
 
       - name: Run the wallet functional tests (regtest)
-        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind wallet_sqlite.py wallet_encryption.py wallet_backup.py wallet_rewrite_safety.py wallet_send.py
+        run: python3 test/functional/test_runner.py --corgicoind build/corgicoind wallet_sqlite.py wallet_sqlite_migrate_crash.py wallet_encryption.py wallet_backup.py wallet_rewrite_safety.py wallet_send.py rpc_hex_arguments_backup_safety.py
 
   build-linux-secp256k1:
     # Signature verification with libsecp256k1 (-DUSE_LIBSECP256K1=ON, off by default): the pinned release is built, the unit tests and the
