@@ -23,7 +23,8 @@ class CommitDryRunTest(CorgiTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.generate(300)
-        utxos = node.listunspent()
+        # block rewards are random and can be a few coins: only coins well above the fee can pay it
+        utxos = [u for u in node.listunspent() if u["amount"] > 100]
         dest = node.getnewaddress()
 
         self.log("fill the pool with transactions that pay well, each a little more than the last")
