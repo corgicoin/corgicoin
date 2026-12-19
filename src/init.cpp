@@ -858,9 +858,14 @@ bool AppInit2()
             }
             bitdb.Flush(false);
             std::filesystem::copy_file(GetDataDir() / "blkindex.dat", pathOld / "blkindex.dat", std::filesystem::copy_options::overwrite_existing, ec);
-            int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
-            if (ret != 0 && ret != ENOENT)
-                return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
+            // a start stopped between this removal and the new marker comes through here again with nothing left to remove, and
+            // dbremove throws for a missing file rather than returning ENOENT
+            if (std::filesystem::exists(GetDataDir() / "blkindex.dat"))
+            {
+                int ret = bitdb.dbenv.dbremove(nullptr, "blkindex.dat", nullptr, DB_AUTO_COMMIT);
+                if (ret != 0)
+                    return InitError(strprintf(_("-reindex: cannot remove the old block index (database error %d)"), ret));
+            }
             if (!WriteReindexPending(pathPending, "replaying", strFolder))
                 return InitError(strprintf(_("-reindex: cannot write %s"), pathPending.string().c_str()));
             LogPrintf("-reindex: %u block file(s) moved to %s, block index removed\n", (unsigned)vReindexFiles.size(), pathOld.string().c_str());

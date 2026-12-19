@@ -73,6 +73,15 @@ class ReindexTest(CorgiTestFramework):
         node.stop()
         node.process.wait(timeout=60)
 
+        self.log("stopped after the old index was removed, before the marker said so: the next start carries on")
+        os.remove(os.path.join(datadir, "blkindex.dat"))
+        with open(marker(), "w") as f:
+            f.write("moving reindex-1\n")
+        node.start()
+        check("index removed")
+        node.stop()
+        node.process.wait(timeout=60)
+
         self.log("stopped during the replay: the next start replays again over what is there")
         with open(marker(), "w") as f:
             f.write("replaying reindex-1\n")
