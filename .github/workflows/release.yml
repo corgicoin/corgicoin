@@ -45,7 +45,7 @@ jobs:
           ./test_corgicoin
 
       - name: Upload Linux daemon
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corgicoind-linux-x64
           path: build/corgicoind
@@ -88,7 +88,7 @@ jobs:
           ./test_corgicoin
 
       - name: Upload Linux daemon (Ubuntu 26.04)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corgicoind-linux-x64-ubuntu2604
           path: build/corgicoind
@@ -136,7 +136,7 @@ jobs:
           echo "loaded $(grep -c 'dist/lib/' dyld.log) bundled libraries"
 
       - name: Upload macOS daemon
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corgicoind-macos-arm64
           path: dist/
@@ -184,7 +184,7 @@ jobs:
           ls -la "$NAME.zip"
 
       - name: Upload macOS Qt wallet
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corgicoin-qt-macos-arm64
           path: corgicoin-qt-*-macos-arm64.zip
@@ -295,7 +295,7 @@ jobs:
           make -j$(nproc)
 
       - name: Upload Windows daemon
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corgicoind-windows-x64
           path: build-win/corgicoind.exe
@@ -353,7 +353,7 @@ jobs:
           ls dist/
 
       - name: Upload Windows Qt wallet bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corgicoin-qt-windows-x64
           path: dist/
