@@ -23,6 +23,18 @@ def key_record(pubkey_hex):
     return b"\x03key" + bytes([len(pub)]) + pub
 
 
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def wif_secret(wif):
+    """The 32-byte secret in a WIF private key (version byte, secret, optional compression flag, 4-byte checksum)."""
+    n = 0
+    for c in wif:
+        n = n * 58 + B58.index(c)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return raw[1:33]
+
+
 def pages_with(data, needle):
     pages, i = set(), data.find(needle)
     while i >= 0:
@@ -76,7 +88,9 @@ class SalvageTest(CorgiTestFramework):
         shutil.copytree(d, d + ".whole")
         with open(wallet, "rb") as f:
             whole = f.read()
-        key_pages = {a: pages_with(whole, key_record(pubkeys[a])) for a in addrs}
+        # A btree's internal pages hold copies of record keys but never their values, so a key counts as "on a page"
+        # only where its secret is too (the value of a plaintext key record is the DER private key, secret included).
+        key_pages = {a: pages_with(whole, key_record(pubkeys[a])) & pages_with(whole, wif_secret(keys[a])) for a in addrs}
         assert all(key_pages.values()), "a key record was not found in the file: the check below would prove nothing"
         pages = len(whole) // PAGE
         started = 0
@@ -86,7 +100,7 @@ class SalvageTest(CorgiTestFramework):
             with open(wallet, "r+b") as f:
                 f.seek(page * PAGE)
                 f.write(bytes(PAGE))
-            # a key whose record (or an old copy of it, which the aggressive pass reads) is on a page that was not wiped must come back
+            # a key whose record, value included (or an old copy of it, which the aggressive pass reads), is on a page that was not wiped must come back
             expected = sorted(a for a in addrs if key_pages[a] - {page})
             node.start(extra_args=["-salvagewallet"])
             lost = []
