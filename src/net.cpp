@@ -1939,8 +1939,10 @@ void ThreadMessageHandler2(void* parg)
         // we're sleeping, but we must always check fShutdown after doing this.
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]--;
         Sleep(100);
+        // fRequestShutdown is only set by the SIGTERM/SIGINT handler: an ordinary stop, which exits 0 (a fatal error asks for
+        // its own non-zero status through StartShutdown(1), and the first non-zero request wins)
         if (fRequestShutdown)
-            StartShutdown(1);
+            StartShutdown();
         vnThreadsRunning[static_cast<int>(ThreadId::MessageHandler)]++;
         if (fShutdown)
             return;
