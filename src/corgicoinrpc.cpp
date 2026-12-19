@@ -4022,7 +4022,8 @@ Value waitfornewblock(const Array& params, bool fHelp)
     if (fHelp || params.size() > 1)
         throw runtime_error(
             "waitfornewblock [timeout]\n"
-            "Waits until the tip of the best chain changes, or [timeout] milliseconds have passed (0, the default: no limit).\n"
+            "Waits until the tip of the best chain changes, or [timeout] milliseconds have passed (0, the default: no limit of its own).\n"
+            "The node waits ten minutes at most, whatever the timeout; call again to keep waiting.\n"
             "Returns {hash, height} of the tip at that moment.");
     return TipObject();
 }
@@ -4033,7 +4034,8 @@ Value waitforblockheight(const Array& params, bool fHelp)
         throw runtime_error(
             "waitforblockheight <height> [timeout]\n"
             "Waits until the best chain is <height> blocks high or higher, or [timeout] milliseconds have passed (0, the\n"
-            "default: no limit). Returns {hash, height} of the tip at that moment.");
+            "default: no limit of its own). The node waits ten minutes at most, whatever the timeout; call again to keep waiting.\n"
+            "Returns {hash, height} of the tip at that moment.");
     return TipObject();
 }
 
@@ -6176,7 +6178,9 @@ static void WaitForNewWork(const json_spirit::Array& params)
 }
 
 // waitfornewblock / waitforblockheight: waits holding no lock between looks, like long polling; the command itself then
-// reports the tip. A timeout of 0 waits for as long as it takes.
+// reports the tip. The node waits ten minutes at most, as for a long poll, whatever the timeout (0 included): on a chain
+// with hours between blocks, waits whose clients had gone could otherwise take every -rpcmaxconnections slot.
+static const int64 MAX_BLOCK_WAIT_MILLIS = 10 * 60 * 1000;
 static void WaitForBlock(const std::string& strMethod, const json_spirit::Array& params)
 {
     const bool fHeight = strMethod == "waitforblockheight";
@@ -6194,8 +6198,9 @@ static void WaitForBlock(const std::string& strMethod, const json_spirit::Array&
         if (pindexBest)
             hashStart = pindexBest->GetBlockHash();
     }
+    const int64 nWait = (nTimeout == 0 || nTimeout > MAX_BLOCK_WAIT_MILLIS) ? MAX_BLOCK_WAIT_MILLIS : nTimeout;
     const int64 nStart = GetTimeMillis();
-    while (!fShutdown && (nTimeout == 0 || GetTimeMillis() - nStart < nTimeout))
+    while (!fShutdown && GetTimeMillis() - nStart < nWait)
     {
         {
             LOCK(cs_main);
