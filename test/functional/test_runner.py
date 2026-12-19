@@ -38,6 +38,7 @@ TESTS = [
     "rpc_hex_arguments_backup_safety.py",
     "wallet_import_range.py",
     "wallet_encryption.py",
+    "wallet_autobackup.py",
     "wallet_accounting.py",
     "wallet_sqlite.py",
     "wallet_sqlite_migrate_crash.py",

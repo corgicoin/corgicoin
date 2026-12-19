@@ -384,6 +384,7 @@ std::string HelpMessage()
         "  -rpcmaxreply=<n>       " + _("Stop running the requests of a batch once its replies pass <n> bytes (default: 67108864)") + "\n" +
         "  -rpcbind=<ip>          " + _("Listen for JSON-RPC connections on this address only (repeatable; default: loopback, or every interface if -rpcallowip is set)") + "\n" +
         "  -rpcconnect=<ip>       " + _("Send commands to node running on <ip> (default: 127.0.0.1)") + "\n" +
+        "  -walletbackupdir=<dir> " + _("Write a copy of an encrypted wallet into <dir> after its passphrase or keys change (earlier copies stay, and open with the passphrase of their time)") + "\n" +
         "  -walletnotify=<cmd>    " + _("Execute command when a wallet transaction is new or changes (%s in cmd is replaced by the transaction id)") + "\n" +
         "  -blockmaxsize=<n>      " + _("Largest block, in bytes, this node makes (default: the most it may, 500000)") + "\n" +
         "  -blockprioritysize=<n> " + _("Bytes of each block it fills with the highest-priority (old, large-valued) transactions before it goes by fee per byte (default: 27000)") + "\n" +

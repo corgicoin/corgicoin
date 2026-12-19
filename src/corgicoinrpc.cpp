@@ -10,6 +10,7 @@
 #include "wallet.h"
 #include "db.h"
 #include "walletdb.h"
+#include "walletdump.h"
 #include "net.h"
 #include "init.h"
 #include "bip39.h"
@@ -2389,6 +2390,7 @@ Value walletpassphrasechange(const Array& params, bool fHelp)
     if (!pwalletMain->ChangeWalletPassphrase(strOldWalletPass, strNewWalletPass))
         throw JSONRPCError(-14, "Error: The wallet passphrase entered was incorrect.");
 
+    AutoBackupWallet(*pwalletMain, "passphrase");
     return Value::null;
 }
 
@@ -2445,6 +2447,7 @@ Value encryptwallet(const Array& params, bool fHelp)
     // BDB seems to have a bad habit of writing old data into
     // slack space in .dat files; that is bad if the old data is
     // unencrypted private keys.  So:
+    AutoBackupWallet(*pwalletMain, "encrypted");
     StartShutdown();
     if (!fRewritten)
         return "wallet encrypted; CorgiCoin server stopping, restart to run with encrypted wallet. WARNING: the wallet file could not be "
@@ -3761,6 +3764,7 @@ Value sethdseed(const Array& params, bool fHelp)
     r.emplace_back("mnemonic", bip39::NormaliseMnemonic(mnemonic)); // the phrase as stored, not as typed
     r.emplace_back("hdseedid", pwalletMain->GetHDSeedId().GetHex());
     r.emplace_back("warning", "Write this recovery phrase down and keep it safe — it backs up all HD keys.");
+    AutoBackupWallet(*pwalletMain, "seed");
     return r;
 }
 
