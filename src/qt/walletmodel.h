@@ -101,7 +101,8 @@ public:
     bool isMine(const QString &address) const;
 
     // Wallet encryption
-    bool setWalletEncrypted(bool encrypted, const SecureString &passphrase);
+    // *pfRewritten (if given) says whether the wallet file could be rewritten after encrypting (see CWallet::EncryptWallet)
+    bool setWalletEncrypted(bool encrypted, const SecureString &passphrase, bool *pfRewritten = nullptr);
     // Passphrase only needed when unlocking
     bool setWalletLocked(bool locked, const SecureString &passPhrase=SecureString());
     bool changePassphrase(const SecureString &oldPass, const SecureString &newPass);

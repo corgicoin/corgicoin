@@ -281,7 +281,7 @@ WalletModel::EncryptionStatus WalletModel::getEncryptionStatus() const
     }
 }
 
-bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphrase)
+bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphrase, bool *pfRewritten)
 {
     if(encrypted)
     {
@@ -289,6 +289,8 @@ bool WalletModel::setWalletEncrypted(bool encrypted, const SecureString &passphr
         bool fRewritten = true;
         if (!wallet->EncryptWallet(passphrase, &fRewritten))
             return false;
+        if (pfRewritten)
+            *pfRewritten = fRewritten;
         // a copy of a file that could not be rewritten could carry the old unencrypted keys in its free space
         if (fRewritten)
             AutoBackupWallet(*wallet, "encrypted");
