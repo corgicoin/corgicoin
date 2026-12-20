@@ -395,7 +395,8 @@ QString WalletModel::getHDMnemonic() const
 bool WalletModel::setHDSeed(QString &mnemonic, QString &errorOut)
 {
     std::string mn = mnemonic.trimmed().toStdString();
-    if (mn.empty())
+    const bool fRestore = !mn.empty();      // a phrase that was typed in may already have coins on the chain
+    if (!fRestore)
     {
         mn = bip39::GenerateMnemonic(128);
         if (mn.empty())
@@ -406,12 +407,12 @@ bool WalletModel::setHDSeed(QString &mnemonic, QString &errorOut)
         mnemonic = QString::fromStdString(mn); // return the generated phrase
     }
     std::string err;
-    if (!wallet->SetHDSeedFromMnemonic(mn, err))
+    int nUsed = 0;
+    if (!wallet->UseHDSeed(mn, fRestore, nUsed, err))
     {
         errorOut = QString::fromStdString(err);
         return false;
     }
-    wallet->NewKeyPool(); // new addresses come from the HD seed
     AutoBackupWallet(*wallet, "seed");
     return true;
 }
