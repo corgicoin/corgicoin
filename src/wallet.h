@@ -194,6 +194,10 @@ public:
     // Without it a restored wallet knows only the first -keypool keys, shows no balance until -rescan, and misses coins
     // on later keys. nUsedRet is the number of keys up to and including the last used one.
     bool RestoreHDKeys(unsigned int nGap, int& nUsedRet, std::string& strError);
+    // Everything that taking a phrase into use means, for sethdseed and the GUI alike: set the seed; with fRestore (a phrase
+    // that was typed in) derive -hdrestoregap keys ahead and rescan; and rebuild the key pool unless the seed is the one the
+    // wallet already had.
+    bool UseHDSeed(const std::string& mnemonic, bool fRestore, int& nUsedRet, std::string& strError);
     // Decrypt the stored HD mnemonic using the master key (called from Unlock).
     bool DecryptHDSeed(const CKeyingMaterial& vMasterKeyIn);
     // Load-time setup (no persistence, no counter reset) — used by CWalletDB.

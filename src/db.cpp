@@ -231,6 +231,89 @@ void CDBEnv::CloseDb(const string& strFile)
     }
 }
 
+// Berkeley DB takes a new page from whatever buffer it has free and writes only the parts it uses, so the unused parts of a
+// freshly written file can hold what the cache held before: after encryption, the unencrypted keys the rewrite is there to
+// remove. Zero everything no item occupies. The pages are changed through the cache, so the file and the cache agree.
+// The layout is that of a btree without checksums or database encryption, in this machine's byte order.
+static bool ZeroUnusedPageSpace(Db& db)
+{
+    constexpr size_t HEADER = 26;               // lsn, pgno, prev_pgno, next_pgno, entries, hf_offset, level, type
+    // page types, from Berkeley DB's db_page.h, which is not installed
+    constexpr unsigned char PAGE_FREE = 0, PAGE_INTERNAL = 3, PAGE_LEAF = 5, PAGE_OVERFLOW = 7, PAGE_META = 9, PAGE_DUPLICATE = 12;
+    u_int32_t nPageSize = 0;
+    DbMpoolFile* mpf = db.get_mpf();
+    if (db.get_pagesize(&nPageSize) != 0 || nPageSize < 512 || !mpf)
+        return false;
+
+    db_pgno_t nLast = 0;
+    void* pLast = nullptr;
+    if (mpf->get(&nLast, nullptr, DB_MPOOL_LAST, &pLast) != 0 || mpf->put(pLast, DB_PRIORITY_UNCHANGED, 0) != 0)
+        return false;
+
+    for (db_pgno_t n = 0; n <= nLast; n++)
+    {
+        db_pgno_t pgno = n;
+        void* pRaw = nullptr;
+        if (mpf->get(&pgno, nullptr, DB_MPOOL_DIRTY, &pRaw) != 0)
+            return false;
+        unsigned char* p = static_cast<unsigned char*>(pRaw);
+        uint16_t nEntries, nHfOffset;
+        memcpy(&nEntries, p + 20, 2);
+        memcpy(&nHfOffset, p + 22, 2);
+        const unsigned char nType = p[25];
+
+        bool fOk = true;
+        std::vector<bool> vUsed(nPageSize, false);
+        auto use = [&](size_t nBegin, size_t nLength) {
+            if (nBegin + nLength > nPageSize)
+                fOk = false;
+            else
+                std::fill(vUsed.begin() + nBegin, vUsed.begin() + nBegin + nLength, true);
+        };
+
+        if (nType == PAGE_META)
+        {
+            use(0, 92);                          // the fields in use
+            use(460, 52);                        // crypto_magic, iv and checksum; what lies between is unused
+        }
+        else if (nType == PAGE_OVERFLOW)
+            use(0, HEADER + nHfOffset);          // on these pages hf_offset is the length of the data
+        else if (nType == PAGE_FREE)
+            use(0, HEADER);                      // a free page
+        else if (nType == PAGE_LEAF || nType == PAGE_DUPLICATE || nType == PAGE_INTERNAL)
+        {
+            use(0, HEADER + 2 * size_t(nEntries));
+            for (size_t i = 0; fOk && i < nEntries; i++)
+            {
+                uint16_t nOffset, nLength;
+                memcpy(&nOffset, p + HEADER + 2 * i, 2);
+                if (size_t(nOffset) + 3 > nPageSize)
+                {
+                    fOk = false;
+                    break;
+                }
+                memcpy(&nLength, p + nOffset, 2);
+                if (nType == PAGE_INTERNAL)
+                    use(nOffset, 12 + size_t(nLength));          // len, type, unused, pgno, nrecs, data
+                else if ((p[nOffset + 2] & 0x7f) == 1)          // B_KEYDATA: len, type, data
+                    use(nOffset, 3 + size_t(nLength));
+                else
+                    use(nOffset, 12);                            // a reference to overflow pages
+            }
+        }
+        else
+            fOk = false;
+
+        if (fOk)
+            for (size_t i = 0; i < nPageSize; i++)
+                if (!vUsed[i])
+                    p[i] = 0;
+        if (mpf->put(pRaw, DB_PRIORITY_UNCHANGED, 0) != 0 || !fOk)
+            return false;
+    }
+    return true;
+}
+
 bool CDB::Rewrite(const string& strFile, const char* pszSkip)
 {
     while (!fShutdown)
@@ -314,6 +397,11 @@ bool CDB::Rewrite(const string& strFile, const char* pszSkip)
                     if (fSuccess && nRecordsRead != nRecordsWritten)
                     {
                         LogPrintf("Rewrite: read %u records of %s but wrote %u\n", nRecordsRead, strFile.c_str(), nRecordsWritten);
+                        fSuccess = false;
+                    }
+                    if (fSuccess && !ZeroUnusedPageSpace(*pdbCopy))
+                    {
+                        LogPrintf("Rewrite: could not clear the unused space of %s\n", strFileRes.c_str());
                         fSuccess = false;
                     }
                     if (fSuccess)

@@ -44,6 +44,7 @@ TESTS = [
     "wallet_sqlite.py",
     "wallet_sqlite_migrate_crash.py",
     "wallet_salvage.py",
+    "wallet_encrypt_slack.py",
     "wallet_rewrite_safety.py",
     "wallet_relock_during_topup.py",
     "wallet_unlock_timeout.py",

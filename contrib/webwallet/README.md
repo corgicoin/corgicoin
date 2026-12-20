@@ -17,7 +17,7 @@ Served by the explorer (`contrib/explorer`): start the explorer, then open
 `http://<host>:<port>/wallet/`. It uses the explorer's `/api/*` endpoints,
 including `/api/address/<addr>/utxos` and `/api/broadcast`.
 
-The scan stops after 20 unused addresses in a row. The desktop wallet looks further when it restores a phrase
+The scan stops after 120 unused addresses in a row (the desktop wallet skips about 100 when it is encrypted). The desktop wallet looks further when it restores a phrase
 (`-hdrestoregap`, default 1000): if a balance is lower here than there, that is the first thing to suspect.
 
 ## Status
