@@ -3503,10 +3503,24 @@ Value getblockhash(const Array& params, bool fHelp)
     if (nHeight < 0 || nHeight > nBestHeight)
         throw runtime_error("Block number out of range.");
 
-    CBlock block;
-    CBlockIndex* pblockindex = mapBlockIndex[hashBestChain];
+    // Start from the nearest of three places: the tip, the first block, and where the last call ended (what asks for one height
+    // after another, an indexer say, then takes a step each, not a walk over the chain). The dispatcher holds cs_main, which
+    // guards the remembered block. It is used only while it is on the best chain: pnext is set for those alone.
+    static CBlockIndex* pindexLast = nullptr;
+    CBlockIndex* pblockindex = pindexBest;
+    int nSteps = nBestHeight - nHeight;
+    if (pindexGenesisBlock && nHeight < nSteps)
+    {
+        pblockindex = pindexGenesisBlock;
+        nSteps = nHeight;
+    }
+    if (pindexLast && (pindexLast == pindexBest || pindexLast->pnext) && abs(pindexLast->nHeight - nHeight) < nSteps)
+        pblockindex = pindexLast;
     while (pblockindex->nHeight > nHeight)
         pblockindex = pblockindex->pprev;
+    while (pblockindex->nHeight < nHeight)
+        pblockindex = pblockindex->pnext;
+    pindexLast = pblockindex;
     return pblockindex->phashBlock->GetHex();
 }
 

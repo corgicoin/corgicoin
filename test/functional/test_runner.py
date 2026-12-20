@@ -138,6 +138,7 @@ TESTS = [
     "rpc_config_hardening.py",
     "rpc_slow_request.py",
     "rpc_failed_block.py",
+    "rpc_getblockhash_walk.py",
     "rpc_mempool_cap.py",
     "rpc_mempool_conflict_block.py",
     "rpc_sendrawtransaction_reason.py",
