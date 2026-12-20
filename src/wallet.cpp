@@ -1465,20 +1465,31 @@ int CWallet::ScanForWalletTransactions(CBlockIndex* pindexStart, bool fUpdate)
     int ret = 0;
 
     CBlockIndex* pindex = pindexStart;
+    int nUnreadable = 0;
     {
         LOCK(cs_wallet);
         while (pindex)
         {
             CBlock block;
-            block.ReadFromDisk(pindex, true);
-            for (CTransaction& tx : block.vtx)
+            if (!block.ReadFromDisk(pindex, true))
             {
-                if (AddToWalletIfInvolvingMe(tx, &block, fUpdate))
-                    ret++;
+                // Nothing is taken from a block that failed its checks: a damaged transaction would be entered under a wrong hash
+                LogError("ScanForWalletTransactions() : block %d could not be read", pindex->nHeight);
+                nUnreadable++;
+            }
+            else
+            {
+                for (CTransaction& tx : block.vtx)
+                {
+                    if (AddToWalletIfInvolvingMe(tx, &block, fUpdate))
+                        ret++;
+                }
             }
             pindex = pindex->pnext;
         }
     }
+    if (nUnreadable > 0)    // shown by getinfo and the status bar: without it a payment in such a block is missing without a word
+        strMiscWarning = strprintf(_("Warning: %d block(s) could not be read while searching for wallet transactions, so the balance may be incomplete. See debug.log, then restart with -reindex."), nUnreadable);
     return ret;
 }
 
