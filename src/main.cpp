@@ -20,6 +20,8 @@
 #include <random>
 #include <memory>
 
+#include <array>
+
 using namespace std;
 using namespace boost;
 
@@ -1788,18 +1790,41 @@ bool CAuxPow::Check(uint256 hashAuxBlock, int32_t nChainId) const
     return true;
 }
 
+// The scrypt hash of a header, remembered for the last few headers. A block's header is checked more than once on its way in
+// (when it is received, again when it is connected), and scrypt is about half the work of loading the chain. The hash depends
+// on the 80 header bytes only, which GetHash() identifies, so a remembered one cannot be out of date.
+template<typename Header> static uint256 RememberedPoWHash(const Header& header)
+{
+    static CCriticalSection cs;
+    static std::array<std::pair<uint256, uint256>, 16> aRecent;     // header hash, scrypt hash
+    static size_t nNext = 0;
+
+    const uint256 hashHeader = header.GetHash();
+    {
+        LOCK(cs);
+        for (const auto& item : aRecent)
+            if (item.first == hashHeader)
+                return item.second;
+    }
+    const uint256 hashPoW = header.GetPoWHash();       // outside the lock: it is the slow part
+    LOCK(cs);
+    aRecent[nNext] = { hashHeader, hashPoW };
+    nNext = (nNext + 1) % aRecent.size();
+    return hashPoW;
+}
+
 // AuxPoW-aware proof-of-work check. Context-free: dispatches on the version
 // AuxPoW bit. A merged block's work lives in its parent header.
 bool CheckAuxProofOfWork(const CBlock& block, unsigned int nBits)
 {
     if (!block.IsAuxPow())
-        return CheckProofOfWork(block.GetPoWHash(), nBits);
+        return CheckProofOfWork(RememberedPoWHash(block), nBits);
 
     if (!block.auxpow)
         return LogError("CheckAuxProofOfWork() : AuxPoW bit set but no AuxPoW present");
     if (!block.auxpow->Check(block.GetHash(), block.GetChainId()))
         return LogError("CheckAuxProofOfWork() : AuxPoW proof invalid");
-    return CheckProofOfWork(block.auxpow->parentBlock.GetPoWHash(), nBits);
+    return CheckProofOfWork(RememberedPoWHash(block.auxpow->parentBlock), nBits);
 }
 
 // Return maximum amount of blocks that other nodes claim to have
