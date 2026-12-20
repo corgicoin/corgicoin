@@ -44,6 +44,7 @@ std::atomic<int> nBestHeight(-1);
 CBigNum bnBestChainWork = 0;
 CBigNum bnBestInvalidWork = 0;
 set<uint256> setInvalidatedBlocks;
+set<uint256> setFailedBlocks;
 uint256 hashBestChain = 0;
 AtomicPtr<CBlockIndex> pindexBest;
 int64 nTimeBestReceived = 0;
@@ -1856,6 +1857,15 @@ static void MarkFailedChain(CBlockIndex* pindexBad)
     HeadersFirstChainInvalidated();
 }
 
+// A block with valid proof of work that does not connect is costly to make; this only bounds the record
+static constexpr size_t MAX_FAILED_BLOCKS = 1000;
+
+static bool WriteFailedSet()
+{
+    CTxDB txdb;
+    return txdb.WriteFailedBlocks(make_pair(CLIENT_VERSION, vector<uint256>(setFailedBlocks.begin(), setFailedBlocks.end())));
+}
+
 void static InvalidChainFound(CBlockIndex* pindexNew)
 {
     if (pindexConnectFailed)
@@ -1863,6 +1873,12 @@ void static InvalidChainFound(CBlockIndex* pindexNew)
         LogPrintf("InvalidChainFound: marking %s (height %d) and what is built on it as failed\n",
                   pindexConnectFailed->GetBlockHash().ToString().substr(0,20).c_str(), pindexConnectFailed->nHeight);
         MarkFailedChain(pindexConnectFailed);
+        if (setFailedBlocks.size() < MAX_FAILED_BLOCKS)
+        {
+            setFailedBlocks.insert(pindexConnectFailed->GetBlockHash());
+            if (!WriteFailedSet())
+                LogPrintf("InvalidChainFound: could not record the failed block; it is forgotten at the next start\n");
+        }
         pindexConnectFailed = nullptr;
     }
     if (pindexNew->bnChainWork > bnBestInvalidWork)
@@ -2792,6 +2808,7 @@ void UpdateFailedChainFlags()
     {
         CBlockIndex* pindex = item.second;
         pindex->fFailedChain = setInvalidatedBlocks.count(pindex->GetBlockHash()) ||
+                               setFailedBlocks.count(pindex->GetBlockHash()) ||
                                (pindex->pprev && pindex->pprev->fFailedChain);
     }
     HeadersFirstChainInvalidated();
@@ -2935,9 +2952,21 @@ bool ReconsiderBlock(CBlockIndex* pindex, string& strError)
 {
     // Lift the invalidation from this block and from any invalidated ancestor
     for (CBlockIndex* p = pindex; p; p = p->pprev)
+    {
         setInvalidatedBlocks.erase(p->GetBlockHash());
+        setFailedBlocks.erase(p->GetBlockHash());
+    }
+    // and the failed blocks built on this one
+    for (auto it = setFailedBlocks.begin(); it != setFailedBlocks.end(); )
+    {
+        auto mi = mapBlockIndex.find(*it);
+        const CBlockIndex* p = mi == mapBlockIndex.end() ? nullptr : mi->second;
+        while (p && p->nHeight > pindex->nHeight)
+            p = p->pprev;
+        it = p == pindex ? setFailedBlocks.erase(it) : std::next(it);
+    }
     UpdateFailedChainFlags();
-    if (!WriteInvalidatedSet())
+    if (!WriteInvalidatedSet() || !WriteFailedSet())
     {
         strError = "could not write the invalidated-block list to the block database";
         return false;

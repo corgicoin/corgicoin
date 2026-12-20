@@ -80,6 +80,8 @@ extern CBigNum bnMinimumChainWork;
 static const char* const MAINNET_MINIMUM_CHAIN_WORK = "29990c451eb92";   // total work of mainnet block 80000 (hash b9d09330ebf52c48015511933586fa4a01e50e401f6c5219bd9cf404f67e6674), see doc/minimum-chain-work.md
 extern CBigNum bnBestInvalidWork;
 extern std::set<uint256> setInvalidatedBlocks;
+// Blocks that failed to connect for their own fault. Kept across restarts by the same version; reconsiderblock clears them.
+extern std::set<uint256> setFailedBlocks;
 extern uint256 hashBestChain;
 /** A pointer that is changed under cs_main and may be read by other threads without it. It converts to and from a plain pointer. */
 template<typename T>

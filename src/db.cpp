@@ -553,6 +553,16 @@ bool CTxDB::WriteInvalidatedBlocks(const std::vector<uint256>& vHashes)
     return Write(string("vInvalidatedBlocks"), vHashes);
 }
 
+bool CTxDB::ReadFailedBlocks(std::pair<int, std::vector<uint256> >& failed)
+{
+    return Read(string("failedBlocks"), failed);
+}
+
+bool CTxDB::WriteFailedBlocks(const std::pair<int, std::vector<uint256> >& failed)
+{
+    return Write(string("failedBlocks"), failed);
+}
+
 bool CTxDB::ReadBestInvalidWork(CBigNum& bnBestInvalidWork)
 {
     return Read(string("bnBestInvalidWork"), bnBestInvalidWork);
@@ -630,6 +640,16 @@ bool CTxDB::LoadBlockIndex()
     if (ReadInvalidatedBlocks(vInvalidated))
         for (const uint256& hash : vInvalidated)
             setInvalidatedBlocks.insert(hash);
+
+    // Blocks that failed to connect. Another version's judgement is dropped (an upgrade that fixes a validation bug tries them
+    // again), and so is any mark on a block of the best chain.
+    std::pair<int, std::vector<uint256> > failed;
+    if (ReadFailedBlocks(failed) && failed.first == CLIENT_VERSION)
+    {
+        setFailedBlocks.insert(failed.second.begin(), failed.second.end());
+        for (const CBlockIndex* p = pindexBest; p && !setFailedBlocks.empty(); p = p->pprev)
+            setFailedBlocks.erase(p->GetBlockHash());
+    }
     UpdateFailedChainFlags();
     if (!setInvalidatedBlocks.empty())
         LogPrintf("LoadBlockIndex(): %u block(s) invalidated by the operator\n", (unsigned)setInvalidatedBlocks.size());

@@ -396,6 +396,9 @@ public:
     bool WriteBestInvalidWork(CBigNum bnBestInvalidWork);
     bool ReadInvalidatedBlocks(std::vector<uint256>& vHashes);
     bool WriteInvalidatedBlocks(const std::vector<uint256>& vHashes);
+    // the blocks that failed to connect (see setFailedBlocks), with the version that judged them
+    bool ReadFailedBlocks(std::pair<int, std::vector<uint256> >& failed);
+    bool WriteFailedBlocks(const std::pair<int, std::vector<uint256> >& failed);
     bool LoadBlockIndex();
     /** Calls fn for every record of the transaction index, in key order; stops, and returns false, if fn returns false. */
     bool ForEachTxIndex(const std::function<bool(const uint256&, const CTxIndex&)>& fn);

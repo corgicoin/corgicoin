@@ -87,6 +87,23 @@ class FailedBlockTest(CorgiTestFramework):
         assert "is built on a block that failed validation" in log, "the grandchild was not refused outright"
         assert "ORPHAN BLOCK" not in log, "the grandchild was taken for an orphan"
 
+        self.log("the mark is still there after a restart")
+        node.stop()
+        node.start()
+        assert_equal([t["status"] for t in node.getchaintips() if t["hash"] == hash4[::-1].hex()], ["invalid"])
+        node.submitblock(raw5)
+        assert_equal(node.getblockcount(), 3)
+        assert_equal(self.count(node), 1)      # not tried again
+
+        self.log("reconsiderblock clears it, the block is tried once more, fails once more and is marked again")
+        try:
+            node.reconsiderblock(hash4[::-1].hex())
+        except JSONRPCException:
+            pass                               # "could not switch to the best valid chain": the block is still bad
+        assert_equal(node.getblockcount(), 3)
+        assert_equal(self.count(node), 2)
+        assert_equal([t["status"] for t in node.getchaintips() if t["hash"] == hash4[::-1].hex()], ["invalid"])
+
         self.log("honest blocks still extend the real tip")
         node.generate(1)
         assert_equal(node.getblockcount(), 4)
