@@ -1149,7 +1149,11 @@ void BitcoinGUI::setupHD()
 
     QString mnemonic = input;
     QString err;
-    if (!walletModel->setHDSeed(mnemonic, err))
+    // restoring a phrase rescans the chain, which takes a while
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool fSet = walletModel->setHDSeed(mnemonic, err);
+    QApplication::restoreOverrideCursor();
+    if (!fSet)
     {
         QMessageBox::critical(this, tr("Set up HD Seed"), tr("Could not set the HD seed:\n%1").arg(err));
         return;

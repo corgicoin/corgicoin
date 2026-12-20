@@ -3723,8 +3723,9 @@ Value sethdseed(const Array& params, bool fHelp)
             "generate a fresh 12-word phrase if none is given. Future\n"
             "addresses are derived from this seed; WRITE THE PHRASE DOWN.\n"
             "Restoring a phrase also derives keys ahead (-hdrestoregap, default 1000), rescans the block chain for\n"
-            "what they received (this can take a long time on a long chain; pass false to skip it, and run with\n"
-            "-rescan later), and carries on after the last address that was used.\n"
+            "what they received (this can take a long time on a long chain), and carries on after the last address that was\n"
+            "used. Pass false to skip that; run sethdseed with the same phrase again to do it later (-rescan alone only\n"
+            "finds the keys already in the key pool).\n"
             "An encrypted wallet has to be unlocked."
             + HelpRequiringPassphrase());
 
@@ -3738,28 +3739,12 @@ Value sethdseed(const Array& params, bool fHelp)
     if (params.size() == 0 && mnemonic.empty())
         throw JSONRPCError(-4, "Could not generate a recovery phrase: the random number generator failed");
 
-    // The phrase the wallet already uses: keep its key pool. Rebuilding it would skip a pool's worth of indices, and a later
-    // restore, which only looks a key pool ahead of the last used key, would not find addresses past the gap.
-    const bool fSameSeed = params.size() >= 1 && pwalletMain->IsHDEnabled() && !pwalletMain->IsLocked() &&
-                           pwalletMain->GetHDMnemonic() == bip39::NormaliseMnemonic(mnemonic);
-
-    std::string strError;
-    if (!pwalletMain->SetHDSeedFromMnemonic(mnemonic, strError))
-        throw JSONRPCError(-4, strError);
-
     // A phrase that was given is a restore: look for what the chain holds for its keys, and carry on after the last used one.
     // (A fresh phrase has nothing on the chain.)
+    std::string strError;
     int nUsed = 0;
-    if (params.size() >= 1 && fRescan)
-    {
-        const unsigned int nGap = static_cast<unsigned int>(std::max<int64_t>(1, std::min<int64_t>(GetArg("-hdrestoregap", 1000), 100000)));
-        if (!pwalletMain->RestoreHDKeys(nGap, nUsed, strError))
-            throw JSONRPCError(-4, strError);
-    }
-
-    // Rebuild the keypool so new addresses come from the HD seed.
-    if (!fSameSeed)
-        pwalletMain->NewKeyPool();
+    if (!pwalletMain->UseHDSeed(mnemonic, params.size() >= 1 && fRescan, nUsed, strError))
+        throw JSONRPCError(-4, strError);
 
     Object r;
     if (params.size() >= 1 && fRescan)

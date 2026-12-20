@@ -2441,6 +2441,29 @@ bool CWallet::RestoreHDKeys(unsigned int nGap, int& nUsedRet, std::string& strEr
     return true;
 }
 
+bool CWallet::UseHDSeed(const std::string& mnemonic, bool fRestore, int& nUsedRet, std::string& strError)
+{
+    // The phrase the wallet already uses: keep its key pool. Rebuilding it would skip a pool's worth of indices, and a later
+    // restore, which only looks a key pool ahead of the last used key, would not find addresses past the gap.
+    const bool fSameSeed = IsHDEnabled() && !IsLocked() && GetHDMnemonic() == bip39::NormaliseMnemonic(mnemonic);
+
+    if (!SetHDSeedFromMnemonic(mnemonic, strError))
+        return false;
+
+    nUsedRet = 0;
+    if (fRestore)
+    {
+        const unsigned int nGap = static_cast<unsigned int>(std::max<int64_t>(1, std::min<int64_t>(GetArg("-hdrestoregap", 1000), 100000)));
+        if (!RestoreHDKeys(nGap, nUsedRet, strError))
+            return false;
+    }
+
+    // Rebuild the keypool so new addresses come from the HD seed.
+    if (!fSameSeed)
+        NewKeyPool();
+    return true;
+}
+
 bool CWallet::NewKeyPool()
 {
     {
