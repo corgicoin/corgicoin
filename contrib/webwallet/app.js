@@ -9,9 +9,12 @@ const $ = (id) => document.getElementById(id);
 const COIN = 100000000;
 const fmt = (sat) => (sat / COIN).toLocaleString(undefined, { maximumFractionDigits: 8 });
 
-// How many unused addresses in a row end the scan (BIP44), and the most addresses ever scanned.
-const GAP_LIMIT = 20;
+// How many unused addresses in a row end the scan, and the most addresses ever scanned. BIP44 says 20, but the desktop wallet
+// makes its keys a pool (100) ahead and throws the pool away when it is encrypted, so its next address can be about 100 places
+// further on: with 20, an encrypted HD wallet showed no coins here. The explorer allows 240 requests a minute.
+const GAP_LIMIT = 120;
 const MAX_ADDRESSES = 1000;
+const ROWS_ALWAYS = 20;        // the first addresses are listed even when unused
 
 // Parse a CORG decimal string into BigInt satoshis (exact, no float rounding).
 function parseCorg(str) {
@@ -103,8 +106,7 @@ async function refresh() {
     while (true) {
       if (scanned >= wallet.accounts.length) {
         if (wallet.accounts.length >= MAX_ADDRESSES || scanned - 1 - lastUsed >= GAP_LIMIT) break;
-        for (let i = 0; i < GAP_LIMIT && wallet.accounts.length < MAX_ADDRESSES; i++)
-          wallet.accounts.push(await deriveAddress(wallet.seed, wallet.accounts.length, wallet.net));
+        wallet.accounts.push(await deriveAddress(wallet.seed, wallet.accounts.length, wallet.net));
       }
       const a = wallet.accounts[scanned];
       const info = await fetchAddr(a.address);
@@ -112,9 +114,8 @@ async function refresh() {
       a._received = recv;
       total += bal;
       if (recv > 0) lastUsed = scanned;
-      addRow(body, a, bal, recv);
+      if (recv > 0 || scanned < ROWS_ALWAYS) addRow(body, a, bal, recv);     // not a hundred empty rows
       scanned++;
-      if (scanned >= wallet.accounts.length && scanned - 1 - lastUsed >= GAP_LIMIT) break;
     }
   } catch (e) {
     $("totalBal").textContent = "?";
@@ -141,6 +142,7 @@ async function loadUtxos() {
   let refused = 0, immature = 0;
   for (const a of wallet.accounts) {
     a.utxos = [];
+    if (!a._received) continue;                 // never paid: nothing to ask for, and the server limits how much we ask
     let list = [];
     const ru = await fetch("/api/address/" + encodeURIComponent(a.address) + "/utxos");
     if (ru.ok) { const j = await ru.json(); list = j.utxos || []; }
