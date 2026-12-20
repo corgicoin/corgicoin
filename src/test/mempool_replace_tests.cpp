@@ -30,17 +30,12 @@ void Put(CTransaction& tx, int64 nFee, bool fFeeKnown)
     const uint256 hash = tx.GetHash();
     mempool.addUnchecked(hash, tx);
     CTxMemPool::PoolEntry entry = { nFee, ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION), GetTime(), fFeeKnown, 0 };
-    mempool.mapEntry[hash] = entry;
-    mempool.nPoolBytes += entry.nSize;
+    mempool.SetEntry(hash, entry);
 }
 
 void Clear()
 {
-    LOCK(mempool.cs);
-    mempool.mapTx.clear();
-    mempool.mapNextTx.clear();
-    mempool.mapEntry.clear();
-    mempool.nPoolBytes = 0;
+    mempool.Clear();
 }
 
 }

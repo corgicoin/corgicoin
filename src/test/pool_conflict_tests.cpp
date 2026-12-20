@@ -35,17 +35,12 @@ void Put(const CTransaction& txIn)
     const uint256 hash = tx.GetHash();
     mempool.addUnchecked(hash, tx);
     CTxMemPool::PoolEntry entry = { 1000, ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION), GetTime(), true, 0 };
-    mempool.mapEntry[hash] = entry;
-    mempool.nPoolBytes += entry.nSize;
+    mempool.SetEntry(hash, entry);
 }
 
 void Clear()
 {
-    LOCK(mempool.cs);
-    mempool.mapTx.clear();
-    mempool.mapNextTx.clear();
-    mempool.mapEntry.clear();
-    mempool.nPoolBytes = 0;
+    mempool.Clear();
 }
 
 bool In(const CTransaction& tx)
@@ -106,6 +101,56 @@ BOOST_AUTO_TEST_CASE(no_conflict_no_change)
     BOOST_CHECK(In(a) && In(b));
     BOOST_CHECK_EQUAL(mempool.mapTx.size(), 2u);
     Clear();
+}
+
+// What setEvictable has to hold, worked out from scratch
+static std::set<uint256> Removable()
+{
+    std::set<uint256> v;
+    for (const auto& item : mempool.mapEntry)
+    {
+        const uint256& hash = item.first;
+        bool fHasChild = false;
+        for (unsigned int n = 0; n < mempool.mapTx[hash].vout.size(); n++)
+            fHasChild |= mempool.mapNextTx.count(COutPoint(hash, n)) != 0;
+        if (item.second.fFeeKnown && !fHasChild)
+            v.insert(hash);
+    }
+    return v;
+}
+
+static std::set<uint256> Kept()
+{
+    std::set<uint256> v;
+    for (const auto& item : mempool.setEvictable)
+        v.insert(item.second);
+    return v;
+}
+
+// A parent is removable again when its last child goes, and not while it has one, whichever of the two arrived first
+BOOST_AUTO_TEST_CASE(the_removable_set_follows_the_pool)
+{
+    Clear();
+    CTransaction parent = Spend(COutPoint(uint256(4001), 0), 1);
+    CTransaction child = Spend(COutPoint(parent.GetHash(), 0), 2);
+    CTransaction grandchild = Spend(COutPoint(child.GetHash(), 0), 3);
+    LOCK(mempool.cs);
+    Put(parent);
+    BOOST_CHECK(Kept() == Removable() && Kept().count(parent.GetHash()));
+    Put(child);
+    Put(grandchild);
+    BOOST_CHECK(Kept() == Removable() && Kept().size() == 1);
+    mempool.RemoveRecursive(child.GetHash());
+    BOOST_CHECK(Kept() == Removable() && Kept().count(parent.GetHash()));
+    Clear();
+    Put(grandchild);                                   // after a reorganisation a child can be in the pool before its parent is put back
+    Put(child);
+    Put(parent);
+    BOOST_CHECK(Kept() == Removable() && Kept().size() == 1 && Kept().count(grandchild.GetHash()));
+    mempool.remove(parent);                            // mined: what is built on it stays
+    BOOST_CHECK(Kept() == Removable() && Kept().size() == 1);
+    Clear();
+    BOOST_CHECK(mempool.setEvictable.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
