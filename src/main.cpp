@@ -1110,6 +1110,10 @@ unsigned int CTxMemPool::Trim()
                   (unsigned int)nPoolBytes, (unsigned int)nMaxBytes, candidate.second.ToString().substr(0,10).c_str(), candidate.first);
         RemoveRecursive(candidate.second);
         nDropped++;
+        // remove() takes every entry it drops out of setEvictable. If one were ever left behind (the pool's maps changed
+        // without SetEntry), this loop would take it again forever, under cs_main: drop it from the set and go on.
+        if (setEvictable.erase(candidate))
+            LogPrintf("CTxMemPool::Trim() : %s was left in the eviction set\n", candidate.second.ToString().substr(0,10).c_str());
     }
     return nDropped;
 }
@@ -3714,10 +3718,11 @@ string GetWarnings(string strFor)
         strRPC = "test";
 
     // Misc warnings like out of disk space and clock is wrong
-    if (strMiscWarning != "")
+    const std::string strMisc = strMiscWarning.get();     // (written by other threads: read once)
+    if (!strMisc.empty())
     {
         nPriority = 1000;
-        strStatusBar = strMiscWarning;
+        strStatusBar = strMisc;
     }
 
     // The unspent-output database disagreed with the block index (it decides nothing in this release: the index does)
