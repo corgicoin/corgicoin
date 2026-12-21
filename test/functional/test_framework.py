@@ -47,34 +47,48 @@ class AssertionFailed(Exception):
     pass
 
 
-_port_window = {"next": None}
 _PORT_BASE = 12000
-_PORT_WINDOW = 40
-_PORT_WINDOWS = 500
+_PORT_WINDOW = 100
+_PORT_WINDOWS = 200
 _PORT_END = _PORT_BASE + _PORT_WINDOWS * _PORT_WINDOW   # 32000, below the OS's outgoing ports (32768 and up)
+_port_window = {"base": None, "next": None}
+
+
+def _window_base():
+    """The first port of this process's window.
+
+    test_runner.py gives every test it starts a window of its own (CORGI_TEST_PORT_WINDOW), so tests running side by side never
+    share one. A random pick (by process id and time, as before) left two of a run's ~170 tests in the same window about once a run,
+    and then one node could not bind a port the other had taken. A test started by hand still picks at random."""
+    w = os.environ.get("CORGI_TEST_PORT_WINDOW")
+    if w is not None and w.isdigit():
+        n = int(w) % _PORT_WINDOWS
+    else:
+        n = zlib.crc32(("%d/%d" % (os.getpid(), time.time_ns())).encode()) % _PORT_WINDOWS
+    return _PORT_BASE + n * _PORT_WINDOW
 
 
 def free_port():
-    """A port that nothing is listening on and that other test processes are unlikely to take.
+    """A port that nothing is listening on and that no other test process will be handed.
 
     Asking the OS for port 0 and closing the socket handed the same number to two tests running side by side (and to the OS's
-    own outgoing connections, which use 32768 and up) before either node had bound it. Each process now takes ports in turn from
-    a block of its own below that range, picked from its process id, and checks that it can bind each one.
+    own outgoing connections, which use 32768 and up) before either node had bound it. Each process takes ports in turn from a
+    window of its own below that range, and checks that it can bind each one. A test that uses up its window starts it again (its
+    own ports that are still bound are skipped) rather than run into the next window, which another test may be using.
     """
-    if _port_window["next"] is None:
-        # A window of 40 ports, picked from the process id and the time. The id alone gave only 100 different windows on Windows (ids are
-        # multiples of 4), so tests running side by side shared one now and then, and one node could not bind a port the other had taken.
-        _port_window["next"] = _PORT_BASE + (zlib.crc32(("%d/%d" % (os.getpid(), time.time_ns())).encode()) % _PORT_WINDOWS) * _PORT_WINDOW
-    while True:
+    if _port_window["base"] is None:
+        _port_window["base"] = _port_window["next"] = _window_base()
+    base = _port_window["base"]
+    for _ in range(_PORT_WINDOW):
         port = _port_window["next"]
-        # wrap after the last port of the last window (31999), so every window has all of its 40 ports before the next one begins
-        _port_window["next"] = port + 1 if port + 1 < _PORT_END else _PORT_BASE
+        _port_window["next"] = port + 1 if port + 1 < base + _PORT_WINDOW else base
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", port))
             except OSError:
                 continue
         return port
+    raise AssertionFailed("no free port left in %d-%d" % (base, base + _PORT_WINDOW - 1))
 
 
 def wait_until(predicate, timeout=30, interval=0.25, what="condition"):
