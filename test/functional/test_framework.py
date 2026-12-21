@@ -195,6 +195,7 @@ class TestNode:
         # test. Releases up to v4.9 can abort while exiting (a thread locks a mutex exit() is destroying); that is fixed in
         # this tree and cannot be fixed in a binary that has shipped.
         self.old_release = False
+        self._has_run = False       # once a node has been up, others may hold its address: its ports then stay
         self.rpc = RPCProxy(self.rpc_port)
         os.makedirs(datadir, exist_ok=True)
         with open(os.path.join(datadir, "corgicoin.conf"), "w") as f:
@@ -205,6 +206,35 @@ class TestNode:
         return "127.0.0.1:%d" % self.p2p_port
 
     def start(self, extra_args=None):
+        attempts = 1 if self._has_run else 3
+        for attempt in range(attempts):
+            offset = os.path.getsize(self.stderr_log) if os.path.exists(self.stderr_log) else 0
+            try:
+                self._start(extra_args)
+                self._has_run = True
+                return
+            except AssertionFailed:
+                if attempt + 1 == attempts or not self._port_taken(offset):
+                    raise
+            # free_port() checks a port when it hands it out, and the node binds it a little later: another test can get in between
+            print("node%d: a port was taken between choosing and binding it; starting again on others" % self.index, flush=True)
+            self.p2p_port = free_port()
+            self.rpc_port = free_port()
+            self.rpc = RPCProxy(self.rpc_port)
+
+    def _port_taken(self, offset):
+        """Did the start that began at this point of the stderr log end because a port could not be bound?"""
+        if self.process is None or self.process.poll() is None:
+            return False
+        try:
+            with open(self.stderr_log, errors="replace") as f:
+                f.seek(offset)
+                said = f.read()
+        except OSError:
+            return False
+        return "Address already in use" in said or "Unable to bind to" in said
+
+    def _start(self, extra_args=None):
         args = [self.binary, "-datadir=" + self.datadir, "-regtest", "-server",
                 "-port=%d" % self.p2p_port, "-rpcport=%d" % self.rpc_port,
                 "-bind=127.0.0.1", "-listen=1", "-printtoconsole=0", "-keypool=10"]
