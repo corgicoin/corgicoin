@@ -847,8 +847,7 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
         }
         addUnchecked(hash, tx);
         PoolEntry entry = { nEntryFee, ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION), GetTime(), fCheckInputs, nBestHeight };
-        mapEntry[hash] = entry;
-        nPoolBytes += entry.nSize;
+        SetEntry(hash, entry);
         Trim();
         if (!mapTx.count(hash))
             return RejectTx(pcheck, "mempool-full", LogError("CTxMemPool::accept() : mempool full, %s had the lowest fee rate", hash.ToString().substr(0,10).c_str()));
@@ -869,6 +868,12 @@ bool CTxMemPool::accept(CTxDB& txdb, CTransaction &tx, bool fCheckInputs,
 bool CTransaction::AcceptToMemoryPool(CTxDB& txdb, bool fCheckInputs, bool* pfMissingInputs, CTxAcceptCheck* pcheck, bool fNoFeeChecks)
 {
     return mempool.accept(txdb, *this, fCheckInputs, pfMissingInputs, pcheck, fNoFeeChecks);
+}
+
+// The key of an entry in setEvictable
+static std::pair<double, uint256> EvictionKey(const uint256& hash, const CTxMemPool::PoolEntry& entry)
+{
+    return std::make_pair((double)entry.nFee / std::max(1u, entry.nSize), hash);
 }
 
 bool CTxMemPool::addUnchecked(const uint256& hash, CTransaction &tx)
@@ -893,16 +898,24 @@ bool CTxMemPool::remove(CTransaction &tx)
         uint256 hash = tx.GetHash();
         if (mapTx.count(hash))
         {
+            // the caller may hand in the pool's own copy, which goes with the erase below
+            std::vector<uint256> vParents;
             for (const CTxIn& txin : tx.vin)
+            {
                 mapNextTx.erase(txin.prevout);
+                vParents.push_back(txin.prevout.hash);
+            }
             mapTx.erase(hash);
             mapDeltas.erase(hash);
             auto itEntry = mapEntry.find(hash);
             if (itEntry != mapEntry.end())
             {
                 nPoolBytes -= std::min<size_t>(nPoolBytes, itEntry->second.nSize);
+                setEvictable.erase(EvictionKey(hash, itEntry->second));
                 mapEntry.erase(itEntry);
             }
+            for (const uint256& hashParent : vParents)
+                UpdateEvictable(hashParent);            // it may have no child left
             nTransactionsUpdated++;
         }
     }
@@ -954,28 +967,49 @@ static size_t MaxMempoolBytes()
     return (size_t)std::min<int64>(std::max<int64>(1, GetArg("-maxmempoolkb", 100000)), 100000000) * 1000;
 }
 
-// The entries Trim() may drop, lowest fee per byte first: those nothing in the pool spends from (taking a parent out would
-// take its children, which may pay more), and whose fee is known (one put back after a reorganisation was not computed,
-// and is not the cheapest just because it reads 0)
-std::vector<std::pair<double, uint256> > CTxMemPool::EvictionCandidates() const
+// Trim() may drop an entry that nothing in the pool spends from (taking a parent out would take its children, which may pay
+// more), and whose fee is known (one put back after a reorganisation was not computed, and is not the cheapest just because
+// it reads 0)
+void CTxMemPool::UpdateEvictable(const uint256& hash)
 {
-    std::vector<std::pair<double, uint256> > v;
-    v.reserve(mapEntry.size());
-    for (const auto& item : mapEntry)
+    auto itEntry = mapEntry.find(hash);
+    if (itEntry == mapEntry.end())
+        return;
+    auto itSpender = mapNextTx.lower_bound(COutPoint(hash, 0));
+    const bool fHasChild = itSpender != mapNextTx.end() && itSpender->first.hash == hash;
+    if (itEntry->second.fFeeKnown && !fHasChild && mapTx.count(hash))
+        setEvictable.insert(EvictionKey(hash, itEntry->second));
+    else
+        setEvictable.erase(EvictionKey(hash, itEntry->second));
+}
+
+void CTxMemPool::SetEntry(const uint256& hash, const PoolEntry& entry)
+{
+    auto itOld = mapEntry.find(hash);
+    if (itOld != mapEntry.end())
     {
-        if (!item.second.fFeeKnown)
-            continue;
-        auto itTx = mapTx.find(item.first);
-        if (itTx == mapTx.end())
-            continue;
-        bool fHasChild = false;
-        for (unsigned int n = 0; n < itTx->second.vout.size() && !fHasChild; n++)
-            fHasChild = mapNextTx.count(COutPoint(item.first, n)) != 0;
-        if (!fHasChild)
-            v.emplace_back((double)item.second.nFee / std::max(1u, item.second.nSize), item.first);
+        setEvictable.erase(EvictionKey(hash, itOld->second));
+        nPoolBytes -= std::min<size_t>(nPoolBytes, itOld->second.nSize);
     }
-    std::sort(v.begin(), v.end());
-    return v;
+    mapEntry[hash] = entry;
+    nPoolBytes += entry.nSize;
+    UpdateEvictable(hash);
+    auto itTx = mapTx.find(hash);
+    if (itTx != mapTx.end())
+        for (const CTxIn& txin : itTx->second.vin)
+            UpdateEvictable(txin.prevout.hash);        // a parent has a child now
+}
+
+void CTxMemPool::Clear()
+{
+    LOCK(cs);
+    mapTx.clear();
+    mapNextTx.clear();
+    mapDeltas.clear();
+    mapEntry.clear();
+    setEvictable.clear();
+    nPoolBytes = 0;
+    nTransactionsUpdated++;
 }
 
 CFeeEstimator feeEstimator;
@@ -1067,26 +1101,15 @@ unsigned int CTxMemPool::Trim()
         }
     }
 
-    // One sorted pass over the candidates, not a scan of the whole pool for every entry dropped (one big transaction into a
-    // full pool can push out hundreds, and this runs under cs_main). Dropping a leaf can make its parent one: that only
-    // matters if the pass ran out of candidates while still over the limit, and then it goes round again.
+    // setEvictable is current after every removal, so a parent that has just lost its last child is in it
     const size_t nMaxBytes = MaxMempoolBytes();
-    while (nPoolBytes > nMaxBytes && !mapEntry.empty())
+    while (nPoolBytes > nMaxBytes && !setEvictable.empty())
     {
-        const std::vector<std::pair<double, uint256> > vCandidates = EvictionCandidates();
-        if (vCandidates.empty())
-            break;
-        for (const auto& candidate : vCandidates)
-        {
-            if (nPoolBytes <= nMaxBytes)
-                break;
-            if (!mapTx.count(candidate.second))
-                continue;
-            LogPrintf("CTxMemPool::Trim() : pool is %u bytes, over the limit of %u: dropping %s (%.1f sat/byte)\n",
-                      (unsigned int)nPoolBytes, (unsigned int)nMaxBytes, candidate.second.ToString().substr(0,10).c_str(), candidate.first);
-            RemoveRecursive(candidate.second);
-            nDropped++;
-        }
+        const std::pair<double, uint256> candidate = *setEvictable.begin();
+        LogPrintf("CTxMemPool::Trim() : pool is %u bytes, over the limit of %u: dropping %s (%.1f sat/byte)\n",
+                  (unsigned int)nPoolBytes, (unsigned int)nMaxBytes, candidate.second.ToString().substr(0,10).c_str(), candidate.first);
+        RemoveRecursive(candidate.second);
+        nDropped++;
     }
     return nDropped;
 }
@@ -1109,16 +1132,14 @@ bool CTxMemPool::WouldBeDropped(int64 nFee, unsigned int nSize, const std::set<u
     if (!pEvicted)
     {
         // strictly lower than every candidate: it goes first
-        for (const auto& candidate : EvictionCandidates())
-            return dRate < candidate.first;
-        return false;
+        return !setEvictable.empty() && dRate < setEvictable.begin()->first;
     }
     // A replacement: walk Trim's order (lowest fee rate first) and see whether enough room is made before it comes up itself.
     // Asking only whether it is the first to go missed a large replacement over a small conflict, which Trim dropped after one
     // cheaper entry, with its conflicts already gone. It is held to more than a newcomer, as it has already cost the pool what it
     // replaced: a tie counts as dropped (the real thing breaks ties by hash), and so does running out of candidates.
     int64 nNeed = (int64)(nPoolBytes - std::min(nPoolBytes, nFreed) + nSize) - (int64)MaxMempoolBytes();
-    for (const auto& candidate : EvictionCandidates())
+    for (const auto& candidate : setEvictable)
     {
         if (pEvicted->count(candidate.second))
             continue;
