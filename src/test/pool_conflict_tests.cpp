@@ -153,4 +153,27 @@ BOOST_AUTO_TEST_CASE(the_removable_set_follows_the_pool)
     BOOST_CHECK(mempool.setEvictable.empty());
 }
 
+// Trim() takes the lowest entry of setEvictable until the pool fits. If a hash were left in the set that the pool no longer holds,
+// removing it would change nothing and the loop would take it again, under cs_main, for ever.
+BOOST_AUTO_TEST_CASE(trim_does_not_loop_on_an_entry_the_pool_does_not_hold)
+{
+    Clear();
+    mapArgs["-maxmempoolkb"] = "1";                    // 1000 bytes
+    std::vector<CTransaction> vtx;
+    for (unsigned int i = 0; i < 20; i++)              // 20 unrelated transactions: well over 1000 bytes
+    {
+        vtx.push_back(Spend(COutPoint(uint256(5000 + i), 0), (unsigned char)(10 + i)));
+        Put(vtx.back());
+    }
+    {
+        LOCK(mempool.cs);
+        mempool.setEvictable.insert(std::make_pair(-1.0, uint256(9999)));     // sorts first; the pool does not hold it
+        BOOST_CHECK(mempool.Trim() > 0);
+        BOOST_CHECK(Kept() == Removable());
+        BOOST_CHECK(!mempool.setEvictable.count(std::make_pair(-1.0, uint256(9999))));
+    }
+    mapArgs.erase("-maxmempoolkb");
+    Clear();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
