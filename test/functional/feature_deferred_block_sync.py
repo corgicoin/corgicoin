@@ -53,11 +53,7 @@ class DeferredBlockSyncTest(CorgiTestFramework):
         wait_until(lambda: self.received(node) >= BLOCKS, timeout=90, what="the blocks to arrive")
         assert_equal(node.getblockcount(), 0)         # all of them wait: none is connected
 
-    def run_test(self):
-        peer, node = self.nodes
-        peer.generate(BLOCKS)
-        want = peer.getbestblockhash()
-
+    def old_sync_steps(self, peer, node, want):
         self.log("the node takes in %d blocks; they wait for their sync" % BLOCKS)
         node.stop()
         before = os.path.getsize(self.blk(node))      # the genesis block: all that was ever synced
@@ -119,9 +115,21 @@ class DeferredBlockSyncTest(CorgiTestFramework):
         assert_equal(node.getbestblockhash(), want)
         assert "blocks synced, connecting up to height" in self.log_text(node)
 
+    def run_test(self):
+        peer, node = self.nodes
+        peer.generate(BLOCKS)
+        want = peer.getbestblockhash()
+
+        if "-headersfirst=1" in os.environ.get("CORGI_TEST_NODE_ARGS", "").split():
+            # the suite is run with headers-first on every node (the CI job): it will not ask for blocks of a chain below -minimumchainwork,
+            # and the first steps need exactly that (a node that downloads for good), on the old getblocks sync
+            self.log("headers-first is on for every node: the steps that use the old sync are left out")
+        else:
+            self.old_sync_steps(peer, node, want)
+
         self.log("headers-first: the blocks wait while the window moves on past them, and none is asked for twice")
         node.stop()
-        shutil.rmtree(os.path.join(node.datadir, "regtest"))
+        shutil.rmtree(os.path.join(node.datadir, "regtest"), ignore_errors=True)      # (not there if the steps above were left out)
         # a floor that the peer's chain reaches: headers-first fetches blocks for it, and the node is downloading until it has them
         self.start(node, ["-headersfirst=1", "-minimumchainwork=%064x" % 100, "-blocksyncbatch=100"])
         self.connect_nodes(1, 0)
