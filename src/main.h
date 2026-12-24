@@ -1823,12 +1823,19 @@ public:
     struct PoolEntry { int64 nFee; unsigned int nSize; int64 nTime; bool fFeeKnown; int nHeight; };    // nHeight: the best height when it arrived
     std::map<uint256, PoolEntry> mapEntry;
     size_t nPoolBytes = 0;
+    /** The entries Trim() may drop, lowest fee per byte first: those with a known fee that nothing in the pool spends from.
+     *  Kept up to date as entries come and go, so that a full pool is not sorted again for every transaction. */
+    std::set<std::pair<double, uint256> > setEvictable;
+
+    /** Record the fee, size and time of a transaction that addUnchecked() has just stored. Needs cs. */
+    void SetEntry(const uint256& hash, const PoolEntry& entry);
+    /** Put hash into setEvictable, or take it out, as the pool now stands. Needs cs. */
+    void UpdateEvictable(const uint256& hash);
+    void Clear();
 
     /** Drop entries older than -mempoolexpiry hours (default 72) with whatever spends them, then, while the pool holds more
      *  than -maxmempoolkb (default 100000), the leaf entry with the lowest fee per byte. Returns how many were dropped. */
     unsigned int Trim();
-    /** Trim() candidates, lowest fee per byte first. Needs cs. */
-    std::vector<std::pair<double, uint256> > EvictionCandidates() const;
     /** Would a transaction of this size and fee be the first one dropped if it were added now? (No side effects: a dry
      *  run asks this, because the cap is only applied after a transaction is stored.) */
     bool WouldBeDropped(int64 nFee, unsigned int nSize, const std::set<uint256>* pEvicted = nullptr);

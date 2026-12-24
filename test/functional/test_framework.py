@@ -47,34 +47,48 @@ class AssertionFailed(Exception):
     pass
 
 
-_port_window = {"next": None}
 _PORT_BASE = 12000
-_PORT_WINDOW = 40
-_PORT_WINDOWS = 500
+_PORT_WINDOW = 100
+_PORT_WINDOWS = 200
 _PORT_END = _PORT_BASE + _PORT_WINDOWS * _PORT_WINDOW   # 32000, below the OS's outgoing ports (32768 and up)
+_port_window = {"base": None, "next": None}
+
+
+def _window_base():
+    """The first port of this process's window.
+
+    test_runner.py gives every test it starts a window of its own (CORGI_TEST_PORT_WINDOW), so tests running side by side never
+    share one. A random pick (by process id and time, as before) left two of a run's ~170 tests in the same window about once a run,
+    and then one node could not bind a port the other had taken. A test started by hand still picks at random."""
+    w = os.environ.get("CORGI_TEST_PORT_WINDOW")
+    if w is not None and w.isdigit():
+        n = int(w) % _PORT_WINDOWS
+    else:
+        n = zlib.crc32(("%d/%d" % (os.getpid(), time.time_ns())).encode()) % _PORT_WINDOWS
+    return _PORT_BASE + n * _PORT_WINDOW
 
 
 def free_port():
-    """A port that nothing is listening on and that other test processes are unlikely to take.
+    """A port that nothing is listening on and that no other test process will be handed.
 
     Asking the OS for port 0 and closing the socket handed the same number to two tests running side by side (and to the OS's
-    own outgoing connections, which use 32768 and up) before either node had bound it. Each process now takes ports in turn from
-    a block of its own below that range, picked from its process id, and checks that it can bind each one.
+    own outgoing connections, which use 32768 and up) before either node had bound it. Each process takes ports in turn from a
+    window of its own below that range, and checks that it can bind each one. A test that uses up its window starts it again (its
+    own ports that are still bound are skipped) rather than run into the next window, which another test may be using.
     """
-    if _port_window["next"] is None:
-        # A window of 40 ports, picked from the process id and the time. The id alone gave only 100 different windows on Windows (ids are
-        # multiples of 4), so tests running side by side shared one now and then, and one node could not bind a port the other had taken.
-        _port_window["next"] = _PORT_BASE + (zlib.crc32(("%d/%d" % (os.getpid(), time.time_ns())).encode()) % _PORT_WINDOWS) * _PORT_WINDOW
-    while True:
+    if _port_window["base"] is None:
+        _port_window["base"] = _port_window["next"] = _window_base()
+    base = _port_window["base"]
+    for _ in range(_PORT_WINDOW):
         port = _port_window["next"]
-        # wrap after the last port of the last window (31999), so every window has all of its 40 ports before the next one begins
-        _port_window["next"] = port + 1 if port + 1 < _PORT_END else _PORT_BASE
+        _port_window["next"] = port + 1 if port + 1 < base + _PORT_WINDOW else base
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", port))
             except OSError:
                 continue
         return port
+    raise AssertionFailed("no free port left in %d-%d" % (base, base + _PORT_WINDOW - 1))
 
 
 def wait_until(predicate, timeout=30, interval=0.25, what="condition"):
@@ -181,6 +195,7 @@ class TestNode:
         # test. Releases up to v4.9 can abort while exiting (a thread locks a mutex exit() is destroying); that is fixed in
         # this tree and cannot be fixed in a binary that has shipped.
         self.old_release = False
+        self._has_run = False       # once a node has been up, others may hold its address: its ports then stay
         self.rpc = RPCProxy(self.rpc_port)
         os.makedirs(datadir, exist_ok=True)
         with open(os.path.join(datadir, "corgicoin.conf"), "w") as f:
@@ -191,6 +206,35 @@ class TestNode:
         return "127.0.0.1:%d" % self.p2p_port
 
     def start(self, extra_args=None):
+        attempts = 1 if self._has_run else 3
+        for attempt in range(attempts):
+            offset = os.path.getsize(self.stderr_log) if os.path.exists(self.stderr_log) else 0
+            try:
+                self._start(extra_args)
+                self._has_run = True
+                return
+            except AssertionFailed:
+                if attempt + 1 == attempts or not self._port_taken(offset):
+                    raise
+            # free_port() checks a port when it hands it out, and the node binds it a little later: another test can get in between
+            print("node%d: a port was taken between choosing and binding it; starting again on others" % self.index, flush=True)
+            self.p2p_port = free_port()
+            self.rpc_port = free_port()
+            self.rpc = RPCProxy(self.rpc_port)
+
+    def _port_taken(self, offset):
+        """Did the start that began at this point of the stderr log end because a port could not be bound?"""
+        if self.process is None or self.process.poll() is None:
+            return False
+        try:
+            with open(self.stderr_log, errors="replace") as f:
+                f.seek(offset)
+                said = f.read()
+        except OSError:
+            return False
+        return "Address already in use" in said or "Unable to bind to" in said
+
+    def _start(self, extra_args=None):
         args = [self.binary, "-datadir=" + self.datadir, "-regtest", "-server",
                 "-port=%d" % self.p2p_port, "-rpcport=%d" % self.rpc_port,
                 "-bind=127.0.0.1", "-listen=1", "-printtoconsole=0", "-keypool=10"]

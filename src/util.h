@@ -27,6 +27,7 @@
 #include <cmath>
 #include <map>
 #include <vector>
+#include <mutex>
 #include <string>
 #include <type_traits>
 
@@ -122,7 +123,19 @@ extern std::atomic<bool> fShutdown;   // set by the shutdown thread, read by eve
 extern bool fDaemon;
 extern bool fServer;
 extern bool fCommandLine;
-extern std::string strMiscWarning;
+/** A string several threads read and write (strMiscWarning): copies in and out under a lock of its own. */
+class CLockedString
+{
+public:
+    CLockedString& operator=(const std::string& str) { std::lock_guard<std::mutex> lock(m_mutex); m_str = str; return *this; }
+    std::string get() const { std::lock_guard<std::mutex> lock(m_mutex); return m_str; }
+    operator std::string() const { return get(); }
+private:
+    mutable std::mutex m_mutex;
+    std::string m_str;
+};
+// Shown by GetWarnings() (getinfo, the status bar); written by the node, wallet and network threads.
+extern CLockedString strMiscWarning;
 extern bool fTestNet;
 extern bool fRegTest;   // -regtest: private instant-mining chain; implies fTestNet
 extern bool fNoListen;

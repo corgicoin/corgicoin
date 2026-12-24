@@ -1000,16 +1000,19 @@ void BitcoinGUI::importPrivKey()
     if (dlg.exec() != QDialog::Accepted || keyEdit->text().trimmed().isEmpty())
         return;
 
-    WalletModel::UnlockContext ctx(walletModel->requestUnlock());
-    if (!ctx.isValid())
-        return;
-
-    QApplication::setOverrideCursor(Qt::WaitCursor);
     bool alreadyHad = false;
+    bool ok = false;
     QString error;
-    bool ok = walletModel->importPrivateKey(keyEdit->text(), labelEdit->text(), alreadyHad, error);
-    keyEdit->clear();
-    QApplication::restoreOverrideCursor();
+    {
+        WalletModel::UnlockContext ctx(walletModel->requestUnlock());
+        if (!ctx.isValid())
+            return;
+
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        ok = walletModel->importPrivateKey(keyEdit->text(), labelEdit->text(), alreadyHad, error);
+        keyEdit->clear();
+        QApplication::restoreOverrideCursor();
+    }   // locked again before the result is shown: that window waits for the user
 
     if (!ok)
         QMessageBox::warning(this, tr("Import Failed"), error);
@@ -1037,12 +1040,16 @@ void BitcoinGUI::exportKeys()
     if (filename.isEmpty())
         return;
 
-    WalletModel::UnlockContext ctx(walletModel->requestUnlock());
-    if (!ctx.isValid())
-        return;
-
     QString error;
-    if (!walletModel->exportKeys(filename, error))
+    bool ok = false;
+    {
+        WalletModel::UnlockContext ctx(walletModel->requestUnlock());
+        if (!ctx.isValid())
+            return;
+        ok = walletModel->exportKeys(filename, error);
+    }   // locked again before the result is shown
+
+    if (!ok)
         QMessageBox::warning(this, tr("Export Failed"), error);
     else
         QMessageBox::information(this, tr("Export All Keys"), tr("Keys written to %1").arg(QDir::toNativeSeparators(filename)));
@@ -1058,15 +1065,18 @@ void BitcoinGUI::importKeys()
     if (filename.isEmpty())
         return;
 
-    WalletModel::UnlockContext ctx(walletModel->requestUnlock());
-    if (!ctx.isValid())
-        return;
-
-    QApplication::setOverrideCursor(Qt::WaitCursor);
     int imported = 0;
+    bool ok = false;
     QString error;
-    bool ok = walletModel->importKeys(filename, imported, error);
-    QApplication::restoreOverrideCursor();
+    {
+        WalletModel::UnlockContext ctx(walletModel->requestUnlock());
+        if (!ctx.isValid())
+            return;
+
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        ok = walletModel->importKeys(filename, imported, error);
+        QApplication::restoreOverrideCursor();
+    }   // locked again before the result is shown
 
     if (!ok)
         QMessageBox::warning(this, tr("Import Failed"),
@@ -1107,10 +1117,13 @@ void BitcoinGUI::showMnemonic()
                "Use Settings → \"Set up / Restore HD Seed\" to create one."));
         return;
     }
-    WalletModel::UnlockContext ctx(walletModel->requestUnlock());
-    if (!ctx.isValid())
-        return; // unlock cancelled
-    QString m = walletModel->getHDMnemonic();
+    QString m;
+    {
+        WalletModel::UnlockContext ctx(walletModel->requestUnlock());
+        if (!ctx.isValid())
+            return; // unlock cancelled
+        m = walletModel->getHDMnemonic();
+    }   // locked again: the phrase window may stay open for a long time
     if (m.isEmpty())
     {
         QMessageBox::warning(this, tr("Recovery Phrase"),
@@ -1143,16 +1156,19 @@ void BitcoinGUI::setupHD()
     if (!ok)
         return;
 
-    WalletModel::UnlockContext ctx(walletModel->requestUnlock());
-    if (!ctx.isValid())
-        return;
-
     QString mnemonic = input;
     QString err;
-    // restoring a phrase rescans the chain, which takes a while
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    const bool fSet = walletModel->setHDSeed(mnemonic, err);
-    QApplication::restoreOverrideCursor();
+    bool fSet = false;
+    {
+        WalletModel::UnlockContext ctx(walletModel->requestUnlock());
+        if (!ctx.isValid())
+            return;
+
+        // restoring a phrase rescans the chain, which takes a while
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        fSet = walletModel->setHDSeed(mnemonic, err);
+        QApplication::restoreOverrideCursor();
+    }   // locked again before the phrase or the error is shown
     if (!fSet)
     {
         QMessageBox::critical(this, tr("Set up HD Seed"), tr("Could not set the HD seed:\n%1").arg(err));

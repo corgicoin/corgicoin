@@ -81,7 +81,7 @@ std::atomic<bool> fShutdown(false);
 bool fDaemon = false;
 bool fServer = false;
 bool fCommandLine = false;
-string strMiscWarning;
+CLockedString strMiscWarning;
 bool fTestNet = false;
 bool fRegTest = false;
 bool fNoListen = false;

@@ -7,11 +7,24 @@ With no test names, runs every script in TESTS. Each test runs in its own
 process with its own nodes, ports and temp dir, so they parallelize safely.
 """
 import argparse
+import itertools
 import os
+import random
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+import threading
+
+# Each test process gets a port window of its own (see free_port in test_framework.py): consecutive numbers from a random start,
+# so the tests of one run never share a window (200 windows, ~170 tests), and two runs on one machine rarely line up.
+_windows = itertools.count(random.randrange(200))
+_windows_lock = threading.Lock()
+
+
+def next_port_window():
+    with _windows_lock:
+        return next(_windows) % 200
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -45,6 +58,7 @@ TESTS = [
     "wallet_sqlite_migrate_crash.py",
     "wallet_salvage.py",
     "wallet_encrypt_slack.py",
+    "wallet_rescan_damaged.py",
     "wallet_rewrite_safety.py",
     "wallet_relock_during_topup.py",
     "wallet_unlock_timeout.py",
@@ -138,6 +152,7 @@ TESTS = [
     "rpc_config_hardening.py",
     "rpc_slow_request.py",
     "rpc_failed_block.py",
+    "rpc_getblockhash_walk.py",
     "rpc_mempool_cap.py",
     "rpc_mempool_conflict_block.py",
     "rpc_sendrawtransaction_reason.py",
@@ -192,8 +207,9 @@ def run(name, binary, retries=0, skip_code=None):
     """Run one test. A failure is run again up to `retries` times; the result says how many runs it took (1 = first time)."""
     start = time.time()
     for attempt in range(1, retries + 2):
+        env = dict(os.environ, CORGI_TEST_PORT_WINDOW=str(next_port_window()))
         proc = subprocess.run([sys.executable, os.path.join(HERE, name), "--corgicoind", binary],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         if proc.returncode in (0, skip_code):
             break
     return name, proc.returncode, time.time() - start, proc.stdout, attempt
