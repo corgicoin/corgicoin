@@ -3212,6 +3212,13 @@ bool CBlock::AcceptBlock()
     if (!Checkpoints::CheckBlock(nHeight, hash))
         return DoS(100, LogError("AcceptBlock() : rejected by checkpoint lockin at %d", nHeight));
 
+    // A block below the last checkpoint that we have can only be on a fork from before it (all of the checkpoint's ancestors
+    // are already in the index), and such a fork can never become the best chain: the checkpoint locks in its block. Storing
+    // it would only fill the block files, and forks from the first ~36,000 blocks cost about 1 MH a block (#253).
+    if (const CBlockIndex* pcheckpoint = Checkpoints::GetLastCheckpoint(mapBlockIndex))
+        if (nHeight < pcheckpoint->nHeight)
+            return DoS(100, LogError("AcceptBlock() : forked chain older than last checkpoint (height %d, checkpoint %d)", nHeight, pcheckpoint->nHeight));
+
     // Write block to history file
     if (!CheckDiskSpace(::GetSerializeSize(*this, SER_DISK, CLIENT_VERSION)))
         return LogError("AcceptBlock() : out of disk space");
