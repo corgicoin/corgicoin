@@ -22,10 +22,28 @@ namespace Checkpoints
     // + Contains no strange transactions
     //
 
+    // Block hashes from the mainnet node on corgicoin.co (height 121,413 at the time); 80,000 is also the block
+    // MAINNET_MINIMUM_CHAIN_WORK was measured at (main.h). See doc/checkpoints.md before adding one.
     static MapCheckpoints mapCheckpoints =
             {
-                {  0, hashGenesisBlockOfficial }
+                {      0, hashGenesisBlockOfficial },
+                { 80000, uint256("0xb9d09330ebf52c48015511933586fa4a01e50e401f6c5219bd9cf404f67e6674") },
+                { 90000, uint256("0x908ee576fb22f53c4622d3fa2670ba59b0c9f05367ae168237b449c859ddafe1") },
             };
+
+    // -regtestcheckpoint=<height>:<hash>, regtest only, for the functional tests: a checkpoint that GetLastCheckpoint() returns
+    // (so the rule that refuses forks below it can be tested). It is not a lock-in and does not change GetTotalBlocksEstimate().
+    static bool RegtestCheckpoint(uint256& hashRet)
+    {
+        if (!fRegTest)
+            return false;
+        const std::string str = GetArg("-regtestcheckpoint", "");
+        const size_t nColon = str.find(':');
+        if (nColon == std::string::npos || nColon + 1 >= str.size())
+            return false;
+        hashRet.SetHex(str.substr(nColon + 1));
+        return true;
+    }
 
 
     bool CheckBlock(int nHeight, const uint256& hash)
@@ -48,6 +66,12 @@ namespace Checkpoints
 
     CBlockIndex* GetLastCheckpoint(const std::map<uint256, CBlockIndex*>& mapBlockIndex)
     {
+        uint256 hashRegtest;
+        if (RegtestCheckpoint(hashRegtest))
+        {
+            auto t = mapBlockIndex.find(hashRegtest);
+            return t == mapBlockIndex.end() ? nullptr : t->second;
+        }
         if (fTestNet) return nullptr;
 
         for (auto it = mapCheckpoints.rbegin(); it != mapCheckpoints.rend(); ++it)
