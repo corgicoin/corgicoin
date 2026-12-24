@@ -2,7 +2,9 @@
 """A block on a fork from below the last checkpoint is refused and not stored; a fork from above it still is (#253).
 
 Regtest has no checkpoints, so -regtestcheckpoint makes block 20 the last one."""
-from test_framework import CorgiTestFramework, assert_equal
+import time
+
+from test_framework import CorgiTestFramework, assert_equal, wait_until
 
 
 class CheckpointForkTest(CorgiTestFramework):
@@ -26,7 +28,11 @@ class CheckpointForkTest(CorgiTestFramework):
         a.generate(5)
         assert_equal(a.getblockcount(), 30)
 
-        # forks mined after a's blocks, so their times are not before the checkpoint's
+        # The forks have to be newer than the checkpoint, or ProcessBlock's older check ("timestamp before last checkpoint")
+        # refuses them before the rule under test is reached. Blocks mined quickly run ahead of the clock (each must be later
+        # than the median of the ones before it), so wait until the clock has passed a's last block.
+        tip_time = a.getblock(a.getbestblockhash())["time"]
+        wait_until(lambda: time.time() > tip_time + 1, timeout=120, what="the clock to pass a's last block")
         deep = c.generate(2)          # heights 11 and 12, on a fork from block 10
         shallow = b.generate(2)       # heights 26 and 27, on a fork from block 25
 
@@ -51,6 +57,7 @@ class CheckpointForkTest(CorgiTestFramework):
         else:
             raise AssertionError("block %s is in the index" % deep[0])
         log = open(a.debug_log, errors="replace").read()
+        assert "timestamp before last checkpoint" not in log, "refused by the older check, not the one under test"
         assert "forked chain older than last checkpoint (height 11, checkpoint 20)" in log
         assert_equal(a.getblockcount(), 30)
 
