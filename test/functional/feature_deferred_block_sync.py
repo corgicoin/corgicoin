@@ -10,11 +10,15 @@ worse than fetching it again.
   2. kill -9 with blocks waiting: the next start keeps what the disk kept, connects it, and fetches the rest, without -reindex;
   3. the block file cut back to where it was last synced (a lost write): the next start forgets the blocks that are gone and
      fetches them again, without -reindex;
-  4. the block file cut in the middle of the waiting blocks: the ones before the cut are kept, the rest fetched again.
+  4. the block file cut in the middle of the waiting blocks: the ones before the cut are kept, the rest fetched again;
+  5. a block of a batch that fails to connect: the blocks before it are connected, it and what is built on it are not, and the
+     node takes the honest chain on from there.
 """
 import os
 import shutil
 
+from mininode import P2PConnection
+from rpc_failed_block import FailedBlockTest, MSG
 from test_framework import CorgiTestFramework, assert_equal, wait_until
 
 BLOCKS = 300
@@ -114,6 +118,42 @@ class DeferredBlockSyncTest(CorgiTestFramework):
         wait_until(lambda: node.getblockcount() == BLOCKS, timeout=90, what="the last blocks (a batch that is not full waits 5 s)")
         assert_equal(node.getbestblockhash(), want)
         assert "blocks synced, connecting up to height" in self.log_text(node)
+
+        self.log("headers-first: the blocks wait while the window moves on past them, and none is asked for twice")
+        node.stop()
+        shutil.rmtree(os.path.join(node.datadir, "regtest"))
+        # a floor that the peer's chain reaches: headers-first fetches blocks for it, and the node is downloading until it has them
+        self.start(node, ["-headersfirst=1", "-minimumchainwork=%064x" % 100, "-blocksyncbatch=100"])
+        self.connect_nodes(1, 0)
+        wait_until(lambda: node.getblockcount() == BLOCKS, timeout=90, what="headers-first to bring the chain")
+        assert_equal(node.getbestblockhash(), want)
+        text = self.log_text(node)
+        assert "blocks synced, connecting up to height" in text
+        assert "already have block" not in text, "a block that was waiting was asked for again"
+
+        self.log("a block of a batch that fails to connect: the ones before it are connected, and the node goes on")
+        K = 50
+        node.stop()
+        shutil.rmtree(os.path.join(node.datadir, "regtest"))
+        self.start(node, NORMAL + ["-blocksyncbatch=%d" % (K + 1)])      # the batch is full with the bad block
+        conn = P2PConnection(node.p2p_port, start_height=BLOCKS)
+        wait_until(lambda: conn.counts.get("verack", 0) >= 1, what="the peer's handshake")
+        for i in range(1, K + 1):
+            conn.send("block", bytes.fromhex(peer.getblock(peer.getblockhash(i), False)))
+        good_tip = peer.getblockhash(K)
+        # a block on block K that is well formed and has its proof of work, but a coinbase that pays too much (only ConnectBlock sees that)
+        bad, bad_hash = FailedBlockTest.block_on(None, peer, bytes.fromhex(good_tip)[::-1], peer.getblock(good_tip)["time"] + 1, 0x77, True)
+        conn.send("block", bytes.fromhex(bad))
+        wait_until(lambda: node.getblockcount() == K, what="the blocks before the bad one to be connected")
+        assert_equal(node.getbestblockhash(), good_tip)
+        assert MSG in self.log_text(node), "the bad block was not connected-and-refused"
+        for i in range(K + 1, BLOCKS + 1):
+            conn.send("block", bytes.fromhex(peer.getblock(peer.getblockhash(i), False)))
+        wait_until(lambda: node.getblockcount() == BLOCKS, timeout=90, what="the honest chain to go on past the bad block")
+        assert_equal(node.getbestblockhash(), want)
+        assert_equal(node.getblockhash(K + 1), peer.getblockhash(K + 1))      # (not the bad block, which is in the index but on no chain)
+        assert node.getblockhash(K + 1) != bad_hash[::-1].hex()
+        assert node.process.poll() is None
 
 
 if __name__ == "__main__":

@@ -32,5 +32,5 @@ read back are kept and connected, once their files are synced, with the next bat
 ## Tests
 
 `test/functional/feature_deferred_block_sync.py`: batching; `kill -9` with blocks waiting; the block file cut back to its last
-synced size (a lost write); the file cut in the middle of the waiting blocks; headers-first. `feature_blockfile_sync.py`: locally
+synced size (a lost write); the file cut in the middle of the waiting blocks; headers-first; a block of a batch that fails to connect. `feature_blockfile_sync.py`: locally
 produced blocks are synced one by one.
