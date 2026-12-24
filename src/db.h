@@ -390,6 +390,7 @@ public:
     bool ReadDiskTx(COutPoint outpoint, CTransaction& tx, CTxIndex& txindex);
     bool ReadDiskTx(COutPoint outpoint, CTransaction& tx);
     bool WriteBlockIndex(const CDiskBlockIndex& blockindex);
+    bool EraseBlockIndex(const uint256& hash);
     bool ReadHashBestChain(uint256& hashBestChain);
     bool WriteHashBestChain(uint256 hashBestChain);
     bool ReadBestInvalidWork(CBigNum& bnBestInvalidWork);
@@ -397,6 +398,8 @@ public:
     bool ReadInvalidatedBlocks(std::vector<uint256>& vHashes);
     bool WriteInvalidatedBlocks(const std::vector<uint256>& vHashes);
     bool LoadBlockIndex();
+    /** Set by LoadBlockIndex: index entries it dropped from memory because their block did not read back; still in the database. */
+    std::vector<uint256> vForgotten;
     /** Calls fn for every record of the transaction index, in key order; stops, and returns false, if fn returns false. */
     bool ForEachTxIndex(const std::function<bool(const uint256&, const CTxIndex&)>& fn);
 private:

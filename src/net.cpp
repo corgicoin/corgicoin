@@ -1941,6 +1941,14 @@ void ThreadMessageHandler2(void* parg)
                 pnode->Release();
         }
 
+        // Blocks of the initial download that wait for their sync are connected when the batch is full or has waited long enough
+        // (also with no peer: the blocks a restart kept are connected this way)
+        {
+            TRY_LOCK(cs_main, lockMain);
+            if (lockMain)
+                FlushPendingBlocksIfDue();
+        }
+
         // Wait and allow messages to bunch up.
         // Reduce vnThreadsRunning so StopNode has permission to exit while
         // we're sleeping, but we must always check fShutdown after doing this.
