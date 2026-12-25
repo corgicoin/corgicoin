@@ -68,14 +68,23 @@ find_library(BERKELEYDB_LIBRARY
         db6
 )
 
-# Try to determine version
-if(BERKELEYDB_INCLUDE_DIR AND EXISTS "${BERKELEYDB_INCLUDE_DIR}/db_cxx.h")
-    file(STRINGS "${BERKELEYDB_INCLUDE_DIR}/db_cxx.h" BERKELEYDB_VERSION_LINE
-        REGEX "^#define[ \t]+DB_VERSION_STRING[ \t]+\".*\"")
+# Try to determine version. The version macros are in db.h; db_cxx.h only includes it and never defines them.
+if(BERKELEYDB_INCLUDE_DIR AND EXISTS "${BERKELEYDB_INCLUDE_DIR}/db.h")
+    file(STRINGS "${BERKELEYDB_INCLUDE_DIR}/db.h" BERKELEYDB_VERSION_MAJOR_LINE
+        REGEX "^#define[ \t]+DB_VERSION_MAJOR[ \t]+[0-9]+")
+    file(STRINGS "${BERKELEYDB_INCLUDE_DIR}/db.h" BERKELEYDB_VERSION_MINOR_LINE
+        REGEX "^#define[ \t]+DB_VERSION_MINOR[ \t]+[0-9]+")
+    file(STRINGS "${BERKELEYDB_INCLUDE_DIR}/db.h" BERKELEYDB_VERSION_PATCH_LINE
+        REGEX "^#define[ \t]+DB_VERSION_PATCH[ \t]+[0-9]+")
 
-    if(BERKELEYDB_VERSION_LINE)
-        string(REGEX REPLACE "^#define[ \t]+DB_VERSION_STRING[ \t]+\"Berkeley DB ([0-9.]+):.*\".*" "\\1"
-            BERKELEYDB_VERSION "${BERKELEYDB_VERSION_LINE}")
+    if(BERKELEYDB_VERSION_MAJOR_LINE AND BERKELEYDB_VERSION_MINOR_LINE AND BERKELEYDB_VERSION_PATCH_LINE)
+        string(REGEX REPLACE "^#define[ \t]+DB_VERSION_MAJOR[ \t]+([0-9]+).*" "\\1"
+            _bdb_major "${BERKELEYDB_VERSION_MAJOR_LINE}")
+        string(REGEX REPLACE "^#define[ \t]+DB_VERSION_MINOR[ \t]+([0-9]+).*" "\\1"
+            _bdb_minor "${BERKELEYDB_VERSION_MINOR_LINE}")
+        string(REGEX REPLACE "^#define[ \t]+DB_VERSION_PATCH[ \t]+([0-9]+).*" "\\1"
+            _bdb_patch "${BERKELEYDB_VERSION_PATCH_LINE}")
+        set(BERKELEYDB_VERSION "${_bdb_major}.${_bdb_minor}.${_bdb_patch}")
     endif()
 endif()
 
