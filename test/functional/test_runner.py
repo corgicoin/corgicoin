@@ -159,6 +159,7 @@ TESTS = [
     "rpc_sendrawtransaction_reason.py",
     "mining_builtin.py",
     "p2p_free_relay_limit.py",
+    "p2p_tx_padding.py",
     "p2p_locator_limit.py",
     "p2p_getheaders_rate.py",
     "rpc_mempool_conflict_multi.py",

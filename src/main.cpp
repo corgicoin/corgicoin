@@ -185,7 +185,9 @@ bool AddOrphanTx(const CDataStream& vMsg)
     if (mapOrphanTransactions.count(hash))
         return false;
 
-    auto pvMsg = std::make_shared<CDataStream>(vMsg);
+    // the transaction as it serializes, not the message it came in: anything that followed it in the message is not kept
+    auto pvMsg = std::make_shared<CDataStream>(SER_NETWORK, vMsg.nVersion);
+    *pvMsg << tx;
 
     // Ignore big transactions, to avoid a
     // send-big-orphans memory exhaustion attack. If a peer has a legitimate
@@ -4483,7 +4485,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (tx.AcceptToMemoryPool(txdb, true, &fMissingInputs))
         {
             SyncWithWallets(tx, nullptr, true);
-            RelayMessage(inv, vMsg);
+            // relayed as the transaction serializes, not as the message came in: padding after a valid transaction was stored in the
+            // relay map and sent to every peer that asked, and by each of them on
+            RelayMessage(inv, tx);
             mapAlreadyAskedFor.erase(inv);
             vWorkQueue.push_back(inv.hash);
             vEraseQueue.push_back(inv.hash);
@@ -4519,7 +4523,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                     {
                         LogPrintf("   accepted orphan tx %s\n", inv.hash.ToString().substr(0,10).c_str());
                         SyncWithWallets(tx, nullptr, true);
-                        RelayMessage(inv, vMsg);
+                        RelayMessage(inv, tx);
                         mapAlreadyAskedFor.erase(inv);
                         vWorkQueue.push_back(inv.hash);
                         vEraseQueue.push_back(inv.hash);
