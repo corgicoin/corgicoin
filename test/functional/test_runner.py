@@ -152,6 +152,7 @@ TESTS = [
     "rpc_config_hardening.py",
     "rpc_slow_request.py",
     "rpc_failed_block.py",
+    "p2p_refused_block_inv.py",
     "feature_checkpoint_fork.py",
     "rpc_getblockhash_walk.py",
     "rpc_mempool_cap.py",
