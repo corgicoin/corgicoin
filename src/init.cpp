@@ -647,7 +647,9 @@ bool AppInit2()
 #if !defined(WIN32) && !defined(QT_GUI)
     if (fDaemon)
     {
-        // Daemonize
+        // Daemonize. (The lock is let go for the fork and taken again by the child below; it was taken first only to refuse a second
+        // node at once, with the message in the terminal.)
+        lock.unlock();
         pid_t pid = fork();
         if (pid < 0)
         {
@@ -663,6 +665,11 @@ bool AppInit2()
         pid_t sid = setsid();
         if (sid < 0)
             fprintf(stderr, "Error: setsid() returned %d errno %d\n", sid, errno);
+
+        // The lock is held by the process that runs on. A record lock (fcntl) belongs to the process that took it, not to the child of a
+        // fork, so the lock taken above went away when the parent exited, and a second node could open the same data directory.
+        if (!lock.try_lock())
+            return InitError(strprintf(_("Cannot obtain a lock on data directory %s.  CorgiCoin is probably already running."), GetDataDir().string().c_str()));
     }
 #endif
 
