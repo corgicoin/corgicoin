@@ -926,17 +926,20 @@ bool ImportPrivateKey(CWallet* pwallet, const string& strSecret, const string& s
     LOCK2(cs_main, pwallet->cs_wallet);
 
     pwallet->MarkDirty();
-    pwallet->SetAddressBookName(keyid, strLabel);
     if (pwallet->HaveKey(keyid)) {
         fAlreadyHad = true;
+        // importing a key again without a label must not wipe the label it already has
+        if (!strLabel.empty() || !pwallet->mapAddressBook.count(keyid))
+            pwallet->SetAddressBookName(keyid, strLabel);
         return true;
     }
     // the key's own date, or 0 (unknown) if none was given: never the day it was imported, which a later backup would take for its birth
     // (the key is written first and its metadata after it: a key that cannot be added leaves no metadata record)
     if (!pwallet->AddKeyWithMetadata(key, CKeyMetadata(nTimestamp > 0 ? nTimestamp : 0))) {
-        strError = "Error adding key to wallet";
+        strError = "Error adding key to wallet";   // and no label is left behind for a key that is not there
         return false;
     }
+    pwallet->SetAddressBookName(keyid, strLabel);
     RescanWallet(pwallet, nTimestamp);
     AutoBackupWallet(*pwallet, "import");
     return true;

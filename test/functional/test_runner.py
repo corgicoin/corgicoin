@@ -194,6 +194,7 @@ TESTS = [
     "wallet_check_startup.py",
     "wallet_backup_encrypted.py",
     "wallet_key_metadata.py",
+    "wallet_import_keeps_label.py",
     "wallet_fundraw.py",
     "wallet_fundraw_multisig.py",
     "wallet_backup_crafted.py",
