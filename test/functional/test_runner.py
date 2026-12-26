@@ -185,6 +185,7 @@ TESTS = [
     "rpc_minimum_chain_work.py",
     "rpc_reorg_postponed.py",
     "feature_maxreorgdepth.py",
+    "feature_reorgdepth_restart.py",
     "feature_reorg_mempool.py",
     "rpc_big_block_locks.py",
     "wallet_rbf.py",
