@@ -90,7 +90,9 @@ bool CCryptoKeyStore::Lock()
 
     {
         LOCK(cs_KeyStore);
-        vMasterKey.clear();
+        // clear() keeps the buffer, and with it the key; swapping with an empty vector frees it, and the
+        // secure allocator cleanses what it frees
+        CKeyingMaterial().swap(vMasterKey);
     }
 
     NotifyStatusChanged(this);
