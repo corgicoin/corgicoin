@@ -3425,8 +3425,11 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 {
     // Check for duplicate
     uint256 hash = pblock->GetHash();
-    if (mapBlockIndex.count(hash))
-        return LogError("ProcessBlock() : already have block %d %s", mapBlockIndex[hash]->nHeight, hash.ToString().substr(0,20).c_str());
+    {
+        std::map<uint256, CBlockIndex*>::iterator miHave = mapBlockIndex.find(hash);
+        if (miHave != mapBlockIndex.end())
+            return LogError("ProcessBlock() : already have block %d %s", miHave->second->nHeight, hash.ToString().substr(0,20).c_str());
+    }
     if (mapOrphanBlocks.count(hash))
         return LogError("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str());
 
@@ -4515,9 +4518,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 // In case we are on a very long side-chain, it is possible that we already have
                 // the last block in an inv bundle sent in response to getblocks. Try to detect
                 // this situation and push another getblocks to continue.
-                std::vector<CInv> vGetData(1,inv);
-                pfrom->PushGetBlocks(mapBlockIndex[inv.hash], uint256(0));
-                LogDebug("force request: %s\n", inv.ToString().c_str());
+                // (find(), not operator[]: AlreadyHave is also true for a block that was refused and is in no index, and operator[] would
+                // put a null entry in the index for it, which the next ProcessBlock of that block reads)
+                std::map<uint256, CBlockIndex*>::iterator miLast = mapBlockIndex.find(inv.hash);
+                if (miLast != mapBlockIndex.end())
+                {
+                    pfrom->PushGetBlocks(miLast->second, uint256(0));
+                    LogDebug("force request: %s\n", inv.ToString().c_str());
+                }
             }
 
             // Track requests for our stuff
