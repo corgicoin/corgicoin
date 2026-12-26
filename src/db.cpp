@@ -593,6 +593,11 @@ bool CTxDB::WriteBlockIndex(const CDiskBlockIndex& blockindex)
     return Write(std::make_pair(string("blockindex"), blockindex.GetBlockHash()), blockindex);
 }
 
+bool CTxDB::EraseBlockIndex(const uint256& hash)
+{
+    return Erase(std::make_pair(string("blockindex"), hash));
+}
+
 bool CTxDB::ReadHashBestChain(uint256& hashBestChain)
 {
     return Read(string("hashBestChain"), hashBestChain);
@@ -721,6 +726,44 @@ bool CTxDB::LoadBlockIndex()
     UpdateFailedChainFlags();
     if (!setInvalidatedBlocks.empty())
         LogPrintf("LoadBlockIndex(): %u block(s) invalidated by the operator\n", (unsigned)setInvalidatedBlocks.size());
+
+    // Blocks above the best chain. The initial download indexes a block before its file is synced (-blocksyncbatch), so after a power cut
+    // an entry may name a block that did not reach the disk: one that does not read back and pass its checks is forgotten, with what was
+    // built on it, and is fetched again. (The best chain itself is never affected: a block is connected only after its file is synced.)
+    {
+        std::vector<CBlockIndex*> vAbove;
+        for (const auto& item : mapBlockIndex)
+            if (item.second->nHeight > nBestHeight)
+                vAbove.push_back(item.second);
+        std::sort(vAbove.begin(), vAbove.end(), [](const CBlockIndex* a, const CBlockIndex* b) { return a->nHeight < b->nHeight; });
+        std::set<const CBlockIndex*> setGone;
+        std::vector<CBlockIndex*> vGone;
+        for (CBlockIndex* pindex : vAbove)
+        {
+            bool fGone = setGone.count(pindex->pprev) != 0;
+            if (!fGone)
+            {
+                CBlock block;
+                fGone = !block.ReadFromDisk(pindex) || !block.CheckBlock();
+            }
+            if (fGone)
+            {
+                setGone.insert(pindex);
+                vGone.push_back(pindex);
+            }
+        }
+        if (!vGone.empty())
+        {
+            // (this database is open read-only: the caller erases the entries from it, vForgotten, with one that is not)
+            for (CBlockIndex* pindex : vGone)
+            {
+                vForgotten.push_back(pindex->GetBlockHash());
+                mapBlockIndex.erase(pindex->GetBlockHash());
+                delete pindex;
+            }
+            LogPrintf("LoadBlockIndex(): %u block(s) above the best chain did not reach the disk and were forgotten; they will be fetched again\n", (unsigned)vGone.size());
+        }
+    }
 
     // Verify blocks in the best chain
     int nCheckLevel = GetArg("-checklevel", 1);

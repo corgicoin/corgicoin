@@ -189,6 +189,25 @@ int GetLwmaForkHeight();
 unsigned int CalculateNextWorkRequiredLWMA(const CBlockIndex* pindexLast);
 int GetNumBlocksOfPeers();
 bool IsInitialBlockDownload();
+/** The block the chain will end on once the blocks that wait for their sync are connected (see CDeferBlockSync): pindexBest when
+ *  none do. A block that extends the chain is built on this one. Needs cs_main. */
+CBlockIndex* BestOrPendingTip();
+/** Make the blocks that were indexed during the initial download durable, and connect them. Needs cs_main. False when that failed. */
+bool FlushPendingBlocks();
+/** Note that the block file has data that was flushed but not synced (FlushPendingBlocks syncs it). Needs cs_main. */
+bool NoteBlockFileUnsynced(unsigned int nFile);
+/** Connect the waiting blocks when a batch has gathered or has waited long enough. Needs cs_main. */
+void FlushPendingBlocksIfDue();
+/** At the start: the blocks above the best chain that the disk kept wait for the next batch. Needs cs_main. */
+void RestorePendingBlocks();
+/** While one of these exists, a block taken in during the initial download (from a peer, or -loadblock) may wait for its sync: the
+ *  block file is flushed but not fsynced, and the block is indexed but not connected, until -blocksyncbatch blocks (500) or a few
+ *  seconds have gathered; then the file is synced once and the blocks are connected. Needs cs_main. */
+struct CDeferBlockSync
+{
+    CDeferBlockSync();
+    ~CDeferBlockSync();
+};
 std::string GetWarnings(std::string strFor);
 bool GetTransaction(const uint256 &hash, CTransaction &tx, uint256 &hashBlock);
 bool GetWalletFile(CWallet* pwallet, std::string &strWalletFileOut);
@@ -1097,7 +1116,7 @@ public:
     }
 
 
-    bool WriteToDisk(unsigned int& nFileRet, unsigned int& nBlockPosRet)
+    bool WriteToDisk(unsigned int& nFileRet, unsigned int& nBlockPosRet, bool fMaySyncLater = false)
     {
         // Open history file to append
         CAutoFile fileout = CAutoFile(AppendBlockFile(nFileRet), SER_DISK, CLIENT_VERSION);
@@ -1121,7 +1140,14 @@ public:
         // (a full disk shows here, not in the writes above, which only fill the stdio buffer)
         if (fflush(fileout) != 0 || ferror(fileout))
             return LogError("CBlock::WriteToDisk() : the block could not be written to blk%04u.dat", nFileRet);
-        if (!FileCommit(fileout))
+        // A block of the initial download may leave the sync to FlushPendingBlocks(), which does it before any of the blocks written
+        // since is connected: the index entry may then reach the disk first, but the next start only keeps it if the block reads back
+        if (fMaySyncLater)
+        {
+            if (!NoteBlockFileUnsynced(nFileRet))
+                return LogError("CBlock::WriteToDisk() : the block file before blk%04u.dat could not be synced to disk", nFileRet);
+        }
+        else if (!FileCommit(fileout))
             return LogError("CBlock::WriteToDisk() : the block file blk%04u.dat could not be synced to disk", nFileRet);
 
         return true;
@@ -1183,7 +1209,7 @@ public:
     void NotifyConnected() const;
     bool ReadFromDisk(const CBlockIndex* pindex, bool fReadTransactions=true, bool fCheckPoW=true);
     bool SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew);
-    bool AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos);
+    bool AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, bool fMayConnectLater = false);
     bool CheckBlock() const;
     bool AcceptBlock();
 
