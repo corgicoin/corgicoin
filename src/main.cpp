@@ -3155,17 +3155,26 @@ void RestorePendingBlocks()
 {
     if (!pindexBest)
         return;
+    // Only blocks that extend the best chain: that is all a batch ever is. A branch that forks below the tip was not left waiting by
+    // a batch, and FlushPendingBlocks() connects without the checks AddToBlockIndex makes on a reorganisation (-maxreorgdepth), so
+    // a deep reorganisation the node refused must not be taken here after a restart.
+    auto ExtendsBest = [](const CBlockIndex* p) {
+        while (p && p->nHeight > nBestHeight)
+            p = p->pprev;
+        return p == pindexBest;
+    };
     CBlockIndex* pindexTip = nullptr;
     for (const auto& item : mapBlockIndex)
     {
         CBlockIndex* p = item.second;
-        if (p->nHeight > nBestHeight && !p->fFailedChain && p->bnChainWork > bnBestChainWork && (!pindexTip || p->bnChainWork > pindexTip->bnChainWork))
+        if (p->nHeight > nBestHeight && !p->fFailedChain && p->bnChainWork > bnBestChainWork &&
+            (!pindexTip || p->bnChainWork > pindexTip->bnChainWork) && ExtendsBest(p))
             pindexTip = p;
     }
     if (!pindexTip)
         return;
     nPending = 0;
-    for (const CBlockIndex* p = pindexTip; p && p != pindexBest && p->nHeight > nBestHeight; p = p->pprev)
+    for (const CBlockIndex* p = pindexTip; p != pindexBest; p = p->pprev)
     {
         setUnsyncedFiles.insert(p->nFile);
         nPending++;
