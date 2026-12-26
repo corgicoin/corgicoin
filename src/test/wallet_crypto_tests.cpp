@@ -66,6 +66,8 @@ public:
         BOOST_REQUIRE(Lock());
     }
 
+    size_t MasterKeyCapacity() const { return vMasterKey.capacity(); }
+
     bool CanSign()
     {
         CKey k;
@@ -107,6 +109,19 @@ BOOST_AUTO_TEST_CASE(unlock_standard_method0_wallet)
     BOOST_CHECK(wallet.Unlock("passphrase"));
     BOOST_CHECK(!wallet.IsLocked());
     BOOST_CHECK(wallet.CanSign());
+}
+
+// Lock() used to clear() the master key, which keeps the buffer (and the key bytes in it) until the vector is
+// reused or destroyed. The buffer must be released, so the secure allocator cleanses it.
+BOOST_AUTO_TEST_CASE(lock_releases_the_master_key_buffer)
+{
+    TestCryptoWallet wallet("passphrase", WALLET_DERIVATION_BYTESTOKEY_SHA512);
+    BOOST_CHECK_EQUAL(wallet.MasterKeyCapacity(), 0u);
+    BOOST_REQUIRE(wallet.Unlock("passphrase"));
+    BOOST_CHECK(wallet.MasterKeyCapacity() > 0);
+    BOOST_REQUIRE(wallet.Lock());
+    BOOST_CHECK(wallet.IsLocked());
+    BOOST_CHECK_EQUAL(wallet.MasterKeyCapacity(), 0u);
 }
 
 BOOST_AUTO_TEST_CASE(unlock_v4_pbkdf2_wallet)

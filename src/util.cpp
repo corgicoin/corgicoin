@@ -1456,6 +1456,10 @@ int64 GetAdjustedTime()
 
 void AddTimeData(const CNetAddr& ip, int64 nTime)
 {
+    // The time is a number a peer chose, as an int64. At the extremes the difference below overflows (signed overflow), and
+    // abs64() of the lowest value is negative, which passed the check on the median against MAX_TIME_OFFSET: with enough such
+    // samples the offset was taken to be that median. Nothing outside a few thousand years either side means anything here.
+    nTime = std::max<int64>(0, std::min<int64>(nTime, int64(1) << 40));
     int64 nOffsetSample = nTime - GetTime();
 
     // Ignore duplicates

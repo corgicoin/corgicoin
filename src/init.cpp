@@ -93,6 +93,12 @@ void Shutdown(void* parg)
         fShutdown = true;
         DeleteRPCCookie();
         nTransactionsUpdated++;
+        {
+            // blocks of the initial download that wait for their sync: made durable and connected, not left to the next start
+            LOCK(cs_main);
+            if (!FlushPendingBlocks())
+                LogPrintf("Shutdown() : the blocks that were waiting could not be connected\n");
+        }
         bitdb.Flush(false);
         StopNode();
         DumpMempool();
@@ -424,6 +430,8 @@ std::string HelpMessage()
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -salvagewallet         " + _("Recover the keys of a damaged wallet.dat into a new file (the old one is kept as a .bak) and rescan") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
+        "  -blocksyncbatch=<n>    " + _("During the initial download, sync the block files and connect the blocks once per this many blocks (default: 500; 1 = every block)") + "\n" +
+        "  -blocksyncseconds=<n>  " + _("... or after this many seconds, if fewer have come (default: 5)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-6, default: 1)") + "\n" +
         "  -checkwallet           " + _("Check the wallet's keys at start-up, as verifywallet does, and warn of problems (default: 0)") + "\n" +
         "  -loadblock=<file>      " + _("Imports blocks from external blk000?.dat file") + "\n" +
@@ -647,7 +655,9 @@ bool AppInit2()
 #if !defined(WIN32) && !defined(QT_GUI)
     if (fDaemon)
     {
-        // Daemonize
+        // Daemonize. (The lock is let go for the fork and taken again by the child below; it was taken first only to refuse a second
+        // node at once, with the message in the terminal.)
+        lock.unlock();
         pid_t pid = fork();
         if (pid < 0)
         {
@@ -663,6 +673,11 @@ bool AppInit2()
         pid_t sid = setsid();
         if (sid < 0)
             fprintf(stderr, "Error: setsid() returned %d errno %d\n", sid, errno);
+
+        // The lock is held by the process that runs on. A record lock (fcntl) belongs to the process that took it, not to the child of a
+        // fork, so the lock taken above went away when the parent exited, and a second node could open the same data directory.
+        if (!lock.try_lock())
+            return InitError(strprintf(_("Cannot obtain a lock on data directory %s.  CorgiCoin is probably already running."), GetDataDir().string().c_str()));
     }
 #endif
 

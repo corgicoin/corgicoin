@@ -1,3 +1,4 @@
+#include <limits>
 #include <vector>
 #include <boost/test/unit_test.hpp>
 #include <boost/foreach.hpp>
@@ -388,6 +389,23 @@ BOOST_AUTO_TEST_CASE(peer_time_offset_is_capped_and_keeps_updating)
     for (int i = 0; i < 260; i++)
         Feed(3 * 3600);
     BOOST_CHECK(abs64(GetTimeOffset()) <= MAX_TIME_OFFSET);
+
+    // and so does a flood of peers whose time makes the sample the lowest int64 there is: abs64 of that is negative, which got
+    // past the cap, and the offset became the median, INT64_MIN. (Our own time is fixed here: the sample is nTime minus it, so the
+    // peers' time is the lowest int64 plus ours.)
+    const int64 nNow = 1700000000;
+    SetMockTime(nNow);
+    for (int64 nPeerTime : {std::numeric_limits<int64>::min() + nNow, std::numeric_limits<int64>::min(), std::numeric_limits<int64>::max()})
+    {
+        for (int i = 0; i < 260; i++)
+        {
+            CNetAddr addr(strprintf("10.99.%d.%d", nPeer / 250, 1 + nPeer % 250));
+            nPeer++;
+            AddTimeData(addr, nPeerTime);
+        }
+        BOOST_CHECK(abs64(GetTimeOffset()) <= MAX_TIME_OFFSET);
+    }
+    SetMockTime(0);
 }
 
 // -logips: public IPv4 addresses are masked, nothing else is touched

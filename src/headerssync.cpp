@@ -685,7 +685,9 @@ void HeadersFirstSendMessages(CNode* pto)
         }
 
     // 3. blocks of the best header chain this peer has, a window ahead of our tip, that nobody is bringing yet
-    if (!pto->pindexBestKnown || pto->pindexBestKnown->fFailedChain || pto->pindexBestKnown->bnChainWork <= pindexBest->bnChainWork)
+    // (blocks that wait for the sync of their file, in the initial download, are held already: the window starts after them)
+    CBlockIndex* pindexTip = BestOrPendingTip();
+    if (!pto->pindexBestKnown || pto->pindexBestKnown->fFailedChain || pto->pindexBestKnown->bnChainWork <= pindexTip->bnChainWork)
         return;
     // 3a. no blocks for a header chain with less work than the floor (-minimumchainwork; on mainnet the work of block 80000). Its headers are kept
     //     and more are asked for as before, nobody is scored for it, but headers-first does not fetch the blocks of a chain that someone made up
@@ -705,7 +707,7 @@ void HeadersFirstSendMessages(CNode* pto)
     if (nPeerHeight >= (int)vHeaderChain.size() || !SameBlock(vHeaderChain[nPeerHeight], pto->pindexBestKnown))
         return;                         // it is on another branch than the one we are following; the old getblocks path serves that
     // where our block chain leaves the header chain
-    CBlockIndex* pindexFork = pindexBest;
+    CBlockIndex* pindexFork = pindexTip;
     while (pindexFork && !(pindexFork->nHeight < (int)vHeaderChain.size() && SameBlock(vHeaderChain[pindexFork->nHeight], pindexFork)))
         pindexFork = pindexFork->pprev;
     if (!pindexFork)

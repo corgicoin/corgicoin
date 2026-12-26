@@ -152,6 +152,7 @@ TESTS = [
     "rpc_config_hardening.py",
     "rpc_slow_request.py",
     "rpc_failed_block.py",
+    "p2p_refused_block_inv.py",
     "feature_checkpoint_fork.py",
     "rpc_getblockhash_walk.py",
     "rpc_mempool_cap.py",
@@ -159,6 +160,7 @@ TESTS = [
     "rpc_sendrawtransaction_reason.py",
     "mining_builtin.py",
     "p2p_free_relay_limit.py",
+    "p2p_tx_padding.py",
     "p2p_locator_limit.py",
     "p2p_getheaders_rate.py",
     "rpc_mempool_conflict_multi.py",
@@ -179,6 +181,7 @@ TESTS = [
     "p2p_alerts_retired.py",
     "feature_bootstrap_export.py",
     "feature_blockfile_sync.py",
+    "feature_deferred_block_sync.py",
     "rpc_minimum_chain_work.py",
     "rpc_reorg_postponed.py",
     "feature_maxreorgdepth.py",
@@ -194,6 +197,7 @@ TESTS = [
     "wallet_check_startup.py",
     "wallet_backup_encrypted.py",
     "wallet_key_metadata.py",
+    "wallet_import_keeps_label.py",
     "wallet_fundraw.py",
     "wallet_fundraw_multisig.py",
     "wallet_backup_crafted.py",
@@ -201,6 +205,7 @@ TESTS = [
     "wallet_phrase_restore_backup.py",
     "feature_cross_binary.py",   # skips itself unless a second build is given (--alt-corgicoind / $CORGICOIND_ALT)
     "feature_mainnet_start.py",
+    "feature_daemon_lock.py",
 ]
 
 

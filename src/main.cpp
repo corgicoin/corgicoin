@@ -185,7 +185,9 @@ bool AddOrphanTx(const CDataStream& vMsg)
     if (mapOrphanTransactions.count(hash))
         return false;
 
-    auto pvMsg = std::make_shared<CDataStream>(vMsg);
+    // the transaction as it serializes, not the message it came in: anything that followed it in the message is not kept
+    auto pvMsg = std::make_shared<CDataStream>(SER_NETWORK, vMsg.nVersion);
+    *pvMsg << tx;
 
     // Ignore big transactions, to avoid a
     // send-big-orphans memory exhaustion attack. If a peer has a legitimate
@@ -1815,26 +1817,35 @@ bool CAuxPow::Check(uint256 hashAuxBlock, int32_t nChainId) const
     return true;
 }
 
-// The scrypt hash of a header, remembered for the last few headers. A block's header is checked more than once on its way in
-// (when it is received, again when it is connected), and scrypt is about half the work of loading the chain. The hash depends
+// The scrypt hash of a header, remembered for the last few thousand headers. A block's header is checked more than once on its way in
+// (when it is received, again when it is connected), and scrypt is about half the work of loading the chain. During the initial
+// download the blocks of a batch (-blocksyncbatch, 500) are connected together, so the memory has to hold a batch. The hash depends
 // on the 80 header bytes only, which GetHash() identifies, so a remembered one cannot be out of date.
 template<typename Header> static uint256 RememberedPoWHash(const Header& header)
 {
+    static const size_t CAPACITY = 4096;
     static CCriticalSection cs;
-    static std::array<std::pair<uint256, uint256>, 16> aRecent;     // header hash, scrypt hash
-    static size_t nNext = 0;
+    static std::map<uint256, uint256> mapRecent;     // header hash -> scrypt hash
+    static std::deque<uint256> vOrder;               // oldest first
 
     const uint256 hashHeader = header.GetHash();
     {
         LOCK(cs);
-        for (const auto& item : aRecent)
-            if (item.first == hashHeader)
-                return item.second;
+        auto it = mapRecent.find(hashHeader);
+        if (it != mapRecent.end())
+            return it->second;
     }
     const uint256 hashPoW = header.GetPoWHash();       // outside the lock: it is the slow part
     LOCK(cs);
-    aRecent[nNext] = { hashHeader, hashPoW };
-    nNext = (nNext + 1) % aRecent.size();
+    if (mapRecent.insert({hashHeader, hashPoW}).second)
+    {
+        vOrder.push_back(hashHeader);
+        while (vOrder.size() > CAPACITY)
+        {
+            mapRecent.erase(vOrder.front());
+            vOrder.pop_front();
+        }
+    }
     return hashPoW;
 }
 
@@ -1881,6 +1892,8 @@ bool IsInitialBlockDownload()
 // The block (on the branch that failed) whose ConnectBlock failed, so that InvalidChainFound can mark that block and not
 // only the tip of the branch. Set by the code that saw it fail; null when the failure was not the block's fault.
 static CBlockIndex* pindexConnectFailed = nullptr;
+// Set while the blocks that waited for their sync are connected (FlushPendingBlocks): they were checked when they came in, a moment ago
+static bool fConnectingPending = false;
 // Set by ConnectBlock when it failed for a reason that may be this node's and not the block's: a database write that failed, or
 // inputs it could not read (missing from the index, a read error, an exhausted lock table). Such a block is not marked failed:
 // a transient error would otherwise make the node give up the honest chain until it restarts.
@@ -2734,7 +2747,7 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
         {
             CBlockIndex *pindex = *it;
             CBlock block;
-            if (!block.ReadFromDisk(pindex))
+            if (!block.ReadFromDisk(pindex, true, !fConnectingPending))      // (PoW: a batch was checked as it came in)
             {
                 LogPrintf("SetBestChain() : ReadFromDisk failed\n");
                 break;
@@ -2891,6 +2904,11 @@ static bool ActivateBestValidChain(string& strError)
 
 bool InvalidateBlock(CBlockIndex* pindex, string& strError)
 {
+    if (!FlushPendingBlocks())          // blocks of the initial download that wait for their sync: the chain is judged as it will be
+    {
+        strError = "the blocks that were waiting for their sync could not be connected (see debug.log)";
+        return false;
+    }
     if (!pindex->pprev)
     {
         strError = "cannot invalidate the genesis block";
@@ -2983,6 +3001,11 @@ bool RecoverInvalidatedTip()
 
 bool ReconsiderBlock(CBlockIndex* pindex, string& strError)
 {
+    if (!FlushPendingBlocks())
+    {
+        strError = "the blocks that were waiting for their sync could not be connected (see debug.log)";
+        return false;
+    }
     // Lift the invalidation from this block and from any invalidated ancestor
     for (CBlockIndex* p = pindex; p; p = p->pprev)
         setInvalidatedBlocks.erase(p->GetBlockHash());
@@ -3019,7 +3042,149 @@ static bool ReorganisationTooDeep(const CBlockIndex* pindexNew)
     return false;
 }
 
-bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos)
+//
+// Blocks of the initial download whose sync waits (-blocksyncbatch)
+//
+// A block taken in during the initial download is written to the block file and indexed at once, but the file is not synced and the
+// block is not connected until a batch has gathered. Then the file is synced, and only then are the blocks connected (the same path as
+// a reorganisation to a longer branch). The order is the point: a connected block has to be durable, since a restart that finds it
+// damaged can only go back past it by disconnecting it, which reads its transactions; a block that is only indexed may be lost with
+// nothing worse than fetching it again, which LoadBlockIndex does for an index entry whose block does not read back.
+static CBlockIndex* pindexPending = nullptr;       // the newest indexed block that is not connected; the chain will end on it
+static unsigned int nPending = 0;                  // how many blocks are waiting
+static int64 nPendingSince = 0;
+static std::set<unsigned int> setUnsyncedFiles;    // block files with data that was flushed and not synced
+static int nDeferDepth = 0;
+
+CDeferBlockSync::CDeferBlockSync() { nDeferDepth++; }
+CDeferBlockSync::~CDeferBlockSync() { nDeferDepth--; }
+
+static unsigned int BlockSyncBatch()
+{
+    return (unsigned int)std::min<int64>(std::max<int64>(1, GetArg("-blocksyncbatch", 500)), 100000);
+}
+
+static int64 PendingMaxSeconds()                   // a batch that is not full is connected after this long
+{
+    return std::min<int64>(std::max<int64>(1, GetArg("-blocksyncseconds", 5)), 86400);
+}
+
+CBlockIndex* BestOrPendingTip()
+{
+    return pindexPending ? pindexPending : (CBlockIndex*)pindexBest;
+}
+
+static bool SyncBlockFiles()
+{
+    bool fOk = true;
+    for (unsigned int nFile : setUnsyncedFiles)
+    {
+        FILE* file = OpenBlockFile(nFile, 0, "ab");
+        if (!file)
+        {
+            LogError("SyncBlockFiles() : blk%04u.dat could not be opened", nFile);
+            fOk = false;
+            continue;
+        }
+        if (!FileCommit(file))
+        {
+            LogError("SyncBlockFiles() : blk%04u.dat could not be synced to disk", nFile);
+            fOk = false;
+        }
+        fclose(file);
+    }
+    if (fOk)
+        setUnsyncedFiles.clear();
+    return fOk;
+}
+
+bool NoteBlockFileUnsynced(unsigned int nFile)
+{
+    // a new block file: the one before it is finished with, and is made durable now
+    if (!setUnsyncedFiles.empty() && !setUnsyncedFiles.count(nFile) && !SyncBlockFiles())
+        return false;
+    setUnsyncedFiles.insert(nFile);
+    return true;
+}
+
+static bool PendingDue()
+{
+    return pindexPending && (nPending >= BlockSyncBatch() || GetTime() - nPendingSince >= PendingMaxSeconds());
+}
+
+static bool FlushPendingBlocks(CTxDB& txdb)
+{
+    // the files first: a block is connected only when it is on the disk
+    if (!SyncBlockFiles())
+        return LogError("FlushPendingBlocks() : the block files could not be synced");
+    if (!pindexPending)
+        return true;
+    CBlockIndex* pindex = pindexPending;
+    const unsigned int nBlocks = nPending;
+    pindexPending = nullptr;
+    nPending = 0;
+    CBlock block;
+    if (!block.ReadFromDisk(pindex))
+        return LogError("FlushPendingBlocks() : block %s could not be read back", pindex->GetBlockHash().ToString().substr(0,20).c_str());
+    if (nBlocks > 1)
+        LogPrintf("FlushPendingBlocks() : %u blocks synced, connecting up to height %d\n", nBlocks, pindex->nHeight);
+    fConnectingPending = true;
+    const bool fOk = block.SetBestChain(txdb, pindex);
+    fConnectingPending = false;
+    return fOk;
+}
+
+bool FlushPendingBlocks()
+{
+    if (!pindexPending && setUnsyncedFiles.empty())
+        return true;
+    CTxDB txdb;
+    return FlushPendingBlocks(txdb);
+}
+
+// Called often (with cs_main): a batch that has waited long enough is connected, so that a download that has gone quiet does not
+// leave blocks unconnected
+void FlushPendingBlocksIfDue()
+{
+    if (PendingDue())
+        FlushPendingBlocks();
+}
+
+// At the start: blocks above the best chain that read back (the disk kept them) are connected with the next batch, once synced
+void RestorePendingBlocks()
+{
+    if (!pindexBest)
+        return;
+    // Only blocks that extend the best chain: that is all a batch ever is. A branch that forks below the tip was not left waiting by
+    // a batch, and FlushPendingBlocks() connects without the checks AddToBlockIndex makes on a reorganisation (-maxreorgdepth), so
+    // a deep reorganisation the node refused must not be taken here after a restart.
+    auto ExtendsBest = [](const CBlockIndex* p) {
+        while (p && p->nHeight > nBestHeight)
+            p = p->pprev;
+        return p == pindexBest;
+    };
+    CBlockIndex* pindexTip = nullptr;
+    for (const auto& item : mapBlockIndex)
+    {
+        CBlockIndex* p = item.second;
+        if (p->nHeight > nBestHeight && !p->fFailedChain && p->bnChainWork > bnBestChainWork &&
+            (!pindexTip || p->bnChainWork > pindexTip->bnChainWork) && ExtendsBest(p))
+            pindexTip = p;
+    }
+    if (!pindexTip)
+        return;
+    nPending = 0;
+    for (const CBlockIndex* p = pindexTip; p != pindexBest; p = p->pprev)
+    {
+        setUnsyncedFiles.insert(p->nFile);
+        nPending++;
+    }
+    pindexPending = pindexTip;
+    nPendingSince = GetTime();
+    LogPrintf("LoadBlockIndex() : %u block(s) above the best chain were kept, to be connected once their files are synced\n", nPending);
+}
+
+bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos, bool fMayConnectLater)
 {
     // Check for duplicate
     uint256 hash = GetHash();
@@ -3073,9 +3238,26 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos)
         return FailBlockIndex("TxnCommit failed");
 
     // New best (never on a chain the operator invalidated)
-    if (pindexNew->bnChainWork > bnBestChainWork && !pindexNew->fFailedChain && !ReorganisationTooDeep(pindexNew))
-        if (!SetBestChain(txdb, pindexNew))
+    if (fMayConnectLater && !pindexNew->fFailedChain && pindexNew->pprev && pindexNew->pprev == BestOrPendingTip() &&
+        pindexNew->bnChainWork > (pindexPending ? pindexPending->bnChainWork : bnBestChainWork))
+    {
+        // the next block of the chain: indexed now, connected (and its file synced) with the rest of the batch
+        if (!pindexPending)
+            nPendingSince = GetTime();
+        pindexPending = pindexNew;
+        nPending++;
+        if (PendingDue() && !FlushPendingBlocks(txdb))
             return false;
+    }
+    else
+    {
+        // anything else is judged against the tip, so what is waiting is connected first
+        if ((pindexPending || !setUnsyncedFiles.empty()) && !FlushPendingBlocks(txdb))
+            return false;
+        if (pindexNew->bnChainWork > bnBestChainWork && !pindexNew->fFailedChain && !ReorganisationTooDeep(pindexNew))
+            if (!SetBestChain(txdb, pindexNew))
+                return false;
+    }
 
     txdb.Close();
 
@@ -3224,9 +3406,12 @@ bool CBlock::AcceptBlock()
         return LogError("AcceptBlock() : out of disk space");
     unsigned int nFile = -1;
     unsigned int nBlockPos = 0;
-    if (!WriteToDisk(nFile, nBlockPos))
+    // Initial download: the next block of the chain may wait for its sync (see CDeferBlockSync)
+    const bool fMayWait = nDeferDepth > 0 && BlockSyncBatch() > 1 && pindexPrev == BestOrPendingTip() && !pindexPrev->fFailedChain &&
+                          IsInitialBlockDownload();
+    if (!WriteToDisk(nFile, nBlockPos, fMayWait))
         return LogError("AcceptBlock() : WriteToDisk failed");
-    if (!AddToBlockIndex(nFile, nBlockPos))
+    if (!AddToBlockIndex(nFile, nBlockPos, fMayWait))
         return LogError("AcceptBlock() : AddToBlockIndex failed");
 
     // Relay inventory, but don't relay old inventory during initial block download
@@ -3251,8 +3436,11 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 {
     // Check for duplicate
     uint256 hash = pblock->GetHash();
-    if (mapBlockIndex.count(hash))
-        return LogError("ProcessBlock() : already have block %d %s", mapBlockIndex[hash]->nHeight, hash.ToString().substr(0,20).c_str());
+    {
+        std::map<uint256, CBlockIndex*>::iterator miHave = mapBlockIndex.find(hash);
+        if (miHave != mapBlockIndex.end())
+            return LogError("ProcessBlock() : already have block %d %s", miHave->second->nHeight, hash.ToString().substr(0,20).c_str());
+    }
     if (mapOrphanBlocks.count(hash))
         return LogError("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str());
 
@@ -3267,7 +3455,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     }
 
     CBlockIndex* pcheckpoint = Checkpoints::GetLastCheckpoint(mapBlockIndex);
-    if (pcheckpoint && pblock->hashPrevBlock != hashBestChain)
+    if (pcheckpoint && pblock->hashPrevBlock != (pindexPending ? pindexPending->GetBlockHash() : hashBestChain))
     {
         // Extra checks to prevent "fill up memory by spamming with bogus blocks"
         int64 deltaTime = pblock->GetBlockTime() - pcheckpoint->nTime;
@@ -3430,6 +3618,19 @@ bool LoadBlockIndex(bool fAllowNew)
     if (!txdb.LoadBlockIndex())
         return false;
     txdb.Close();
+    if (!txdb.vForgotten.empty())
+    {
+        CTxDB txdbWrite;
+        bool fOk = txdbWrite.TxnBegin();
+        for (const uint256& hash : txdb.vForgotten)
+            fOk = fOk && txdbWrite.EraseBlockIndex(hash);
+        if (!fOk || !txdbWrite.TxnCommit())
+        {
+            txdbWrite.TxnAbort();
+            return LogError("LoadBlockIndex() : the entries of blocks that did not reach the disk could not be erased");
+        }
+    }
+    RestorePendingBlocks();
 
     //
     // Init with genesis block
@@ -3647,6 +3848,7 @@ bool LoadExternalBlockFile(FILE* fileIn)
     int nLoaded = 0;
     {
         LOCK(cs_main);
+        CDeferBlockSync defer;      // the blocks of an import wait for the sync of their file, in batches
         try {
             CAutoFile blkdat(fileIn, SER_DISK, CLIENT_VERSION);
             unsigned int nPos = 0;
@@ -3695,6 +3897,11 @@ bool LoadExternalBlockFile(FILE* fileIn)
             LogPrintf("%s() : Deserialize or I/O error caught during load\n",
                    __PRETTY_FUNCTION__);
         }
+    }
+    {
+        LOCK(cs_main);
+        if (!FlushPendingBlocks())
+            LogPrintf("%s() : the last blocks of the file could not be connected\n", __PRETTY_FUNCTION__);
     }
     LogPrintf("Loaded %i blocks from external file\n", nLoaded);
     return nLoaded > 0;
@@ -4322,9 +4529,14 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 // In case we are on a very long side-chain, it is possible that we already have
                 // the last block in an inv bundle sent in response to getblocks. Try to detect
                 // this situation and push another getblocks to continue.
-                std::vector<CInv> vGetData(1,inv);
-                pfrom->PushGetBlocks(mapBlockIndex[inv.hash], uint256(0));
-                LogDebug("force request: %s\n", inv.ToString().c_str());
+                // (find(), not operator[]: AlreadyHave is also true for a block that was refused and is in no index, and operator[] would
+                // put a null entry in the index for it, which the next ProcessBlock of that block reads)
+                std::map<uint256, CBlockIndex*>::iterator miLast = mapBlockIndex.find(inv.hash);
+                if (miLast != mapBlockIndex.end())
+                {
+                    pfrom->PushGetBlocks(miLast->second, uint256(0));
+                    LogDebug("force request: %s\n", inv.ToString().c_str());
+                }
             }
 
             // Track requests for our stuff
@@ -4483,7 +4695,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (tx.AcceptToMemoryPool(txdb, true, &fMissingInputs))
         {
             SyncWithWallets(tx, nullptr, true);
-            RelayMessage(inv, vMsg);
+            // relayed as the transaction serializes, not as the message came in: padding after a valid transaction was stored in the
+            // relay map and sent to every peer that asked, and by each of them on
+            RelayMessage(inv, tx);
             mapAlreadyAskedFor.erase(inv);
             vWorkQueue.push_back(inv.hash);
             vEraseQueue.push_back(inv.hash);
@@ -4519,7 +4733,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                     {
                         LogPrintf("   accepted orphan tx %s\n", inv.hash.ToString().substr(0,10).c_str());
                         SyncWithWallets(tx, nullptr, true);
-                        RelayMessage(inv, vMsg);
+                        RelayMessage(inv, tx);
                         mapAlreadyAskedFor.erase(inv);
                         vWorkQueue.push_back(inv.hash);
                         vEraseQueue.push_back(inv.hash);
@@ -4568,7 +4782,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         CInv inv(static_cast<int>(MsgType::Block), block.GetHash());
         pfrom->AddInventoryKnown(inv);
 
-        const bool fProcessed = ProcessBlock(pfrom, &block);
+        bool fProcessed;
+        {
+            CDeferBlockSync defer;      // during the initial download the block may wait for the sync of its file
+            fProcessed = ProcessBlock(pfrom, &block);
+        }
         HeadersFirstBlockArrived(pfrom, inv.hash);      // after validation: a bad copy must not cancel another peer's request for the good one
         if (fProcessed)
             mapAlreadyAskedFor.erase(inv);
