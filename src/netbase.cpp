@@ -233,6 +233,26 @@ static bool RecvExactly(SOCKET hSocket, char* pch, size_t nLen)
     return true;
 }
 
+// How long a reply from a SOCKS5 proxy may take. The connection to the proxy is in blocking mode here, and a proxy that accepts it and
+// then says nothing would hold the caller for ever (for "addnode <node> onetry" that is the RPC server: no call is answered until
+// it goes). The first reply is only an acknowledgement; the second waits for the proxy to reach the peer (a Tor circuit takes a while).
+static void SetSocksTimeout(SOCKET hSocket, int nMilliseconds)
+{
+#ifdef WIN32
+    DWORD nTimeout = static_cast<DWORD>(nMilliseconds);
+    setsockopt(hSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&nTimeout), sizeof(nTimeout));
+    setsockopt(hSocket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&nTimeout), sizeof(nTimeout));
+#else
+    struct timeval tv;
+    tv.tv_sec = nMilliseconds / 1000;
+    tv.tv_usec = (nMilliseconds % 1000) * 1000;
+    setsockopt(hSocket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(hSocket, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+static const int SOCKS5_GREETING_TIMEOUT = 10000;
+static const int SOCKS5_CONNECT_TIMEOUT = 20000;
+
 bool static Socks5(string strDest, int port, SOCKET& hSocket)
 {
     LogPrintf("SOCKS5 connecting %s\n", strDest.c_str());
@@ -241,6 +261,7 @@ bool static Socks5(string strDest, int port, SOCKET& hSocket)
         closesocket(hSocket);
         return LogError("Hostname too long");
     }
+    SetSocksTimeout(hSocket, SOCKS5_GREETING_TIMEOUT);
     char pszSocks5Init[] = "\5\1\0";
     char *pszSocks5 = pszSocks5Init;
     ssize_t nSize = sizeof(pszSocks5Init) - 1;
@@ -274,6 +295,7 @@ bool static Socks5(string strDest, int port, SOCKET& hSocket)
         closesocket(hSocket);
         return LogError("Error sending to proxy");
     }
+    SetSocksTimeout(hSocket, SOCKS5_CONNECT_TIMEOUT);
     char pchRet2[4];
     if (recv(hSocket, pchRet2, 4, 0) != 4)
     {
@@ -335,6 +357,7 @@ bool static Socks5(string strDest, int port, SOCKET& hSocket)
         closesocket(hSocket);
         return LogError("Error reading from proxy");
     }
+    SetSocksTimeout(hSocket, 0);        // the socket goes on to the caller as it was
     LogPrintf("SOCKS5 connected %s\n", strDest.c_str());
     return true;
 }

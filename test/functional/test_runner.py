@@ -74,6 +74,7 @@ TESTS = [
     "p2p_maxconnections.py",
     "p2p_resource_limits.py",
     "p2p_socks5_hostile.py",
+    "p2p_socks5_stalled.py",
     "p2p_message_fuzz.py",
     "p2p_local_address.py",
     "p2p_log_injection.py",
