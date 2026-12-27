@@ -3740,6 +3740,9 @@ Value sethdseed(const Array& params, bool fHelp)
             "what they received (this can take a long time on a long chain), and carries on after the last address that was\n"
             "used. Pass false to skip that; run sethdseed with the same phrase again to do it later (-rescan alone only\n"
             "finds the keys already in the key pool).\n"
+            "A wallet that has a seed already loses it: gethdseed shows the new phrase only, and the addresses made from the\n"
+            "old one stay in the wallet but cannot be restored from the new phrase. The result then names the old seed in\n"
+            "replaced_hdseedid, and with -walletbackupdir a copy of the wallet as it was is written first.\n"
             "An encrypted wallet has to be unlocked."
             + HelpRequiringPassphrase());
 
@@ -3755,12 +3758,21 @@ Value sethdseed(const Array& params, bool fHelp)
 
     // A phrase that was given is a restore: look for what the chain holds for its keys, and carry on after the last used one.
     // (A fresh phrase has nothing on the chain.)
+    // A phrase other than the wallet's own takes the place of its seed: keep a copy of the wallet as it is first (the old phrase
+    // is shown nowhere after this, and is in that copy), and say in the result which seed went.
+    const bool fReplaces = pwalletMain->IsHDEnabled() && !pwalletMain->IsLocked() && pwalletMain->GetHDMnemonic() != bip39::NormaliseMnemonic(mnemonic);
+    const CKeyID idReplaced = pwalletMain->GetHDSeedId();
+    if (fReplaces)
+        AutoBackupWallet(*pwalletMain, "replaced");
+
     std::string strError;
     int nUsed = 0;
     if (!pwalletMain->UseHDSeed(mnemonic, params.size() >= 1 && fRescan, nUsed, strError))
         throw JSONRPCError(-4, strError);
 
     Object r;
+    if (fReplaces)
+        r.emplace_back("replaced_hdseedid", idReplaced.GetHex());
     if (params.size() >= 1 && fRescan)
         r.emplace_back("keys_in_use", nUsed);      // keys up to and including the last one the chain shows paid
     r.emplace_back("mnemonic", bip39::NormaliseMnemonic(mnemonic)); // the phrase as stored, not as typed
