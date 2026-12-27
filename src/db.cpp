@@ -1045,15 +1045,28 @@ static bool WriteChecksummedFile(const std::filesystem::path& path, const char* 
     if (!fileout)
         return LogError("Write %s : open failed", name);
 
-    // Write and commit header, data
+    // Write and commit header, data. A file that did not reach the disk (a full one, a failing one) must not take the place of
+    // the good one: it used to be renamed over it all the same, and the node then started with an empty address book.
+    bool fWritten = true;
     try {
         fileout << ss;
     }
     catch (std::exception &e) {
-        return LogError("Write %s : I/O error", name);
+        fWritten = false;
     }
-    FileCommit(fileout);
-    fileout.fclose();
+    if (fWritten)
+        fWritten = FileCommit(fileout);
+    FILE* fileClose = fileout.release();
+    if (fileClose != nullptr && fclose(fileClose) != 0)
+        fWritten = false;
+    if (fRegTest && GetBoolArg("-testfailaddrdbwrite", false))      // as a full disk would
+        fWritten = false;
+    if (!fWritten)
+    {
+        std::error_code ec;
+        std::filesystem::remove(pathTmp, ec);
+        return LogError("Write %s : I/O error, the file was left as it was", name);
+    }
 
     // replace existing file, if any, with the new temp file
     if (!RenameOver(pathTmp, path))

@@ -101,6 +101,7 @@ TESTS = [
     "rpc_createauxblock_cache.py",
     "feature_auxpow.py",
     "feature_index_write_failure.py",
+    "feature_addrdb_write_failure.py",
     "rpc_mempool_verify.py",
     "rpc_gettxout.py",
     "feature_disk_integrity.py",
