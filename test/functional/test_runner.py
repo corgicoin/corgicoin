@@ -65,6 +65,7 @@ TESTS = [
     "wallet_upgrade_fixtures.py",
     "feature_block_sync.py",
     "feature_loadblock_missing.py",
+    "feature_loadblock_damaged_record.py",
     "p2p_network_rpcs.py",
     "p2p_ping_timeout.py",
     "p2p_getheaders_auxpow.py",
