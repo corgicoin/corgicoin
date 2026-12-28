@@ -6,10 +6,18 @@ readable by everybody on the machine (what is in it was private already). Not fo
 """
 import os
 import subprocess
+import sys
 import tempfile
 import time
 
 from test_framework import CorgiTestFramework, RPCProxy, RPC_PASS, RPC_USER, assert_equal, free_port, wait_until
+
+
+def DEFAULT_DATADIR(home):
+    """Where the node puts its data directory when none is given (GetDefaultDataDir)."""
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "Application Support", "CorgiCoin")
+    return os.path.join(home, ".corgicoin")
 
 
 class DatadirModeTest(CorgiTestFramework):
@@ -19,6 +27,9 @@ class DatadirModeTest(CorgiTestFramework):
         if os.name == "nt":
             self.skip_test("file modes are not used on Windows")
         home = tempfile.mkdtemp(prefix="corgi_home_", dir=self.tmpdir)
+        if sys.platform == "darwin":
+            # the node makes "Library/Application Support" one level deep, so Library has to be there, as it is in a real home
+            os.mkdir(os.path.join(home, "Library"))
         rpc_port = free_port()
         args = [os.path.abspath(self.options.corgicoind), "-regtest", "-server", "-listen=0", "-upnp=0", "-dnsseed=0",
                 "-printtoconsole=0", "-rpcuser=" + RPC_USER, "-rpcpassword=" + RPC_PASS,
@@ -35,7 +46,7 @@ class DatadirModeTest(CorgiTestFramework):
                 except Exception:
                     return False
             wait_until(up, timeout=60, what="the node to start")
-            datadir = os.path.join(home, ".corgicoin")
+            datadir = DEFAULT_DATADIR(home)
             assert os.path.isdir(datadir), os.listdir(home)
             assert_equal(oct(os.stat(datadir).st_mode & 0o777), oct(0o700))
             assert_equal(oct(os.stat(os.path.join(datadir, "regtest")).st_mode & 0o777), oct(0o700))
