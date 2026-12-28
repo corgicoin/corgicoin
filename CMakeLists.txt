@@ -689,6 +689,7 @@ if(BUILD_TESTS)
     set(TEST_SOURCES
         src/test/test_bitcoin.cpp
         src/test/Checkpoints_tests.cpp
+        src/test/csvformula_tests.cpp
         src/test/DoS_tests.cpp
         src/test/base32_tests.cpp
         src/test/base58_tests.cpp
