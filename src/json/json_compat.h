@@ -28,6 +28,11 @@ using Json = nlohmann::ordered_json;
 // not guaranteed to be, and no RPC takes more than a few levels.
 static constexpr int MAX_JSON_DEPTH = 64;
 
+// Most keys one object may have. An ordered object looks a key up one by one as it takes it, so the time to parse one grows
+// with the square of its size (20,000 keys took 1 s, 80,000 took 27 s, from a 1 MB request). No RPC takes anything near this
+// many: a transaction cannot hold more than a few thousand outputs.
+static constexpr size_t MAX_JSON_KEYS = 10000;
+
 enum Value_type {
     obj_type, array_type, str_type, bool_type, int_type, real_type, null_type
 };
@@ -204,8 +209,13 @@ inline bool parse_limited(Input&& in, Value& value) {
                 keys.emplace_back();
             else if (event == Json::parse_event_t::object_end)
                 keys.pop_back();
-            else if (event == Json::parse_event_t::key && !keys.back().insert(parsed.template get<std::string>()).second)
-                throw std::runtime_error("duplicate key in JSON object");
+            else if (event == Json::parse_event_t::key)
+            {
+                if (keys.back().size() >= MAX_JSON_KEYS)
+                    throw std::runtime_error("too many keys in a JSON object");
+                if (!keys.back().insert(parsed.template get<std::string>()).second)
+                    throw std::runtime_error("duplicate key in JSON object");
+            }
             return true;
         };
         value.data = Json::parse(in, cb);
