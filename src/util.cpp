@@ -1284,7 +1284,15 @@ const std::filesystem::path &GetDataDir(bool fNetSpecific)
     else if (fNetSpecific && GetBoolArg("-testnet", false))
         path /= "testnet3";
 
-    fs::create_directory(path);
+    // A directory made here is the owner's alone. The umask is set later (in AppInit2), and until then the default one made
+    // the data directory readable by everybody on the machine (0755 under a umask of 022); what is in it was private already.
+    std::error_code ecDir;
+    if (fs::create_directory(path))
+    {
+#ifndef WIN32
+        fs::permissions(path, fs::perms::owner_all, ecDir);
+#endif
+    }
 
     cachedPath[fNetSpecific]=true;
     return path;
