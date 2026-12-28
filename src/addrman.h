@@ -424,6 +424,9 @@ public:
     // Return the number of (unique) addresses in all tables.
     int size()
     {
+        // (read by the thread that opens connections while the message thread adds addresses: a data race without the lock,
+        // which the thread sanitizer reports now that a node with no address of its own stores the ones it is sent)
+        LOCK(cs);
         return vRandom.size();
     }
 
