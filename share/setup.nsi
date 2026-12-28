@@ -101,7 +101,7 @@ Section -post SEC0001
     WriteRegStr HKCR "corgicoin" "URL Protocol" ""
     WriteRegStr HKCR "corgicoin" "" "URL:CorgiCoin"
     WriteRegStr HKCR "corgicoin\DefaultIcon" "" $INSTDIR\corgicoin-qt.exe
-    WriteRegStr HKCR "corgicoin\shell\open\command" "" '"$INSTDIR\corgicoin-qt.exe" "$$1"'
+    WriteRegStr HKCR "corgicoin\shell\open\command" "" '"$INSTDIR\corgicoin-qt.exe" "%1"'
 SectionEnd
 
 # Macro for selecting uninstaller sections
