@@ -124,6 +124,7 @@ TESTS = [
     "rpc_http_protocol.py",
     "wallet_listtransactions_paging.py",
     "rpc_estimatefee.py",
+    "rpc_amount_decimals.py",
     "rpc_testmempoolaccept.py",
     "rpc_prioritisetransaction.py",
     "rpc_mempool_policy.py",

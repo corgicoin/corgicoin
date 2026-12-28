@@ -432,8 +432,13 @@ int64 AmountFromValue(const Value& value)
     double dAmount = value.get_real();
     if (dAmount <= 0.0 || dAmount > 500000000.0)
         throw JSONRPCError(-3, "Invalid amount");
-    int64 nAmount = roundint64(dAmount * COIN);
-    if (!MoneyRange(nAmount))
+    const double dSatoshis = dAmount * COIN;
+    const int64 nAmount = roundint64(dSatoshis);
+    // An amount with more than 8 decimal places is not one that can be paid. It was rounded without a word (and one under half a
+    // satoshi became 0). The margin is for the error of a double, which grows with the size of the amount.
+    if (std::fabs(dSatoshis - static_cast<double>(nAmount)) > std::max(0.01, dSatoshis * 1e-15))
+        throw JSONRPCError(-3, "Invalid amount: more than 8 decimal places");
+    if (nAmount <= 0 || !MoneyRange(nAmount))
         throw JSONRPCError(-3, "Invalid amount");
     return nAmount;
 }
