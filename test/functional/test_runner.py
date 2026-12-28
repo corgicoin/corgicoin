@@ -60,6 +60,7 @@ TESTS = [
     "wallet_encrypt_slack.py",
     "wallet_rescan_damaged.py",
     "wallet_rewrite_safety.py",
+    "wallet_rewrite_orig_zeroed.py",
     "wallet_relock_during_topup.py",
     "wallet_unlock_timeout.py",
     "wallet_upgrade_fixtures.py",
