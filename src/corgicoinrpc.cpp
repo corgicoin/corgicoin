@@ -36,6 +36,7 @@
 #include <set>
 #include <sstream>
 #include <chrono>
+#include <functional>
 #include <cerrno>
 #include <fcntl.h>
 #ifndef WIN32
@@ -348,6 +349,8 @@ void ThreadRPCServer3(void* parg);
 // Connections that exist from the moment they are accepted until their handler thread has destroyed them. A connection's
 // socket is registered with the io_context of ThreadRPCServer2, which must not be destroyed before the last of them is.
 static std::atomic<int> nRPCConnectionsOpen(0);
+
+static void RPCAbortStalledConnections();
 
 Object JSONRPCError(int code, const string& message)
 {
@@ -4558,6 +4561,17 @@ bool ClientAllowed(const boost::asio::ip::address& address)
 //
 // IOStream device that speaks SSL but can also speak non-SSL
 //
+// A time in milliseconds that the thread reading a connection sets and the one looking for stalled connections reads. (The stream keeps a
+// copy of its device, so it has to be copyable: the copy is made before either thread uses it.)
+struct AtomicMillis {
+    std::atomic<int64> n{0};
+    AtomicMillis() {}
+    AtomicMillis(const AtomicMillis& o) : n(o.n.load()) {}
+    AtomicMillis& operator=(const AtomicMillis& o) { n.store(o.n.load()); return *this; }
+    int64 get() const { return n.load(); }
+    void set(int64 v) { n.store(v); }
+};
+
 template <typename Protocol>
 class SSLIOStreamDevice : public iostreams::device<iostreams::bidirectional> {
 public:
@@ -4575,23 +4589,44 @@ public:
     }
     // Give up on a read that gets nothing for this long (0: wait for ever). SO_RCVTIMEO does not do it: asio turns a
     // synchronous read that would block into poll() with no time limit, so the wait is made here, before the read.
-    void set_timeout(int nSecondsIn) { nTimeoutSeconds = nSecondsIn; }
+    void set_timeout(int nSecondsIn) { nTimeoutSeconds.set(nSecondsIn); }
     // A request has this long, from its first byte to its last, in all: three times the no-progress timeout. Without it a
     // client sending one byte every few seconds was never idle for long enough to be cut off, and kept a connection slot.
-    void begin_request() { nRequestDeadline = 0; }
+    void begin_request() { nRequestDeadline.set(0); }
+
+    // With TLS the wait cannot be cut short by the poll() below (decrypted bytes may be waiting inside the TLS layer, and so may
+    // a whole record that is not decrypted yet), so a read of that kind is timed from outside: a thread that finds connections
+    // blocked for too long shuts them down (RPCAbortStalledConnections). That covers a client that connects and says nothing
+    // (the handshake waits for it as a read does), one that stops half way through a record, and one that sends a byte at a time.
+    bool stalled(int64 nNow) const
+    {
+        const int64 nSince = nBlockedSince.get();
+        const int64 nSeconds = nTimeoutSeconds.get();
+        if (nSince == 0 || nSeconds <= 0)
+            return false;
+        const int64 nRequest = nRequestDeadline.get();
+        return nNow - nSince > nSeconds * 1000 || (nRequest != 0 && nNow > nRequest);
+    }
 
     std::streamsize read(char* s, std::streamsize n)
     {
+        // (cleared on every way out, an exception included)
+        struct Blocked {
+            AtomicMillis& since;
+            Blocked(AtomicMillis& sinceIn, bool fOn) : since(sinceIn) { if (fOn) since.set(GetTimeMillis()); }
+            ~Blocked() { since.set(0); }
+        } blocked(nBlockedSince, fUseSSL);
         handshake(ssl::stream_base::server); // HTTPS servers read first
-        if (nTimeoutSeconds > 0 && !fUseSSL)
+        const int nTimeout = static_cast<int>(nTimeoutSeconds.get());
+        if (nTimeout > 0 && !fUseSSL)
         {
             // (With TLS the decrypted bytes may already be waiting inside the TLS layer, where poll() cannot see them.)
             // The wait is cut into short slices that look at fShutdown: on Windows, shutdown() from another thread
             // (RPCAbortConnections) does not wake a select() on the socket, so an idle keep-alive client held the node
             // for the whole timeout at exit.
-            int64 nDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 1000;
-            if (nRequestDeadline != 0)
-                nDeadline = std::min(nDeadline, nRequestDeadline);
+            int64 nDeadline = GetTimeMillis() + (int64)nTimeout * 1000;
+            if (nRequestDeadline.get() != 0)
+                nDeadline = std::min(nDeadline, nRequestDeadline.get());
             int nReady = 0;
             while (nReady == 0)
             {
@@ -4616,8 +4651,8 @@ public:
             }
         }
         const std::streamsize nRead = fUseSSL ? stream.read_some(asio::buffer(s, n)) : stream.next_layer().read_some(asio::buffer(s, n));
-        if (nRead > 0 && nRequestDeadline == 0 && nTimeoutSeconds > 0)
-            nRequestDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 3000;
+        if (nRead > 0 && nRequestDeadline.get() == 0 && nTimeout > 0)
+            nRequestDeadline.set(GetTimeMillis() + (int64)nTimeout * 3000);
         return nRead;
     }
     std::streamsize write(const char* s, std::streamsize n)
@@ -4648,8 +4683,9 @@ public:
 private:
     bool fNeedHandshake;
     bool fUseSSL;
-    int nTimeoutSeconds = 0;
-    int64 nRequestDeadline = 0;   // 0: no request has started
+    AtomicMillis nTimeoutSeconds;
+    AtomicMillis nRequestDeadline;   // 0: no request has started
+    AtomicMillis nBlockedSince;      // TLS only: when the read now waiting began; 0 when none is
     asio::ssl::stream<typename Protocol::socket>& stream;
 };
 
@@ -4687,6 +4723,8 @@ public:
     virtual void begin_request() = 0;
     /** Make a read blocked on this connection in another thread return. Safe to call from any thread. */
     virtual void abort() = 0;
+    /** A read that has waited longer than the timeout allows (see SSLIOStreamDevice::stalled). Safe to call from any thread. */
+    virtual bool stalled(int64 nNow) = 0;
 };
 
 template <typename Protocol>
@@ -4727,6 +4765,11 @@ public:
     virtual void begin_request() override
     {
         _stream->begin_request();
+    }
+
+    virtual bool stalled(int64 nNow) override
+    {
+        return _stream->stalled(nNow);
     }
 
     virtual void abort() override
@@ -5160,10 +5203,26 @@ void ThreadRPCServer2(void* parg)
         return;
     }
 
+    // Once a second, with TLS, connections whose read has waited too long are shut down (see SSLIOStreamDevice::stalled)
+    asio::steady_timer reaper(io_service);
+    std::function<void(const boost::system::error_code&)> reap = [&](const boost::system::error_code& ec) {
+        if (ec || fShutdown)
+            return;
+        RPCAbortStalledConnections();
+        reaper.expires_after(std::chrono::seconds(1));
+        reaper.async_wait(reap);
+    };
+    if (fUseSSL)
+    {
+        reaper.expires_after(std::chrono::seconds(1));
+        reaper.async_wait(reap);
+    }
+
     vnThreadsRunning[static_cast<int>(ThreadId::RpcListener)]--;
     while (!fShutdown)
         io_service.run_one();
     vnThreadsRunning[static_cast<int>(ThreadId::RpcListener)]++;
+    reaper.cancel();
     StopRequests();
 
     // io_service goes out of scope when this returns, and every open connection has a socket registered with it. A handler
@@ -5310,6 +5369,15 @@ void RPCAbortConnections()
     LOCK(cs_rpcConnections);
     for (AcceptedConnection* conn : setRPCConnections)
         conn->abort();
+}
+
+static void RPCAbortStalledConnections()
+{
+    const int64 nNow = GetTimeMillis();
+    LOCK(cs_rpcConnections);
+    for (AcceptedConnection* conn : setRPCConnections)
+        if (conn->stalled(nNow))
+            conn->abort();
 }
 
 static void ForgetRPCConnection(AcceptedConnection* conn)

@@ -128,6 +128,7 @@ TESTS = [
     "rpc_prioritisetransaction.py",
     "rpc_mempool_policy.py",
     "rpc_rpcauth.py",
+    "rpc_ssl_idle_timeout.py",
     "p2p_anchors.py",
     "p2p_addr_limits.py",
     "p2p_addr_ipv4_reachable.py",
