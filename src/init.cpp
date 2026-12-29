@@ -784,6 +784,11 @@ bool AppInit2()
         SetReachable(NET_TOR);
     }
 
+    // IPv4 can be reached unless -onlynet left it out. Until a routable address of our own was learnt it was not marked so, and
+    // a node without one (behind a NAT, with no -externalip) threw away every address its peers sent.
+    if (!IsLimited(NET_IPV4))
+        SetReachable(NET_IPV4);
+
     // see Step 2: parameter interactions for more information about these
     fNoListen = !GetBoolArg("-listen", true);
     fDiscover = GetBoolArg("-discover", true);

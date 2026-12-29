@@ -3879,17 +3879,27 @@ bool LoadExternalBlockFile(FILE* fileIn)
                 if (nPos == static_cast<unsigned int>(-1))
                     break;
                 fseek(blkdat, nPos, SEEK_SET);
-                unsigned int nSize;
-                blkdat >> nSize;
-                if (nSize > 0 && nSize <= MAX_BLOCK_SIZE)
-                {
-                    CBlock block;
-                    blkdat >> block;
-                    if (ProcessBlock(nullptr,&block))
+                try {
+                    unsigned int nSize;
+                    blkdat >> nSize;
+                    if (nSize > 0 && nSize <= MAX_BLOCK_SIZE)
                     {
-                        nLoaded++;
-                        nPos += 4 + nSize;
+                        CBlock block;
+                        blkdat >> block;
+                        if (ProcessBlock(nullptr,&block))
+                        {
+                            nLoaded++;
+                            nPos += 4 + nSize;
+                        }
                     }
+                }
+                catch (const std::exception&) {
+                    // One record that cannot be read does not end the import: the search for the next one goes on from here.
+                    // (The end of the file does end it: nothing is left to find.)
+                    if (feof(blkdat))
+                        break;
+                    LogPrintf("%s() : a damaged record at offset %u was skipped\n", __PRETTY_FUNCTION__, nPos);
+                    blkdat.clear();
                 }
             }
         }

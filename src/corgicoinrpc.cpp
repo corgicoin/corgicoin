@@ -36,6 +36,7 @@
 #include <set>
 #include <sstream>
 #include <chrono>
+#include <functional>
 #include <cerrno>
 #include <fcntl.h>
 #ifndef WIN32
@@ -349,6 +350,8 @@ void ThreadRPCServer3(void* parg);
 // socket is registered with the io_context of ThreadRPCServer2, which must not be destroyed before the last of them is.
 static std::atomic<int> nRPCConnectionsOpen(0);
 
+static void RPCAbortStalledConnections();
+
 Object JSONRPCError(int code, const string& message)
 {
     Object error;
@@ -429,8 +432,13 @@ int64 AmountFromValue(const Value& value)
     double dAmount = value.get_real();
     if (dAmount <= 0.0 || dAmount > 500000000.0)
         throw JSONRPCError(-3, "Invalid amount");
-    int64 nAmount = roundint64(dAmount * COIN);
-    if (!MoneyRange(nAmount))
+    const double dSatoshis = dAmount * COIN;
+    const int64 nAmount = roundint64(dSatoshis);
+    // An amount with more than 8 decimal places is not one that can be paid. It was rounded without a word (and one under half a
+    // satoshi became 0). The margin is for the error of a double, which grows with the size of the amount.
+    if (std::fabs(dSatoshis - static_cast<double>(nAmount)) > std::max(0.01, dSatoshis * 1e-15))
+        throw JSONRPCError(-3, "Invalid amount: more than 8 decimal places");
+    if (nAmount <= 0 || !MoneyRange(nAmount))
         throw JSONRPCError(-3, "Invalid amount");
     return nAmount;
 }
@@ -3740,6 +3748,9 @@ Value sethdseed(const Array& params, bool fHelp)
             "what they received (this can take a long time on a long chain), and carries on after the last address that was\n"
             "used. Pass false to skip that; run sethdseed with the same phrase again to do it later (-rescan alone only\n"
             "finds the keys already in the key pool).\n"
+            "A wallet that has a seed already loses it: gethdseed shows the new phrase only, and the addresses made from the\n"
+            "old one stay in the wallet but cannot be restored from the new phrase. The result then names the old seed in\n"
+            "replaced_hdseedid, and with -walletbackupdir a copy of the wallet as it was is written first.\n"
             "An encrypted wallet has to be unlocked."
             + HelpRequiringPassphrase());
 
@@ -3755,12 +3766,21 @@ Value sethdseed(const Array& params, bool fHelp)
 
     // A phrase that was given is a restore: look for what the chain holds for its keys, and carry on after the last used one.
     // (A fresh phrase has nothing on the chain.)
+    // A phrase other than the wallet's own takes the place of its seed: keep a copy of the wallet as it is first (the old phrase
+    // is shown nowhere after this, and is in that copy), and say in the result which seed went.
+    const bool fReplaces = pwalletMain->IsHDEnabled() && !pwalletMain->IsLocked() && pwalletMain->GetHDMnemonic() != bip39::NormaliseMnemonic(mnemonic);
+    const CKeyID idReplaced = pwalletMain->GetHDSeedId();
+    if (fReplaces)
+        AutoBackupWallet(*pwalletMain, "replaced");
+
     std::string strError;
     int nUsed = 0;
     if (!pwalletMain->UseHDSeed(mnemonic, params.size() >= 1 && fRescan, nUsed, strError))
         throw JSONRPCError(-4, strError);
 
     Object r;
+    if (fReplaces)
+        r.emplace_back("replaced_hdseedid", idReplaced.GetHex());
     if (params.size() >= 1 && fRescan)
         r.emplace_back("keys_in_use", nUsed);      // keys up to and including the last one the chain shows paid
     r.emplace_back("mnemonic", bip39::NormaliseMnemonic(mnemonic)); // the phrase as stored, not as typed
@@ -4546,6 +4566,17 @@ bool ClientAllowed(const boost::asio::ip::address& address)
 //
 // IOStream device that speaks SSL but can also speak non-SSL
 //
+// A time in milliseconds that the thread reading a connection sets and the one looking for stalled connections reads. (The stream keeps a
+// copy of its device, so it has to be copyable: the copy is made before either thread uses it.)
+struct AtomicMillis {
+    std::atomic<int64> n{0};
+    AtomicMillis() {}
+    AtomicMillis(const AtomicMillis& o) : n(o.n.load()) {}
+    AtomicMillis& operator=(const AtomicMillis& o) { n.store(o.n.load()); return *this; }
+    int64 get() const { return n.load(); }
+    void set(int64 v) { n.store(v); }
+};
+
 template <typename Protocol>
 class SSLIOStreamDevice : public iostreams::device<iostreams::bidirectional> {
 public:
@@ -4563,23 +4594,44 @@ public:
     }
     // Give up on a read that gets nothing for this long (0: wait for ever). SO_RCVTIMEO does not do it: asio turns a
     // synchronous read that would block into poll() with no time limit, so the wait is made here, before the read.
-    void set_timeout(int nSecondsIn) { nTimeoutSeconds = nSecondsIn; }
+    void set_timeout(int nSecondsIn) { nTimeoutSeconds.set(nSecondsIn); }
     // A request has this long, from its first byte to its last, in all: three times the no-progress timeout. Without it a
     // client sending one byte every few seconds was never idle for long enough to be cut off, and kept a connection slot.
-    void begin_request() { nRequestDeadline = 0; }
+    void begin_request() { nRequestDeadline.set(0); }
+
+    // With TLS the wait cannot be cut short by the poll() below (decrypted bytes may be waiting inside the TLS layer, and so may
+    // a whole record that is not decrypted yet), so a read of that kind is timed from outside: a thread that finds connections
+    // blocked for too long shuts them down (RPCAbortStalledConnections). That covers a client that connects and says nothing
+    // (the handshake waits for it as a read does), one that stops half way through a record, and one that sends a byte at a time.
+    bool stalled(int64 nNow) const
+    {
+        const int64 nSince = nBlockedSince.get();
+        const int64 nSeconds = nTimeoutSeconds.get();
+        if (nSince == 0 || nSeconds <= 0)
+            return false;
+        const int64 nRequest = nRequestDeadline.get();
+        return nNow - nSince > nSeconds * 1000 || (nRequest != 0 && nNow > nRequest);
+    }
 
     std::streamsize read(char* s, std::streamsize n)
     {
+        // (cleared on every way out, an exception included)
+        struct Blocked {
+            AtomicMillis& since;
+            Blocked(AtomicMillis& sinceIn, bool fOn) : since(sinceIn) { if (fOn) since.set(GetTimeMillis()); }
+            ~Blocked() { since.set(0); }
+        } blocked(nBlockedSince, fUseSSL);
         handshake(ssl::stream_base::server); // HTTPS servers read first
-        if (nTimeoutSeconds > 0 && !fUseSSL)
+        const int nTimeout = static_cast<int>(nTimeoutSeconds.get());
+        if (nTimeout > 0 && !fUseSSL)
         {
             // (With TLS the decrypted bytes may already be waiting inside the TLS layer, where poll() cannot see them.)
             // The wait is cut into short slices that look at fShutdown: on Windows, shutdown() from another thread
             // (RPCAbortConnections) does not wake a select() on the socket, so an idle keep-alive client held the node
             // for the whole timeout at exit.
-            int64 nDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 1000;
-            if (nRequestDeadline != 0)
-                nDeadline = std::min(nDeadline, nRequestDeadline);
+            int64 nDeadline = GetTimeMillis() + (int64)nTimeout * 1000;
+            if (nRequestDeadline.get() != 0)
+                nDeadline = std::min(nDeadline, nRequestDeadline.get());
             int nReady = 0;
             while (nReady == 0)
             {
@@ -4604,8 +4656,8 @@ public:
             }
         }
         const std::streamsize nRead = fUseSSL ? stream.read_some(asio::buffer(s, n)) : stream.next_layer().read_some(asio::buffer(s, n));
-        if (nRead > 0 && nRequestDeadline == 0 && nTimeoutSeconds > 0)
-            nRequestDeadline = GetTimeMillis() + (int64)nTimeoutSeconds * 3000;
+        if (nRead > 0 && nRequestDeadline.get() == 0 && nTimeout > 0)
+            nRequestDeadline.set(GetTimeMillis() + (int64)nTimeout * 3000);
         return nRead;
     }
     std::streamsize write(const char* s, std::streamsize n)
@@ -4636,8 +4688,9 @@ public:
 private:
     bool fNeedHandshake;
     bool fUseSSL;
-    int nTimeoutSeconds = 0;
-    int64 nRequestDeadline = 0;   // 0: no request has started
+    AtomicMillis nTimeoutSeconds;
+    AtomicMillis nRequestDeadline;   // 0: no request has started
+    AtomicMillis nBlockedSince;      // TLS only: when the read now waiting began; 0 when none is
     asio::ssl::stream<typename Protocol::socket>& stream;
 };
 
@@ -4675,6 +4728,8 @@ public:
     virtual void begin_request() = 0;
     /** Make a read blocked on this connection in another thread return. Safe to call from any thread. */
     virtual void abort() = 0;
+    /** A read that has waited longer than the timeout allows (see SSLIOStreamDevice::stalled). Safe to call from any thread. */
+    virtual bool stalled(int64 nNow) = 0;
 };
 
 template <typename Protocol>
@@ -4715,6 +4770,11 @@ public:
     virtual void begin_request() override
     {
         _stream->begin_request();
+    }
+
+    virtual bool stalled(int64 nNow) override
+    {
+        return _stream->stalled(nNow);
     }
 
     virtual void abort() override
@@ -5148,10 +5208,26 @@ void ThreadRPCServer2(void* parg)
         return;
     }
 
+    // Once a second, with TLS, connections whose read has waited too long are shut down (see SSLIOStreamDevice::stalled)
+    asio::steady_timer reaper(io_service);
+    std::function<void(const boost::system::error_code&)> reap = [&](const boost::system::error_code& ec) {
+        if (ec || fShutdown)
+            return;
+        RPCAbortStalledConnections();
+        reaper.expires_after(std::chrono::seconds(1));
+        reaper.async_wait(reap);
+    };
+    if (fUseSSL)
+    {
+        reaper.expires_after(std::chrono::seconds(1));
+        reaper.async_wait(reap);
+    }
+
     vnThreadsRunning[static_cast<int>(ThreadId::RpcListener)]--;
     while (!fShutdown)
         io_service.run_one();
     vnThreadsRunning[static_cast<int>(ThreadId::RpcListener)]++;
+    reaper.cancel();
     StopRequests();
 
     // io_service goes out of scope when this returns, and every open connection has a socket registered with it. A handler
@@ -5298,6 +5374,15 @@ void RPCAbortConnections()
     LOCK(cs_rpcConnections);
     for (AcceptedConnection* conn : setRPCConnections)
         conn->abort();
+}
+
+static void RPCAbortStalledConnections()
+{
+    const int64 nNow = GetTimeMillis();
+    LOCK(cs_rpcConnections);
+    for (AcceptedConnection* conn : setRPCConnections)
+        if (conn->stalled(nNow))
+            conn->abort();
 }
 
 static void ForgetRPCConnection(AcceptedConnection* conn)

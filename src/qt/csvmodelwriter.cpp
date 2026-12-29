@@ -1,5 +1,7 @@
 #include "csvmodelwriter.h"
 
+#include "../csvformula.h"
+
 #include <QAbstractItemModel>
 #include <QFile>
 #include <QTextStream>
@@ -27,7 +29,8 @@ void CSVModelWriter::addColumn(const QString &title, int column, int role)
 
 static void writeValue(QTextStream &f, const QString &value)
 {
-    QString escaped = value;
+    // a cell a spreadsheet would run as a formula is made text first (csvformula.h)
+    QString escaped = QString::fromStdString(CsvCellText(value.toStdString()));
     escaped.replace('"', "\"\"");
     f << "\"" << escaped << "\"";
 }
