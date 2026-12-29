@@ -800,7 +800,10 @@ bool CNetAddr::IsValid() const
 
 bool CNetAddr::IsRoutable() const
 {
-    return IsValid() && !(IsRFC1918() || IsRFC3927() || IsRFC4862() || (IsRFC4193() && !IsTor() && !IsI2P()) || IsRFC4843() || IsLocal());
+    // A multicast address (224.0.0.0/4, ff00::/8) and the reserved 240.0.0.0/4 never name a peer: kept in the address book they
+    // were dialled like any other, and passed on to others.
+    return IsValid() && !(IsRFC1918() || IsRFC3927() || IsRFC4862() || (IsRFC4193() && !IsTor() && !IsI2P()) || IsRFC4843() || IsLocal()
+                          || IsMulticast() || (IsIPv4() && (GetByte(3) & 0xF0) == 0xF0));
 }
 
 enum Network CNetAddr::GetNetwork() const
