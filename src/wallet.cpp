@@ -2578,14 +2578,24 @@ void CWallet::ReserveKeyFromKeyPool(int64& nIndex, CKeyPool& keypool)
 
         CWalletDB walletdb(strWalletFile);
 
-        nIndex = *(setKeyPool.begin());
-        setKeyPool.erase(setKeyPool.begin());
-        if (!walletdb.ReadPool(nIndex, keypool))
-            throw runtime_error("ReserveKeyFromKeyPool() : read failed");
-        if (!HaveKey(keypool.vchPubKey.GetID()))
-            throw runtime_error("ReserveKeyFromKeyPool() : unknown key in key pool");
-        assert(keypool.vchPubKey.IsValid());
-        LogPrintf("keypool reserve %" PRI64d "\n", nIndex);
+        // A pool entry that cannot be read, or that names a key this wallet does not have (the file was edited, restored from
+        // somewhere else, or damaged) is of no use to anyone: it is removed and the next one is taken. Throwing made
+        // getnewaddress and every send with change fail, once for each such entry, and left the entry in the file to do it
+        // again at the next start.
+        while (!setKeyPool.empty())
+        {
+            nIndex = *(setKeyPool.begin());
+            setKeyPool.erase(setKeyPool.begin());
+            if (walletdb.ReadPool(nIndex, keypool) && keypool.vchPubKey.IsValid() && HaveKey(keypool.vchPubKey.GetID()))
+            {
+                LogPrintf("keypool reserve %" PRI64d "\n", nIndex);
+                return;
+            }
+            LogPrintf("keypool entry %" PRI64d " is not a key of this wallet: removed\n", nIndex);
+            walletdb.ErasePool(nIndex);
+        }
+        nIndex = -1;
+        keypool.vchPubKey = CPubKey();
     }
 }
 
@@ -2704,12 +2714,12 @@ void CWallet::GetAllReserveKeys(set<CKeyID>& setAddress)
     for (const int64& id : setKeyPool)
     {
         CKeyPool keypool;
-        if (!walletdb.ReadPool(id, keypool))
-            throw runtime_error("GetAllReserveKeyHashes() : read failed");
-        assert(keypool.vchPubKey.IsValid());
+        // an entry that is not one of this wallet's keys is not listed (ReserveKeyFromKeyPool removes it when it comes to it)
+        if (!walletdb.ReadPool(id, keypool) || !keypool.vchPubKey.IsValid())
+            continue;
         CKeyID keyID = keypool.vchPubKey.GetID();
         if (!HaveKey(keyID))
-            throw runtime_error("GetAllReserveKeyHashes() : unknown key in key pool");
+            continue;
         setAddress.insert(keyID);
     }
 }

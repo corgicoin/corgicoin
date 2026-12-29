@@ -58,6 +58,7 @@ TESTS = [
     "wallet_sqlite.py",
     "wallet_sqlite_migrate_crash.py",
     "wallet_salvage.py",
+    "wallet_bad_pool_record.py",
     "wallet_encrypt_slack.py",
     "wallet_rescan_damaged.py",
     "wallet_rewrite_safety.py",
