@@ -210,6 +210,7 @@ TESTS = [
     "wallet_fundraw.py",
     "wallet_fundraw_multisig.py",
     "wallet_backup_crafted.py",
+    "wallet_backup_user_tmp.py",
     "wallet_downgrade_compat.py",
     "wallet_phrase_restore_backup.py",
     "feature_cross_binary.py",   # skips itself unless a second build is given (--alt-corgicoind / $CORGICOIND_ALT)

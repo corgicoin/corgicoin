@@ -2,8 +2,8 @@
 """Smaller RPC hardening: hex arguments are checked, backupwallet's temporary file is private and is not followed through a link.
 
   hex       burncoin, decodeburn, getwork and getworkex refuse an argument that is not a hex string (it was parsed as far as it went before);
-  backup    a leftover <backup>.tmp that is a symlink to another file is replaced by a new file, not written through: the file it pointed
-            to is unchanged; the backup is readable by its owner alone (POSIX); the same for a SQLite wallet (a build with SQLite), whose backup
+  backup    a <backup>.tmp that is a symlink to another file is left as it is, and not written through: the file it pointed
+            to is unchanged, and the backup is made under another name; the backup is readable by its owner alone (POSIX); the same for a SQLite wallet (a build with SQLite), whose backup
             also never leaves a -journal or -wal beside it;
   export    exportblocks to a name that is a dangling symlink is refused, as a name that exists is.
 """
@@ -46,7 +46,9 @@ class HexBackupSafetyTest(CorgiTestFramework):
         with open(victim) as f:
             assert_equal(f.read(), "keep me")
         assert os.path.getsize(dest) > 1000
-        assert not os.path.lexists(dest + ".tmp")
+        # the file is the user's: the backup is made under a name of its own and does not remove it (it used to)
+        assert os.path.islink(dest + ".tmp"), "the user's <backup>.tmp was removed"
+        assert_equal(sorted(f for f in os.listdir(self.tmpdir) if f.startswith("backup.dat")), ["backup.dat", "backup.dat.tmp"])
 
         self.log("the backup can be read by its owner alone")
         mode = os.stat(dest).st_mode & 0o777
@@ -67,8 +69,8 @@ class HexBackupSafetyTest(CorgiTestFramework):
             with open(victim2) as f:
                 assert_equal(f.read(), "keep me too")
             assert os.path.getsize(dest2) > 1000
-            for suffix in (".tmp", ".tmp-journal", ".tmp-wal", "-journal", "-wal"):
-                assert not os.path.lexists(dest2 + suffix), suffix
+            assert os.path.islink(dest2 + ".tmp"), "the user's <backup>.tmp was removed"
+            assert_equal(sorted(f for f in os.listdir(self.tmpdir) if f.startswith("backup.sqlite")), ["backup.sqlite", "backup.sqlite.tmp"])
             mode = os.stat(dest2).st_mode & 0o777
             assert mode == 0o600, oct(mode)
             with open(dest2, "rb") as f:
@@ -76,7 +78,7 @@ class HexBackupSafetyTest(CorgiTestFramework):
             self.log("a second backup over the first replaces it")
             node.getnewaddress()
             node.backupwallet(dest2)
-            assert not os.path.lexists(dest2 + ".tmp")
+            assert os.path.islink(dest2 + ".tmp"), "the user's <backup>.tmp was removed"
             node.stop()
             node.start(extra_args=["-wallet=wallet.sqlite"])
         else:
