@@ -797,6 +797,9 @@ public:
     void CancelSubscribe(unsigned int nChannel);
     void CloseSocketDisconnect();
     void Cleanup();
+    // Gives back what a node queued while it was connected (see the definition). Called on a node that has left vNodes.
+    // True once done; false when no thread is finished with it yet or one of its locks was busy: try again later.
+    bool FreeBuffers();
 
 
     // Denial-of-service detection/prevention
