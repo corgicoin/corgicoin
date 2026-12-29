@@ -89,6 +89,11 @@ bool CCrypter::SetKeyFromPassphrase(const SecureString& strKeyData, const std::v
     if (nDerivationMethod != WALLET_DERIVATION_BYTESTOKEY_SHA512 && nDerivationMethod != WALLET_DERIVATION_PBKDF2_SHA512_V4 &&
         nDerivationMethod != WALLET_DERIVATION_SCRYPT)
         return false;
+    if (nDerivationMethod != WALLET_DERIVATION_SCRYPT && nRounds > WALLET_ROUNDS_MAX)
+    {
+        LogPrintf("Refusing to derive a wallet key with %u rounds (the most is %u): this wallet file was not made by this program\n", nRounds, WALLET_ROUNDS_MAX);
+        return false;
+    }
 
     // Try to keep the keydata out of swap (and be a bit over-careful to keep the IV that we don't even use out of swap)
     // Note that this does nothing about suspend-to-disk (which will put all our key data on disk)

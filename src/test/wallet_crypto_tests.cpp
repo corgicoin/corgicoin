@@ -141,6 +141,28 @@ BOOST_AUTO_TEST_CASE(unlock_rejects_unknown_stored_method)
     BOOST_CHECK(wallet.IsLocked());
 }
 
+// A wallet file says how many rounds to derive its key with. 4 billion rounds of SHA-512 is hours of work, done while the
+// node holds the lock every RPC call needs, so a file that asks for more than WALLET_ROUNDS_MAX is refused at once.
+// (Without the limit these calls do not return in any reasonable time.)
+BOOST_AUTO_TEST_CASE(a_wallet_cannot_ask_for_billions_of_rounds)
+{
+    CCrypter crypter;
+    BOOST_CHECK(!crypter.SetKeyFromPassphrase("x", Salt(), 0xFFFFFFFFu, WALLET_DERIVATION_BYTESTOKEY_SHA512));
+    BOOST_CHECK(!crypter.SetKeyFromPassphrase("x", Salt(), 0xFFFFFFFFu, WALLET_DERIVATION_PBKDF2_SHA512_V4));
+    BOOST_CHECK(!crypter.SetKeyFromPassphrase("x", Salt(), WALLET_ROUNDS_MAX + 1, WALLET_DERIVATION_BYTESTOKEY_SHA512));
+    BOOST_CHECK(!crypter.SetKeyFromPassphrase("x", Salt(), WALLET_ROUNDS_MAX + 1, WALLET_DERIVATION_PBKDF2_SHA512_V4));
+
+    TestCryptoWallet wallet("passphrase", WALLET_DERIVATION_BYTESTOKEY_SHA512);
+    wallet.mapMasterKeys[1].nDeriveIterations = 0xFFFFFFFFu;
+    BOOST_CHECK(!wallet.Unlock("passphrase"));
+    BOOST_CHECK(wallet.IsLocked());
+    BOOST_CHECK(!wallet.ChangeWalletPassphrase("passphrase", "other"));
+
+    // What a wallet really has is far below the limit and is not affected
+    wallet.mapMasterKeys[1].nDeriveIterations = 1000;
+    BOOST_CHECK(wallet.Unlock("passphrase"));
+}
+
 // What a v4.5-v4.7 HD wallet looked like after encryptwallet: plaintext "key" records (which load first) next to
 // encrypted ones. Loading used to fail with "LoadCryptedKey failed"; now the plaintext keys are recognised while
 // locked and encrypted on unlock.
