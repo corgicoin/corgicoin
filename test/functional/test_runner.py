@@ -135,6 +135,7 @@ TESTS = [
     "p2p_addr_ipv4_reachable.py",
     "rpc_argument_fuzz.py",
     "rpc_json_key_limit.py",
+    "rpc_rawtx_txid_length.py",
     "rpc_rpcwhitelist.py",
     "rpc_standard_signatures.py",
     "rpc_invalidateblock.py",
