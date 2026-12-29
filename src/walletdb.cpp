@@ -167,7 +167,14 @@ int CWalletDB::LoadWallet(CWallet* pwallet)
                 wtx.BindWallet(pwallet);
 
                 if (wtx.GetHash() != hash)
-                    LogPrintf("Error in wallet.dat, hash mismatch\n");
+                {
+                    // Kept under the wrong key it would be found by nothing that spends or confirms it, and still counted in
+                    // the balance. It is not loaded; a rescan (-rescan) finds the transaction again if it is in the chain.
+                    LogPrintf("Error in wallet.dat, hash mismatch: the transaction stored as %s is %s, it is not loaded (start with -rescan to find it again)\n",
+                              hash.ToString().c_str(), wtx.GetHash().ToString().c_str());
+                    pwallet->mapWallet.erase(hash);
+                    continue;
+                }
 
                 // Undo serialize changes in 31600
                 if (31404 <= wtx.fTimeReceivedIsTxTime && wtx.fTimeReceivedIsTxTime <= 31703)
