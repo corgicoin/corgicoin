@@ -13,7 +13,29 @@ permissions:
   contents: read
 
 jobs:
+  # A pushed tag starts a release that signs and publishes binaries, so check the tag before anything is built: it must
+  # look like a version (v4.15.0.0, v4.16.0), and the commit it points at must be on master. A tag put on some other
+  # branch or a fork-only commit would otherwise be built and published under the project's name.
+  check-tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Tag is a version on master
+        run: |
+          set -eu
+          if ! printf '%s' "${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            echo "::error::tag '${GITHUB_REF_NAME}' is not a version (v<major>.<minor>.<patch>[.<build>])"; exit 1
+          fi
+          git fetch --no-tags origin master
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" FETCH_HEAD; then
+            echo "::error::${GITHUB_SHA} is not on master: a release is built from a commit that master contains"; exit 1
+          fi
+
   build-linux:
+    needs: check-tag
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -51,6 +73,7 @@ jobs:
           path: build/corgicoind
 
   build-linux-ubuntu2604:
+    needs: check-tag
     # the same daemon, built on Ubuntu 26.04 (Boost 1.90, OpenSSL 3.5): the 24.04 build links Boost 1.83 and Berkeley DB 5.3,
     # which 26.04 doesn't install by default. In a container, so it doesn't wait on a GitHub 26.04 runner.
     runs-on: ubuntu-24.04
@@ -94,6 +117,7 @@ jobs:
           path: build/corgicoind
 
   build-macos:
+    needs: check-tag
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -142,6 +166,7 @@ jobs:
           path: dist/
 
   build-macos-qt:
+    needs: check-tag
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -190,6 +215,7 @@ jobs:
           path: corgicoin-qt-*-macos-arm64.zip
 
   build-windows:
+    needs: check-tag
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -301,6 +327,7 @@ jobs:
           path: build-win/corgicoind.exe
 
   build-windows-qt:
+    needs: check-tag
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
