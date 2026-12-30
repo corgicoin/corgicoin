@@ -29,6 +29,14 @@ class DisconnectedBuffersTest(CorgiTestFramework):
         node = self.nodes[0]
         if not os.path.exists("/proc/%d/status" % node.process.pid):
             self.skip_test("needs /proc")
+        # A sanitizer keeps what is freed in a quarantine (AddressSanitizer: 256 MB by default) and maps shadow memory for what is
+        # used: the size of the process says nothing about what the node still holds
+        with open("/proc/%d/maps" % node.process.pid) as f:
+            maps = f.read().lower()
+        with open("/proc/%d/exe" % node.process.pid, "rb") as f:
+            exe = f.read()
+        if "asan" in maps or "tsan" in maps or b"__asan_init" in exe or b"__tsan_init" in exe:
+            self.skip_test("the node is a sanitizer build, whose memory use is not what the node holds")
         node.generate(3)
         start = rss_mb(node.process.pid)
         for i in range(40):
