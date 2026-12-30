@@ -154,6 +154,7 @@ TESTS = [
     "rpc_http_refused_body.py",
     "rpc_http_limits.py",
     "rpc_batch_limit.py",
+    "rpc_hash_arguments.py",
     "rpc_shutdown_keepalive.py",
     "feature_shutdown_exit.py",
     "rpc_cookie_auth.py",

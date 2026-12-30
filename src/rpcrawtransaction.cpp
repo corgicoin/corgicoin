@@ -116,8 +116,13 @@ Value getrawtransaction(const Array& params, bool fHelp)
             "If verbose is non-zero, returns an Object\n"
             "with information about <txid>.");
 
+    // SetHex stops at the first character that is not hex, and drops digits beyond 64 from the left: a string that is not a
+    // transaction id would be read as some other id
+    const std::string strTxid = params[0].get_str();
+    if (!IsHex(strTxid) || strTxid.size() != 64)
+        throw JSONRPCError(-8, "txid must be 64 hex characters");
     uint256 hash;
-    hash.SetHex(params[0].get_str());
+    hash.SetHex(strTxid);
 
     bool fVerbose = false;
     if (params.size() > 1)
