@@ -1362,7 +1362,13 @@ bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, vector<vector<unsi
                     unsigned char m = vSolutionsRet.front()[0];
                     unsigned char n = vSolutionsRet.back()[0];
                     if (m < 1 || n < 1 || m > n || vSolutionsRet.size()-2 != n)
+                    {
+                        // not a multisig script after all: say so in every output, so that a caller that does not look at the
+                        // return value does not go on with a half-filled TX_MULTISIG
+                        vSolutionsRet.clear();
+                        typeRet = TX_NONSTANDARD;
                         return false;
+                    }
                 }
                 return true;
             }
