@@ -231,6 +231,38 @@ void CDBEnv::CloseDb(const string& strFile)
     }
 }
 
+// After a rewrite the original (<file>.rewrite-orig) is deleted, but deleting only unlinks it: its blocks keep what the
+// file held, and after encryption that is the unencrypted keys. Overwrite everything after the first page with zeros and
+// flush it before the delete. The first page is the one Berkeley DB reads to remove the file, and holds no keys.
+// Only called once the new file is in place and has been flushed, so a failure here costs nothing.
+static bool ZeroFileAfterFirstPage(const std::filesystem::path& path)
+{
+    std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.string().c_str(), "r+b"), fclose);
+    if (!f)
+        return false;
+    unsigned char head[24];
+    u_int32_t nPageSize = 0;
+    if (fread(head, 1, sizeof(head), f.get()) != sizeof(head))
+        return false;
+    memcpy(&nPageSize, head + 20, 4);   // DBMETA: lsn(8) pgno(4) magic(4) version(4) pagesize(4)
+    if (nPageSize < 512 || nPageSize > 65536)
+        nPageSize = 4096;
+    if (fseek(f.get(), 0, SEEK_END) != 0)
+        return false;
+    const long nSize = ftell(f.get());
+    if (nSize < 0 || fseek(f.get(), (long)nPageSize, SEEK_SET) != 0)
+        return false;
+    std::vector<unsigned char> vchZero(65536, 0);
+    for (long n = nPageSize; n < nSize; )
+    {
+        const size_t nChunk = (size_t)std::min<long>((long)vchZero.size(), nSize - n);
+        if (fwrite(vchZero.data(), 1, nChunk, f.get()) != nChunk)
+            return false;
+        n += (long)nChunk;
+    }
+    return FileCommit(f.get());
+}
+
 // Berkeley DB takes a new page from whatever buffer it has free and writes only the parts it uses, so the unused parts of a
 // freshly written file can hold what the cache held before: after encryption, the unencrypted keys the rewrite is there to
 // remove. Zero everything no item occupies. The pages are changed through the cache, so the file and the cache agree.
@@ -442,10 +474,19 @@ bool CDB::Rewrite(const string& strFile, const char* pszSkip)
                         }
                         else
                         {
-                            // the original still holds whatever the rewrite was meant to remove (after encryption: plaintext key slack)
-                            Db dbRemove(&bitdb.dbenv, 0);
-                            if (dbRemove.remove(strBackup.c_str(), nullptr, 0))
-                                LogPrintf("Rewrite: could not remove %s; delete it by hand\n", strBackup.c_str());
+                            // the original still holds whatever the rewrite was meant to remove (after encryption: plaintext key slack):
+                            // overwrite it before it is deleted. First make sure the new file is on disk, because from here on the
+                            // original is the one thing that is destroyed.
+                            bitdb.dbenv.txn_checkpoint(0, 0, 0);
+                            const std::filesystem::path pathBackup = GetDataDir() / strBackup;
+                            if (!ZeroFileAfterFirstPage(pathBackup))
+                                LogPrintf("Rewrite: could not overwrite %s before removing it; the keys it held may stay on disk\n", strBackup.c_str());
+                            if (strFault != "keeporig")   // regtest only: leave the overwritten file for the test to read
+                            {
+                                Db dbRemove(&bitdb.dbenv, 0);
+                                if (dbRemove.remove(strBackup.c_str(), nullptr, 0))
+                                    LogPrintf("Rewrite: could not remove %s; delete it by hand\n", strBackup.c_str());
+                            }
                         }
                     }
                 }
