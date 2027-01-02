@@ -245,6 +245,41 @@ BOOST_AUTO_TEST_CASE(multisig_Solver1)
     }
 }
 
+BOOST_AUTO_TEST_CASE(multisig_Solver_malformed_leaves_no_multisig_type)
+{
+    CKey key[3];
+    for (int i = 0; i < 3; i++)
+        key[i].MakeNewKey(true);
+
+    // m > n, n that does not match the keys, and zero: the shape of a multisig, not one
+    std::vector<CScript> bad;
+    bad.push_back(CScript() << OP_3 << key[0].GetPubKey() << key[1].GetPubKey() << OP_2 << OP_CHECKMULTISIG);
+    bad.push_back(CScript() << OP_2 << key[0].GetPubKey() << key[1].GetPubKey() << OP_3 << OP_CHECKMULTISIG);
+    bad.push_back(CScript() << OP_1 << key[0].GetPubKey() << key[1].GetPubKey() << key[2].GetPubKey() << OP_2 << OP_CHECKMULTISIG);
+    bad.push_back(CScript() << OP_0 << key[0].GetPubKey() << OP_1 << OP_CHECKMULTISIG);
+    for (const CScript& s : bad)
+    {
+        txnouttype whichType = TX_MULTISIG;
+        vector<valtype> solutions(5, valtype(1, 1));
+        BOOST_CHECK(!Solver(s, whichType, solutions));
+        BOOST_CHECK(whichType == TX_NONSTANDARD);
+        BOOST_CHECK(solutions.empty());
+
+        // a caller that ignores the result (CombineSignatures does) is not led into the multisig code: it treats the script as
+        // one it knows nothing about, and keeps the longer of the two signature scripts
+        CTransaction tx;
+        const CScript longer = CScript() << OP_0 << OP_0;
+        BOOST_CHECK(CombineSignatures(s, tx, 0, CScript() << OP_0, longer) == longer);
+    }
+
+    // a good one is still a multisig
+    txnouttype whichType;
+    vector<valtype> solutions;
+    BOOST_CHECK(Solver(CScript() << OP_2 << key[0].GetPubKey() << key[1].GetPubKey() << key[2].GetPubKey() << OP_3 << OP_CHECKMULTISIG, whichType, solutions));
+    BOOST_CHECK(whichType == TX_MULTISIG);
+    BOOST_CHECK_EQUAL(solutions.size(), 5u);
+}
+
 BOOST_AUTO_TEST_CASE(multisig_Sign)
 {
     // Test SignSignature() (and therefore the version of Solver() that signs transactions)
