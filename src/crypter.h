@@ -28,6 +28,9 @@ constexpr unsigned int WALLET_DERIVATION_SCRYPT = 2;
 constexpr unsigned int WALLET_SCRYPT_N = 1u << 15;       // 32 MiB, about a tenth of a second on a current machine
 constexpr unsigned int WALLET_SCRYPT_N_MIN = 1u << 14;
 constexpr unsigned int WALLET_SCRYPT_N_MAX = 1u << 20;   // a wallet file cannot make the node ask for more than 1 GiB
+// The most rounds of method 0 (and of PBKDF2) that are run. A wallet's own count is calibrated to about a tenth of a second,
+// a few million rounds; a wallet file from somewhere else can say 4 billion, which would keep the node's RPC lock busy for hours.
+constexpr unsigned int WALLET_ROUNDS_MAX = 100000000;
 
 /*
 Private key encryption is done based on a CMasterKey,
