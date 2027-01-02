@@ -214,6 +214,11 @@ BOOST_AUTO_TEST_CASE(util_FormatMoney)
     BOOST_CHECK_EQUAL(FormatMoney(COIN/1000000, false), "0.000001");
     BOOST_CHECK_EQUAL(FormatMoney(COIN/10000000, false), "0.0000001");
     BOOST_CHECK_EQUAL(FormatMoney(COIN/100000000, false), "0.00000001");
+
+    // The lowest and the highest int64 have no sign-flipped counterpart; formatting them is not undefined
+    BOOST_CHECK_EQUAL(FormatMoney(std::numeric_limits<int64>::min(), false), "-92233720368.54775808");
+    BOOST_CHECK_EQUAL(FormatMoney(std::numeric_limits<int64>::max(), false), "92233720368.54775807");
+    BOOST_CHECK_EQUAL(FormatMoney(std::numeric_limits<int64>::max(), true), "+92233720368.54775807");
 }
 
 BOOST_AUTO_TEST_CASE(util_ParseMoney)
@@ -262,6 +267,28 @@ BOOST_AUTO_TEST_CASE(util_ParseMoney)
 
     // Attempted 63 bit overflow should fail
     BOOST_CHECK(!ParseMoney("92233720368.54775808", ret));
+
+    // Shapes that are an amount: a whole part, a fraction, or both, with spaces around
+    BOOST_CHECK(ParseMoney("5.", ret));
+    BOOST_CHECK_EQUAL(ret, 5*COIN);
+    BOOST_CHECK(ParseMoney(".5", ret));
+    BOOST_CHECK_EQUAL(ret, COIN/2);
+    BOOST_CHECK(ParseMoney("  7  ", ret));
+    BOOST_CHECK_EQUAL(ret, 7*COIN);
+
+    // Without a digit there is no amount: it used to be 0, so "-paytxfee=" or "-mininput=" silently meant zero
+    ret = 12345;
+    BOOST_CHECK(!ParseMoney("", ret));
+    BOOST_CHECK(!ParseMoney(" ", ret));
+    BOOST_CHECK(!ParseMoney(".", ret));
+    BOOST_CHECK(!ParseMoney(" . ", ret));
+    BOOST_CHECK(!ParseMoney("-", ret));
+    BOOST_CHECK(!ParseMoney("abc", ret));
+    BOOST_CHECK(!ParseMoney("1.2.3", ret));
+    BOOST_CHECK(!ParseMoney("1 2", ret));
+    BOOST_CHECK(!ParseMoney("\xe9", ret));  // a byte of 0x80 or more
+    BOOST_CHECK(!ParseMoney("1\xa0", ret)); // and after the digits
+    BOOST_CHECK_EQUAL(ret, 12345);           // a refusal does not touch the result
 }
 
 BOOST_AUTO_TEST_CASE(util_IsHex)

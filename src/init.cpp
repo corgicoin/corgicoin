@@ -628,6 +628,20 @@ bool AppInit2()
             return InitError(strprintf(_("-rpcport must be a port number between 1 and 65535, not '%s'"), mapArgs["-rpcport"].c_str()));
     }
 
+    // A number that is not one reads as 0 (GetArg is atoi64), and for these three 0 or less is not "off": -rpcmaxconnections=abc made
+    // every call answer 503, stop included, and -rpcmaxbody=-1 made every request too large. Say so at start instead.
+    for (const char* pszOpt : {"-rpcmaxconnections", "-rpcservertimeout", "-rpcmaxbody"})
+        if (mapArgs.count(pszOpt))
+        {
+            const std::string& str = mapArgs[pszOpt];
+            bool fDigits = !str.empty() && str.size() <= 10;
+            for (char c : str)
+                fDigits = fDigits && c >= '0' && c <= '9';
+            const int64 nValue = fDigits ? GetArg(pszOpt, 0) : 0;
+            if (!fDigits || nValue < 1 || nValue > 2147483647)
+                return InitError(strprintf(_("%s must be a whole number from 1 to 2147483647, not '%s'"), pszOpt, str.c_str()));
+        }
+
     if (mapArgs.count("-maxuploadtarget"))
     {
         const int64 nMiB = GetArg("-maxuploadtarget", 0);

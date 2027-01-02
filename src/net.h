@@ -250,6 +250,7 @@ public:
     CDataStream vSend;
     CDataStream vRecv;
     CCriticalSection cs_vSend;
+    CCriticalSection cs_subver;      // strSubVer: written by the version handler, copied by getpeerinfo (which holds only cs_vNodes)
     CCriticalSection cs_vRecv;
     std::atomic<int64> nLastSend;   // written by the socket thread, read by getpeerinfo and the handlers
     std::atomic<int64> nLastRecv;
@@ -418,6 +419,7 @@ public:
         // allocated at the same address would inherit the lock order of this one and report an inversion that cannot happen
         __tsan_mutex_destroy(&cs_vSend, 0);
         __tsan_mutex_destroy(&cs_vRecv, 0);
+        __tsan_mutex_destroy(&cs_subver, 0);
 #endif
     }
 
@@ -797,6 +799,9 @@ public:
     void CancelSubscribe(unsigned int nChannel);
     void CloseSocketDisconnect();
     void Cleanup();
+    // Gives back what a node queued while it was connected (see the definition). Called on a node that has left vNodes.
+    // True once done; false when no thread is finished with it yet or one of its locks was busy: try again later.
+    bool FreeBuffers();
 
 
     // Denial-of-service detection/prevention

@@ -116,8 +116,13 @@ Value getrawtransaction(const Array& params, bool fHelp)
             "If verbose is non-zero, returns an Object\n"
             "with information about <txid>.");
 
+    // SetHex stops at the first character that is not hex, and drops digits beyond 64 from the left: a string that is not a
+    // transaction id would be read as some other id
+    const std::string strTxid = params[0].get_str();
+    if (!IsHex(strTxid) || strTxid.size() != 64)
+        throw JSONRPCError(-8, "txid must be 64 hex characters");
     uint256 hash;
-    hash.SetHex(params[0].get_str());
+    hash.SetHex(strTxid);
 
     bool fVerbose = false;
     if (params.size() > 1)
@@ -369,7 +374,8 @@ Value createrawtransaction(const Array& params, bool fHelp)
         if (txid_v.type() != str_type)
             throw JSONRPCError(-8, "Invalid parameter, missing txid key");
         string txid = txid_v.get_str();
-        if (!IsHex(txid))
+        // 64 hex characters: a txid of any other length was read as far as it went and spent some other, missing outpoint
+        if (!IsHex(txid) || txid.size() != 64)
             throw JSONRPCError(-8, "Invalid parameter, expected hex txid");
 
         const Value& vout_v = find_value(o, "vout");
@@ -407,6 +413,16 @@ Value createrawtransaction(const Array& params, bool fHelp)
     return HexStr(ss.begin(), ss.end());
 }
 
+// The bytes of a hex-encoded transaction given to an RPC call. ParseHex reads as far as the string is hex and stops there: a
+// trailing character that is not hex, or an odd last digit, was dropped without a word, and "" was an empty transaction. The
+// argument is refused unless all of it is hex, as the other calls that take hex data (decodetx, submitblock, importpubkey...) do.
+static vector<unsigned char> TxBytesFromHex(const std::string& strHex)
+{
+    if (!IsHex(strHex))
+        throw JSONRPCError(-22, "TX decode failed: the transaction is not a hex string (an even number of hex digits)");
+    return ParseHex(strHex);
+}
+
 Value decoderawtransaction(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() != 1)
@@ -416,7 +432,7 @@ Value decoderawtransaction(const Array& params, bool fHelp)
 
     RPCTypeCheck(params, {str_type});
 
-    vector<unsigned char> txData(ParseHex(params[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(params[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     CTransaction tx;
     try {
@@ -454,7 +470,7 @@ Value signrawtransaction(const Array& params, bool fHelp)
 
     RPCTypeCheck(params, {str_type, array_type, array_type});
 
-    vector<unsigned char> txData(ParseHex(params[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(params[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     vector<CTransaction> txVariants;
     while (!ssData.empty())
@@ -512,8 +528,8 @@ Value signrawtransaction(const Array& params, bool fHelp)
             RPCTypeCheck(prevOut, {{"txid", str_type}, {"vout", int_type}, {"scriptPubKey", str_type}});
 
             string txidHex = find_value(prevOut, "txid").get_str();
-            if (!IsHex(txidHex))
-                throw JSONRPCError(-22, "txid must be hexadecimal");
+            if (!IsHex(txidHex) || txidHex.size() != 64)
+                throw JSONRPCError(-22, "txid must be 64 hexadecimal characters");
             uint256 txid;
             txid.SetHex(txidHex);
 
@@ -633,7 +649,7 @@ Value testmempoolaccept(const Array& params, bool fHelp)
     if (txs[0].type() != str_type)
         throw JSONRPCError(-3, "Expected a hex string");
 
-    vector<unsigned char> txData(ParseHex(txs[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(txs[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     CTransaction tx;
     try {
@@ -702,7 +718,7 @@ Value sendrawtransaction(const Array& params, bool fHelp)
     RPCTypeCheck(params, {str_type});
 
     // parse hex string from parameter
-    vector<unsigned char> txData(ParseHex(params[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(params[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     CTransaction tx;
 

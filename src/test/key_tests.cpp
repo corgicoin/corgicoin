@@ -275,4 +275,64 @@ BOOST_AUTO_TEST_CASE(key_secret_must_be_in_range)
     BOOST_CHECK(low.GetPubKey() != high.GetPubKey());
 }
 
+BOOST_AUTO_TEST_CASE(key_a_failed_operation_leaves_no_key_claim)
+{
+    CSecret zero(32, 0);
+
+    // SetSecret replaces the underlying key before it checks the secret: a refused secret must not leave a key that
+    // is "set" but has no secret in it (GetPubKey() on such an object throws)
+    CKey key;
+    key.MakeNewKey(true);
+    BOOST_REQUIRE(!key.IsNull());
+    BOOST_CHECK_THROW(key.SetSecret(zero, true), key_error);
+    BOOST_CHECK(key.IsNull());
+    BOOST_CHECK(!key.IsValid());
+
+    // the same for a private key that does not decode
+    CKey key2;
+    key2.MakeNewKey(false);
+    BOOST_REQUIRE(!key2.IsNull());
+    CPrivKey junk(40, 0x5a);
+    BOOST_CHECK(!key2.SetPrivKey(junk));
+    BOOST_CHECK(key2.IsNull());
+
+    // an empty private key is refused before anything is touched
+    CKey key3;
+    key3.MakeNewKey(false);
+    BOOST_CHECK(!key3.SetPrivKey(CPrivKey()));
+    BOOST_CHECK(!key3.IsNull());
+}
+
+BOOST_AUTO_TEST_CASE(key_compact_signature_sets_the_compression_flag_from_the_signature)
+{
+    uint256 hash(4242);
+
+    // a compact signature made with an uncompressed key, recovered into an object that was compressed
+    CKey signer;
+    signer.MakeNewKey(false);
+    std::vector<unsigned char> sigUncompressed;
+    BOOST_REQUIRE(signer.SignCompact(hash, sigUncompressed));
+    BOOST_REQUIRE(sigUncompressed[0] < 31);
+
+    CKey reused;
+    reused.MakeNewKey(true);
+    BOOST_REQUIRE(reused.IsCompressed());
+    BOOST_REQUIRE(reused.SetCompactSignature(hash, sigUncompressed));
+    BOOST_CHECK(!reused.IsCompressed());
+    BOOST_CHECK(reused.GetPubKey() == signer.GetPubKey());
+    BOOST_CHECK_EQUAL(reused.GetPubKey().Raw().size(), 65u);
+
+    // and the other way round
+    CKey signerC;
+    signerC.MakeNewKey(true);
+    std::vector<unsigned char> sigCompressed;
+    BOOST_REQUIRE(signerC.SignCompact(hash, sigCompressed));
+    BOOST_REQUIRE(sigCompressed[0] >= 31);
+    CKey reused2;
+    reused2.MakeNewKey(false);
+    BOOST_REQUIRE(reused2.SetCompactSignature(hash, sigCompressed));
+    BOOST_CHECK(reused2.IsCompressed());
+    BOOST_CHECK(reused2.GetPubKey() == signerC.GetPubKey());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -2091,6 +2091,18 @@ Value listaccounts(const Array& params, bool fHelp)
     return ret;
 }
 
+// A hash given to an RPC call is 64 hex characters. uint256::SetHex stops at the first character that is not hex and drops
+// digits beyond 64 from the left, so 'xx' + a real hash read as 0, and 6 junk digits + a real hash read as the real one.
+static uint256 HashFromParam(const Value& param, const char* strWhat)
+{
+    const std::string str = param.get_str();
+    if (!IsHex(str) || str.size() != 64)
+        throw JSONRPCError(-8, strprintf("%s must be 64 hex characters", strWhat));
+    uint256 hash;
+    hash.SetHex(str);
+    return hash;
+}
+
 Value listsinceblock(const Array& params, bool fHelp)
 {
     if (fHelp)
@@ -2103,9 +2115,7 @@ Value listsinceblock(const Array& params, bool fHelp)
 
     if (params.size() > 0)
     {
-        uint256 blockId = 0;
-
-        blockId.SetHex(params[0].get_str());
+        const uint256 blockId = HashFromParam(params[0], "blockhash");
         pindex = CBlockLocator(blockId).GetBlockIndex();
     }
 
@@ -2161,8 +2171,7 @@ Value gettransaction(const Array& params, bool fHelp)
             "gettransaction <txid>\n"
             "Get detailed information about in-wallet transaction <txid>");
 
-    uint256 hash;
-    hash.SetHex(params[0].get_str());
+    const uint256 hash = HashFromParam(params[0], "txid");
 
     Object entry;
     if (!pwalletMain->mapWallet.count(hash))
@@ -3542,8 +3551,7 @@ Value getblock(const Array& params, bool fHelp)
             "exactly as sent over the network: header, the AuxPoW proof of a merged-mined\n"
             "block, then the transactions.");
 
-    std::string strHash = params[0].get_str();
-    uint256 hash(strHash);
+    const uint256 hash = HashFromParam(params[0], "block hash");
 
     // Accept a boolean, or an integer verbosity as bitcoind does (0 = hex, 1 and up = JSON).
     bool fVerbose = true;
@@ -3594,7 +3602,7 @@ Value getblockheader(const Array& params, bool fHelp)
             "If verbose is true, returns an object with the block header;\n"
             "if false, returns the serialized header as a hex string.");
 
-    uint256 hash(params[0].get_str());
+    const uint256 hash = HashFromParam(params[0], "block hash");
     if (mapBlockIndex.count(hash) == 0)
         throw JSONRPCError(-5, "Block not found");
     CBlockIndex* pblockindex = mapBlockIndex[hash];
@@ -3848,7 +3856,7 @@ Value getchaintips(const Array& params, bool fHelp)
 // because invalidating the wrong block is expensive to undo.
 static CBlockIndex* BlockIndexFromHashParam(const Value& p)
 {
-    if (p.type() != str_type || p.get_str().size() != 64)
+    if (p.type() != str_type || !IsHex(p.get_str()) || p.get_str().size() != 64)
         throw JSONRPCError(-8, "Expected a 64-character block hash");
     auto it = mapBlockIndex.find(uint256(p.get_str()));
     if (it == mapBlockIndex.end())
@@ -5799,8 +5807,7 @@ Value bumpfee(const Array& params, bool fHelp)
     RPCTypeCheck(params, {str_type});
     EnsureWalletIsUnlocked();
 
-    uint256 hash;
-    hash.SetHex(params[0].get_str());
+    const uint256 hash = HashFromParam(params[0], "txid");
     LOCK2(cs_main, pwalletMain->cs_wallet);
     auto mi = pwalletMain->mapWallet.find(hash);
     if (mi == pwalletMain->mapWallet.end())

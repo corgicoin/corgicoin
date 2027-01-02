@@ -5,6 +5,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include "bip32.h"
+#include "base58.h"
 #include "util.h"   // ParseHex
 
 #include <string>
@@ -127,6 +128,116 @@ BOOST_AUTO_TEST_CASE(bip32_fails_closed_when_hmac_fails)
 
     // the real primitive still works through the same calls
     BOOST_CHECK(m.Derive(child, 0));
+}
+
+// an HMAC whose left half is chosen by the test: the order n (not a key), or n - 1
+static unsigned char g_il[32];
+static bool FixedIL(const unsigned char*, int, const unsigned char*, int, unsigned char out[64])
+{
+    memcpy(out, g_il, 32);
+    memset(out + 32, 0x11, 32);
+    return true;
+}
+
+static void SetIL(const char* hex)
+{
+    vector<unsigned char> v = ParseHex(hex);
+    BOOST_REQUIRE_EQUAL(v.size(), 32u);
+    memcpy(g_il, &v[0], 32);
+}
+
+BOOST_AUTO_TEST_CASE(bip32_seed_length_and_invalid_master)
+{
+    vector<unsigned char> seed = ParseHex("000102030405060708090a0b0c0d0e0f");
+    CExtKey m;
+    BOOST_REQUIRE(m.SetSeed(&seed[0], (unsigned int)seed.size()));
+    const string before = m.ToBase58(XPRV_VERSION);
+
+    // BIP32: 128 to 512 bits
+    vector<unsigned char> longseed(65, 0x42), shortseed(15, 0x42);
+    BOOST_CHECK(!m.SetSeed(&longseed[0], 65));
+    BOOST_CHECK(!m.SetSeed(&shortseed[0], 15));
+    BOOST_CHECK(!m.SetSeed(&seed[0], 0));
+    BOOST_CHECK(!m.SetSeed(nullptr, 16));
+    BOOST_CHECK_EQUAL(m.ToBase58(XPRV_VERSION), before);
+    vector<unsigned char> s16(16, 0x42), s64(64, 0x42);
+    CExtKey a, b;
+    BOOST_CHECK(a.SetSeed(&s16[0], 16));
+    BOOST_CHECK(b.SetSeed(&s64[0], 64));
+
+    // IL = n is not a key: refused (it used to throw out of SetSecret), and the key is as it was
+    SetIL("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141");
+    BOOST_CHECK(!m.SetSeed(&seed[0], (unsigned int)seed.size(), FixedIL));
+    SetIL("0000000000000000000000000000000000000000000000000000000000000000");
+    BOOST_CHECK(!m.SetSeed(&seed[0], (unsigned int)seed.size(), FixedIL));
+    BOOST_CHECK_EQUAL(m.ToBase58(XPRV_VERSION), before);
+}
+
+BOOST_AUTO_TEST_CASE(bip32_failed_derive_leaves_the_output_alone)
+{
+    // a parent whose secret is 1: with IL = n - 1 the child is 0, which is not a key
+    CExtKey parent;
+    const vector<unsigned char> one = ParseHex("0000000000000000000000000000000000000000000000000000000000000001");
+    parent.key.SetSecret(CSecret(one.begin(), one.end()), true);
+    parent.nDepth = 3;
+    vector<unsigned char> seed = ParseHex("000102030405060708090a0b0c0d0e0f");
+    CExtKey out;
+    BOOST_REQUIRE(out.SetSeed(&seed[0], (unsigned int)seed.size()));
+    const string before = out.ToBase58(XPRV_VERSION);
+
+    SetIL("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140");   // n - 1: child = 0
+    BOOST_CHECK(!parent.Derive(out, 7, FixedIL));
+    SetIL("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141");   // n: IL not below the order
+    BOOST_CHECK(!parent.Derive(out, 7, FixedIL));
+    BOOST_CHECK_EQUAL(out.ToBase58(XPRV_VERSION), before);
+
+    // a child that is good is written whole
+    SetIL("0000000000000000000000000000000000000000000000000000000000000005");
+    BOOST_CHECK(parent.Derive(out, 7, FixedIL));
+    BOOST_CHECK_EQUAL((int)out.nDepth, 4);
+    BOOST_CHECK_EQUAL(out.nChild, 7u);
+
+    // the depth is one byte: depth 255 has no children, and nothing wraps to 0
+    CExtKey deep = parent;
+    deep.nDepth = 255;
+    CExtKey kid;
+    BOOST_REQUIRE(kid.SetSeed(&seed[0], (unsigned int)seed.size()));
+    const string kidBefore = kid.ToBase58(XPRV_VERSION);
+    BOOST_CHECK(!deep.Derive(kid, 0));
+    BOOST_CHECK_EQUAL(kid.ToBase58(XPRV_VERSION), kidBefore);
+}
+
+BOOST_AUTO_TEST_CASE(bip32_an_xpub_is_not_an_xprv)
+{
+    // the public extended key of BIP32 test vector 1, chain m: 78 bytes like an xprv, but its key part starts 02/03
+    const string xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+    vector<unsigned char> seed = ParseHex("000102030405060708090a0b0c0d0e0f");
+    CExtKey m;
+    BOOST_REQUIRE(m.SetSeed(&seed[0], (unsigned int)seed.size()));
+    const string before = m.ToBase58(XPRV_VERSION);
+
+    vector<unsigned char> ver;
+    BOOST_CHECK(!m.SetBase58(xpub, ver));
+    BOOST_CHECK_EQUAL(m.ToBase58(XPRV_VERSION), before);
+
+    // an xprv whose marker byte is not 0
+    vector<unsigned char> raw;
+    BOOST_REQUIRE(DecodeBase58Check(before, raw));
+    BOOST_REQUIRE_EQUAL(raw.size(), 78u);
+    BOOST_REQUIRE_EQUAL((int)raw[45], 0);
+    raw[45] = 1;
+    BOOST_CHECK(!m.SetBase58(EncodeBase58Check(raw), ver));
+    // and one whose key is not below the order
+    raw[45] = 0;
+    vector<unsigned char> n = ParseHex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141");
+    copy(n.begin(), n.end(), raw.begin() + 46);
+    BOOST_CHECK(!m.SetBase58(EncodeBase58Check(raw), ver));
+    BOOST_CHECK_EQUAL(m.ToBase58(XPRV_VERSION), before);
+
+    // the real thing still decodes
+    CExtKey again;
+    BOOST_CHECK(again.SetBase58(before, ver));
+    BOOST_CHECK(again == m);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

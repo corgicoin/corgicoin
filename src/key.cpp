@@ -201,7 +201,11 @@ bool CKey::SetPrivKey(const CPrivKey& vchPrivKey)
         return false;
     const unsigned char* pbegin = &vchPrivKey[0];
     if (!d2i_ECPrivateKey(&pkey, &pbegin, vchPrivKey.size()))
+    {
+        // d2i reuses the key it is given, and may have changed it before it gave up
+        fSet = false;
         return false;
+    }
     fSet = true;
     return true;
 }
@@ -210,6 +214,8 @@ bool CKey::SetSecret(const CSecret& vchSecret, bool fCompressed)
 {
     EC_KEY_free(pkey);
     pkey = EC_KEY_new_by_curve_name(NID_secp256k1);
+    // the old key is gone: whatever happens below, the object must not claim to hold it
+    fSet = false;
     if (pkey == nullptr)
         throw key_error("CKey::SetSecret() : EC_KEY_new_by_curve_name failed");
     if (vchSecret.size() != 32)
@@ -431,6 +437,9 @@ bool CKey::SetCompactSignature(uint256 hash, const std::vector<unsigned char>& v
         ECDSA_SIG_free(sig);
         throw key_error("CKey::SetCompactSignature() : EC_KEY_new_by_curve_name failed");
     }
+    // a new, uncompressed key: the form is the one the signature says, not the one the object had before
+    fCompressedPubKey = false;
+    fSet = false;
     if (nV >= 31)
     {
         SetCompressedPubKey();
