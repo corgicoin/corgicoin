@@ -599,10 +599,11 @@ string FormatMoney(int64 n, bool fPlus)
 {
     // Note: not using straight sprintf here because we do NOT want
     // localized number formatting.
-    int64 n_abs = (n > 0 ? n : -n);
-    int64 quotient = n_abs/COIN;
-    int64 remainder = n_abs%COIN;
-    string str = strprintf("%" PRI64d ".%08" PRI64d, quotient, remainder);
+    // Unsigned, so that the lowest int64 (which has no positive counterpart) does not overflow when its sign is dropped
+    uint64 n_abs = (n > 0 ? (uint64)n : (uint64)0 - (uint64)n);
+    uint64 quotient = n_abs/COIN;
+    uint64 remainder = n_abs%COIN;
+    string str = strprintf("%" PRI64u ".%08" PRI64u, quotient, remainder);
 
     // Right-trim excess 0's before the decimal point:
     int nTrim = 0;
@@ -628,8 +629,10 @@ bool ParseMoney(const char* pszIn, int64& nRet)
 {
     string strWhole;
     int64 nUnits = 0;
+    bool fDigits = false; // an amount has at least one digit: "", " " and "." are not 0
     const char* p = pszIn;
-    while (isspace(*p))
+    // isspace and isdigit take an unsigned char value: a byte of 0x80 or more is not a valid argument as a plain char
+    while (isspace((unsigned char)*p))
         p++;
     for (; *p; p++)
     {
@@ -637,22 +640,26 @@ bool ParseMoney(const char* pszIn, int64& nRet)
         {
             p++;
             int64 nMult = CENT*10;
-            while (isdigit(*p) && (nMult > 0))
+            while (isdigit((unsigned char)*p) && (nMult > 0))
             {
+                fDigits = true;
                 nUnits += nMult * (*p++ - '0');
                 nMult /= 10;
             }
             break;
         }
-        if (isspace(*p))
+        if (isspace((unsigned char)*p))
             break;
-        if (!isdigit(*p))
+        if (!isdigit((unsigned char)*p))
             return false;
+        fDigits = true;
         strWhole.insert(strWhole.end(), *p);
     }
     for (; *p; p++)
-        if (!isspace(*p))
+        if (!isspace((unsigned char)*p))
             return false;
+    if (!fDigits)
+        return false;
     if (strWhole.size() > 10) // guard against 63 bit overflow
         return false;
     if (nUnits < 0 || nUnits > COIN)
