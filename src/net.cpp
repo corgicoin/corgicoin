@@ -628,6 +628,36 @@ void CNode::Cleanup()
 {
 }
 
+// A node that has left vNodes is kept for 15 minutes (nReleaseTime) in case something still points at it. What it queued is
+// not needed any more: a peer that announced 50000 transactions and left cost this node about 4 MB for those 15 minutes, so
+// one that reconnects once a second held several GB. Nothing is freed while a thread holds the node (nRefCount); the
+// release time is not counted, as it is only the hold on the node's memory.
+bool CNode::FreeBuffers()
+{
+    if (nRefCount.load() > 0)
+        return false;
+    TRY_LOCK(cs_vSend, lockSend);
+    if (!lockSend)
+        return false;
+    TRY_LOCK(cs_vRecv, lockRecv);
+    if (!lockRecv)
+        return false;
+    TRY_LOCK(cs_inventory, lockInv);
+    if (!lockInv)
+        return false;
+    // clear() keeps a vector's capacity, which is the 1.8 MB of a getdata or an inv: a new stream gives it back
+    vSend = CDataStream(SER_NETWORK, MIN_PROTO_VERSION);
+    vRecv = CDataStream(SER_NETWORK, MIN_PROTO_VERSION);
+    mapAskFor.clear();
+    vInventoryToSend.clear();
+    setInventoryKnown.clear();
+    vRecvGetData.clear();
+    vAddrToSend.clear();
+    setAddrKnown.clear();
+    setKnown.clear();
+    return true;
+}
+
 
 void CNode::PushVersion()
 {
@@ -864,8 +894,12 @@ void ThreadSocketHandler2(void* parg)
 
             // Delete disconnected nodes
             list<CNode*> vNodesDisconnectedCopy = vNodesDisconnected;
+            static std::set<CNode*> setBuffersFreed;   // this thread only; a node is taken off when it is deleted
             for (CNode* pnode : vNodesDisconnectedCopy)
             {
+                // free what it queued as soon as no thread is using it, not when it is deleted a quarter of an hour later
+                if (!setBuffersFreed.count(pnode) && pnode->FreeBuffers())
+                    setBuffersFreed.insert(pnode);
                 // wait until threads are done using it
                 if (pnode->GetRefCount() <= 0)
                 {
@@ -889,6 +923,7 @@ void ThreadSocketHandler2(void* parg)
                     }
                     if (fDelete)
                     {
+                        setBuffersFreed.erase(pnode);
                         vNodesDisconnected.remove(pnode);
                         delete pnode;
                     }
