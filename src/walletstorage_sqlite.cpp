@@ -368,10 +368,9 @@ bool BackupSqliteWallet(const std::string& strFile, const std::string& strDest)
 
     // Written beside the destination (so a failure part way does not destroy the previous backup), in a file created here and only here,
     // never through a symlink, the owner's alone before a byte of the wallet is in it; then synced, renamed into place, and the directory synced
-    const std::filesystem::path pathTmp = pathDest.string() + ".tmp";
+    // A fresh name, so a file of the user's called <backup>.tmp (or .tmp-journal, ...) is not removed to make room, as it used to be.
+    const std::filesystem::path pathTmp = pathDest.string() + strprintf(".tmp%08x", (unsigned int)GetRand(0xffffffff));
     std::error_code ec;
-    for (const char* suffix : {"", "-journal", "-wal", "-shm"})
-        std::filesystem::remove(pathTmp.string() + suffix, ec);     // leftovers of a failed backup (a symlink is removed, not followed)
 #ifndef WIN32
     {
         const int fd = open(pathTmp.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);

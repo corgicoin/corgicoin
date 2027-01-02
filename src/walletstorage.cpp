@@ -104,13 +104,11 @@ public:
     void Close() override {}
 };
 
-// Copies a file to a new name that is created here and only here: never opened if it exists, never through a symlink, readable by its
+// Copies a file to a new name that is created here and only here: never opened if it exists (and never removed first: it is not ours), never through a symlink, readable by its
 // owner alone (a wallet's keys are in it), and written out to disk before it is reported done.
 static bool CopyToNewFile(const std::filesystem::path& pathSrc, const std::filesystem::path& pathDest)
 {
 #ifndef WIN32
-    std::error_code ec;
-    std::filesystem::remove(pathDest, ec);      // a leftover of a failed backup (a symlink is removed, not followed)
     const int fd = open(pathDest.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0)
         return false;
@@ -140,8 +138,6 @@ static bool CopyToNewFile(const std::filesystem::path& pathSrc, const std::files
 #else
     // Created here, and only if it is not there (CREATE_NEW), and made the owner's alone before a byte of the wallet is in it: a file made
     // in a shared folder takes the folder's permissions
-    std::error_code ec;
-    std::filesystem::remove(pathDest, ec);      // a leftover of a failed backup
     HANDLE hFile = CreateFileW(pathDest.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE)
         return false;
@@ -194,7 +190,9 @@ bool BackupBerkeleyWallet(const std::string& strFile, const std::string& strDest
 
                 // Copy beside the destination and move it into place when complete and the same size as the
                 // source: a failure part way (disk full, a network share) must not destroy the previous backup
-                const std::filesystem::path pathTmp = pathDest.string() + ".tmp";
+                // A fresh name, so that a file of the user's called <backup>.tmp is not removed to make room (it used to be), and a
+                // leftover of a failed backup is never reused or followed: the name is created here, and only if it is not there.
+                const std::filesystem::path pathTmp = pathDest.string() + strprintf(".tmp%08x", (unsigned int)GetRand(0xffffffff));
                 try {
                     if (!CopyToNewFile(pathSrc, pathTmp))
                         throw std::filesystem::filesystem_error("the copy could not be written", pathTmp, std::make_error_code(std::errc::io_error));
