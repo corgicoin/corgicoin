@@ -58,6 +58,9 @@ bool CExtKey::SetSeed(const unsigned char* seed, unsigned int nSeedLen, HmacSha5
 {
     if (hmac == nullptr)
         hmac = HmacSha512;
+    // BIP32: a seed is between 128 and 512 bits
+    if (seed == nullptr || nSeedLen < 16 || nSeedLen > 64)
+        return false;
     static const unsigned char hashkey[] = {'B','i','t','c','o','i','n',' ','s','e','e','d'};
     unsigned char I[64];
     if (!hmac(hashkey, sizeof(hashkey), seed, (int)nSeedLen, I))
@@ -66,8 +69,19 @@ bool CExtKey::SetSeed(const unsigned char* seed, unsigned int nSeedLen, HmacSha5
         return false;
     }
 
-    CSecret secret(I, I + 32);
-    key.SetSecret(secret, true); // HD keys are always compressed
+    // IL = 0 or IL >= n is not a key: the seed is refused and this key is left as it was (SetSecret throws for those)
+    CKey masterKey;
+    try
+    {
+        CSecret secret(I, I + 32);
+        masterKey.SetSecret(secret, true); // HD keys are always compressed
+    }
+    catch (const key_error&)
+    {
+        OPENSSL_cleanse(I, sizeof(I));
+        return false;
+    }
+    key = masterKey;
     memcpy(vchChainCode, I + 32, 32);
     nDepth = 0;
     nChild = 0;
@@ -80,14 +94,17 @@ bool CExtKey::Derive(CExtKey& out, uint32_t nChildIn, HmacSha512Fn hmac) const
 {
     if (hmac == nullptr)
         hmac = HmacSha512;
-    out.nDepth = nDepth + 1;
+    // the depth is one byte: a key at depth 255 has no children (it would wrap to 0)
+    if (nDepth == 255)
+        return false;
 
     // Parent fingerprint = first 4 bytes of Hash160(parent compressed pubkey)
     CPubKey pub = key.GetPubKey();
     std::vector<unsigned char> pubbytes = pub.Raw();
     uint160 h = Hash160(pubbytes);
-    memcpy(out.vchFingerprint, &h, 4);
-    out.nChild = nChildIn;
+    // out is written only when the child is good: until then it is left alone
+    unsigned char childFingerprint[4];
+    memcpy(childFingerprint, &h, 4);
 
     // Build the HMAC data
     unsigned char data[37];
@@ -124,12 +141,12 @@ bool CExtKey::Derive(CExtKey& out, uint32_t nChildIn, HmacSha512Fn hmac) const
     BIGNUM* kpar = BN_bin2bn(&parentSecret[0], 32, nullptr);
     BIGNUM* child = BN_new();
 
-    bool ok = true;
+    bool ok = ctx != nullptr && n != nullptr && il != nullptr && kpar != nullptr && child != nullptr;
     // Invalid (negligible) if IL >= n or resulting key is zero
-    if (BN_cmp(il, n) >= 0)
+    if (ok && BN_cmp(il, n) >= 0)
         ok = false;
-    if (ok)
-        BN_mod_add(child, il, kpar, n, ctx);
+    if (ok && !BN_mod_add(child, il, kpar, n, ctx))
+        ok = false;
     if (ok && BN_is_zero(child))
         ok = false;
 
@@ -138,16 +155,29 @@ bool CExtKey::Derive(CExtKey& out, uint32_t nChildIn, HmacSha512Fn hmac) const
         unsigned char childBytes[32];
         BNToBytes32(child, childBytes);
         CSecret childSecret(childBytes, childBytes + 32);
-        out.key.SetSecret(childSecret, true);
-        memcpy(out.vchChainCode, I + 32, 32);
+        try
+        {
+            CKey childKey;
+            childKey.SetSecret(childSecret, true);
+            out.key = childKey;
+            out.nDepth = nDepth + 1;
+            memcpy(out.vchFingerprint, childFingerprint, 4);
+            out.nChild = nChildIn;
+            memcpy(out.vchChainCode, I + 32, 32);
+        }
+        catch (const key_error&)
+        {
+            ok = false;
+        }
         OPENSSL_cleanse(childBytes, sizeof(childBytes));
     }
 
     OPENSSL_cleanse(I, sizeof(I));
     OPENSSL_cleanse(data, sizeof(data));
+    // IL is as good as the child key (IL plus the parent's key is the child's)
     BN_clear_free(child);
     BN_clear_free(kpar);
-    BN_free(il);
+    BN_clear_free(il);
     BN_free(n);
     BN_CTX_free(ctx);
     return ok;
@@ -176,15 +206,27 @@ bool CExtKey::SetBase58(const std::string& str, std::vector<unsigned char>& vchV
     std::vector<unsigned char> v;
     if (!DecodeBase58Check(str, v) || v.size() != 4 + 1 + 4 + 4 + 32 + 33)
         return false;
-    vchVersionOut.assign(v.begin(), v.begin() + 4);
     const unsigned char* p = &v[4];
+    // p[41] is the 0x00 private-key marker; p[42..73] is the 32-byte key. An xpub has the same length, and starts its
+    // 33 bytes with 02 or 03: it is not a private key, and its x-coordinate is not a secret.
+    if (p[41] != 0x00)
+        return false;
+    CKey newKey;
+    try
+    {
+        CSecret secret(p + 42, p + 74);
+        newKey.SetSecret(secret, true);
+    }
+    catch (const key_error&)
+    {
+        return false;
+    }
+    vchVersionOut.assign(v.begin(), v.begin() + 4);
     nDepth = p[0];
     memcpy(vchFingerprint, p + 1, 4);
     nChild = ReadBE32(p + 5);
     memcpy(vchChainCode, p + 9, 32);
-    // p[41] is the 0x00 private-key marker; p[42..73] is the 32-byte key
-    CSecret secret(p + 42, p + 74);
-    key.SetSecret(secret, true);
+    key = newKey;
     return true;
 }
 
