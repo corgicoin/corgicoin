@@ -369,7 +369,8 @@ Value createrawtransaction(const Array& params, bool fHelp)
         if (txid_v.type() != str_type)
             throw JSONRPCError(-8, "Invalid parameter, missing txid key");
         string txid = txid_v.get_str();
-        if (!IsHex(txid))
+        // 64 hex characters: a txid of any other length was read as far as it went and spent some other, missing outpoint
+        if (!IsHex(txid) || txid.size() != 64)
             throw JSONRPCError(-8, "Invalid parameter, expected hex txid");
 
         const Value& vout_v = find_value(o, "vout");
@@ -512,8 +513,8 @@ Value signrawtransaction(const Array& params, bool fHelp)
             RPCTypeCheck(prevOut, {{"txid", str_type}, {"vout", int_type}, {"scriptPubKey", str_type}});
 
             string txidHex = find_value(prevOut, "txid").get_str();
-            if (!IsHex(txidHex))
-                throw JSONRPCError(-22, "txid must be hexadecimal");
+            if (!IsHex(txidHex) || txidHex.size() != 64)
+                throw JSONRPCError(-22, "txid must be 64 hexadecimal characters");
             uint256 txid;
             txid.SetHex(txidHex);
 
