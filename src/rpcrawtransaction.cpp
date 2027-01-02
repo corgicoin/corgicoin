@@ -413,6 +413,16 @@ Value createrawtransaction(const Array& params, bool fHelp)
     return HexStr(ss.begin(), ss.end());
 }
 
+// The bytes of a hex-encoded transaction given to an RPC call. ParseHex reads as far as the string is hex and stops there: a
+// trailing character that is not hex, or an odd last digit, was dropped without a word, and "" was an empty transaction. The
+// argument is refused unless all of it is hex, as the other calls that take hex data (decodetx, submitblock, importpubkey...) do.
+static vector<unsigned char> TxBytesFromHex(const std::string& strHex)
+{
+    if (!IsHex(strHex))
+        throw JSONRPCError(-22, "TX decode failed: the transaction is not a hex string (an even number of hex digits)");
+    return ParseHex(strHex);
+}
+
 Value decoderawtransaction(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() != 1)
@@ -422,7 +432,7 @@ Value decoderawtransaction(const Array& params, bool fHelp)
 
     RPCTypeCheck(params, {str_type});
 
-    vector<unsigned char> txData(ParseHex(params[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(params[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     CTransaction tx;
     try {
@@ -460,7 +470,7 @@ Value signrawtransaction(const Array& params, bool fHelp)
 
     RPCTypeCheck(params, {str_type, array_type, array_type});
 
-    vector<unsigned char> txData(ParseHex(params[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(params[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     vector<CTransaction> txVariants;
     while (!ssData.empty())
@@ -639,7 +649,7 @@ Value testmempoolaccept(const Array& params, bool fHelp)
     if (txs[0].type() != str_type)
         throw JSONRPCError(-3, "Expected a hex string");
 
-    vector<unsigned char> txData(ParseHex(txs[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(txs[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     CTransaction tx;
     try {
@@ -708,7 +718,7 @@ Value sendrawtransaction(const Array& params, bool fHelp)
     RPCTypeCheck(params, {str_type});
 
     // parse hex string from parameter
-    vector<unsigned char> txData(ParseHex(params[0].get_str()));
+    vector<unsigned char> txData(TxBytesFromHex(params[0].get_str()));
     CDataStream ssData(txData, SER_NETWORK, PROTOCOL_VERSION);
     CTransaction tx;
 

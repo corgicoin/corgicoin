@@ -115,6 +115,7 @@ TESTS = [
     "feature_disk_integrity.py",
     "rpc_getblock_verbose.py",
     "rpc_rawtransaction.py",
+    "rpc_tx_hex_strict.py",
     "rpc_small_fixes.py",
     "rpc_mining_info.py",
     "feature_storage_housekeeping.py",
