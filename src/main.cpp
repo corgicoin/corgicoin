@@ -4281,12 +4281,16 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             const uint64 nSubVerLen = ReadCompactSize(vRecv);
             if (nSubVerLen > MAX_SUBVER_READ)
                 throw std::ios_base::failure("user agent too long");
-            pfrom->strSubVer.resize(nSubVerLen);
+            std::string strSubVerRead;
+            strSubVerRead.resize(nSubVerLen);
             if (nSubVerLen != 0)
-                vRecv.read(&pfrom->strSubVer[0], nSubVerLen);
+                vRecv.read(&strSubVerRead[0], nSubVerLen);
             // from an unauthenticated peer: it goes into getpeerinfo and the log, and a byte that is not valid
-            // UTF-8 used to make every getpeerinfo fail for as long as the peer stayed connected
-            pfrom->strSubVer = SanitizeString(pfrom->strSubVer);
+            // UTF-8 used to make every getpeerinfo fail for as long as the peer stayed connected.
+            // Built aside and stored once: getpeerinfo copies the member while holding only cs_vNodes.
+            strSubVerRead = SanitizeString(strSubVerRead);
+            LOCK(pfrom->cs_subver);
+            pfrom->strSubVer = strSubVerRead;
         }
         if (!vRecv.empty())
             vRecv >> pfrom->nStartingHeight;

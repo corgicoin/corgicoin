@@ -794,7 +794,10 @@ void CNode::copyStats(CNodeStats &stats)
     X(nTimeConnected);
     X(addrName);
     X(nVersion);
-    X(strSubVer);
+    {
+        LOCK(cs_subver);
+        stats.strSubVer = strSubVer;
+    }
     X(fInbound);
     X(nReleaseTime);
     X(nStartingHeight);
